@@ -26,6 +26,7 @@ const QWEN = './maestroQwen';
 const DOWNLOAD = './maestroVoiceDownload';
 const PACKS = './maestroPacks';
 const LYRICS = './lyricsReader';
+const STRUCTURE = './structureReader';
 // a tela avisa quando a música toca; quem carregar depois já nasce sabendo
 let showPlaying = false;
 const lazyPrepared = new Set();
@@ -64,6 +65,7 @@ const packs = lazyModule(PACKS, (m) => {
   if (showPlaying) m.setPaused(true);
 });
 const lyricsReader = lazyModule(LYRICS, (m) => { if (showPlaying) m.setPlaying(true); });
+const structureReader = lazyModule(STRUCTURE);
 const stems = lazyModule(STEMS);
 const drums = lazyModule(DRUMS);
 
@@ -540,6 +542,7 @@ handle('maestroVoicePlaying', (playing) => {
   const maestroQwen = ifLoaded(QWEN);
   if (maestroQwen) maestroQwen.setPlaying(!!playing); // gravação de frases salvas espera a música parar
   ifLoaded(LYRICS)?.setPlaying(!!playing);
+  ifLoaded(STRUCTURE)?.setPlaying(!!playing);
   if (playing && showSleepBlock === null) showSleepBlock = powerSaveBlocker.start('prevent-display-sleep');
   else if (!playing && showSleepBlock !== null) { powerSaveBlocker.stop(showSleepBlock); showSleepBlock = null; }
 });
@@ -548,6 +551,10 @@ handle('lyricsReaderStatus', () => lyricsReader().status());
 handle('lyricsReaderPrepare', () => lyricsReader().prepare());
 handle('lyricsTranscribe', (wav, opts) => lyricsReader().transcribe(wav, { separate: !!opts?.separate }));
 handle('lyricsTranscribeCancel', () => lyricsReader().cancel());
+// Leitor de estrutura (regiões automáticas): a IA ouve a música no computador, sem internet e sem custo.
+handle('structureReaderStatus', () => structureReader().status());
+handle('structureAnalyze', (wav) => structureReader().analyze(wav));
+handle('structureAnalyzeCancel', () => structureReader().cancel());
 
 // ---------- Separação: entrada pelo caminho do arquivo e faixas prontas servidas do disco ----------
 

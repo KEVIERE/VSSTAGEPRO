@@ -2,6 +2,7 @@
 // igual" e a IA de tom saem da thread da tela. Se o worker não abrir (ou falhar), o cálculo
 // passa a rodar aqui mesmo, como antes, para a medida nunca deixar de sair.
 import { analyze, type AnalysisRequest, type AnalysisResponse } from '@/lib/analysisCore';
+import type { StructureModel, StructureSection } from '@/lib/songStructure';
 
 // Sem pedido por esse tempo, o worker é fechado e a memória dele volta.
 const IDLE_TERMINATE_MS = 30_000;
@@ -64,7 +65,10 @@ function copyChannels(buf: AudioBuffer): Float32Array[] {
   return Array.from({ length: buf.numberOfChannels }, (_, c) => new Float32Array(buf.getChannelData(c)));
 }
 
-function run(req: Omit<AnalysisRequest, 'id'>): Promise<AnalysisResponse> {
+/** Cada tipo de pedido sem o número (o Omit comum juntaria os tipos e perderia os campos de cada um). */
+type NewRequest = AnalysisRequest extends infer R ? (R extends AnalysisRequest ? Omit<R, 'id'> : never) : never;
+
+function run(req: NewRequest): Promise<AnalysisResponse> {
   const id = nextId++;
   const full = { ...req, id } as AnalysisRequest;
   const w = getWorker();
@@ -95,4 +99,19 @@ export async function analyzeKey(buf: AudioBuffer): Promise<{ key: string; confi
   if (!res.ok) throw new Error(res.error);
   if (res.kind !== 'key') throw new Error('analysis_mismatch');
   return res.key;
+}
+
+/** Estrutura da música (regiões automáticas), fora da thread da tela. Os canais vão transferidos. */
+export async function analyzeSongStructure(
+  audio: { mix: Float32Array; voice: Float32Array | null; solos: Float32Array | null; sampleRate: number },
+  edges: number[],
+  model: StructureModel | null,
+): Promise<StructureSection[]> {
+  const channels = [audio.mix];
+  const voiceAt = audio.voice ? channels.push(audio.voice) - 1 : -1;
+  const solosAt = audio.solos ? channels.push(audio.solos) - 1 : -1;
+  const res = await run({ kind: 'structure', channels, sampleRate: audio.sampleRate, edges, voiceAt, solosAt, model });
+  if (!res.ok) throw new Error(res.error);
+  if (res.kind !== 'structure') throw new Error('analysis_mismatch');
+  return res.sections;
 }

@@ -764,10 +764,10 @@ export async function checkSavedTempoMap(songId: string, canGoOn: () => boolean)
 }
 
 /** Clipes que formam a mistura da banda: sem click, guia, maestro e clipe mudo. */
-function bandClips(songId: string): AudioClip[] {
+function bandClips(songId: string, withGuide = false): AudioClip[] {
   const { clips, tracks } = useStore.getState();
   const targetOf = (c: AudioClip) => tracks.find((tr) => tr.id === c.trackId)?.parentId ?? c.trackId;
-  const outside = new Set<string>(['track-click', 'track-guia', 'track-maestro']);
+  const outside = new Set<string>(withGuide ? ['track-click', 'track-maestro'] : ['track-click', 'track-guia', 'track-maestro']);
   return clips.filter((c) => {
     if (c.songId !== songId || c.mute) return false;
     const target = targetOf(c);
@@ -784,8 +784,13 @@ const BAND_SLICE = 1 << 17;
  * e o clipe que precisou ser aberto é solto logo depois. Null se não há banda. 'no-audio' se algum clipe
  * da banda está sem o arquivo ou não abre: a mistura sairia incompleta e a conferência fica para depois.
  */
-async function bandRulerMono(songId: string, duration: number, stop: () => boolean): Promise<Float32Array | 'interrupted' | 'no-audio' | null> {
-  const clips = bandClips(songId);
+async function bandRulerMono(
+  songId: string, duration: number, stop: () => boolean,
+  only?: (clip: AudioClip) => boolean, rate = BAND_RATE, withGuide = false,
+): Promise<Float32Array | 'interrupted' | 'no-audio' | null> {
+  const BAND_RATE = rate;
+  const all = bandClips(songId, withGuide);
+  const clips = only ? all.filter(only) : all;
   if (!clips.length) return null;
   if (clips.some((c) => !getClipAudio(c.id) && !getClipSource(c.id))) return 'no-audio';
   const end = Math.min(duration, Math.max(...clips.map((c) => c.startTime + clipPlayLength(c))));
@@ -824,6 +829,65 @@ async function bandRulerMono(songId: string, duration: number, stop: () => boole
   const scale = 0.95 / peak;
   for (let i = 0; i < out.length; i++) out[i] *= scale;
   return out;
+}
+
+const VOICE_WORD = /\b(voz|vozes|vocal|vocais|vox|cantor|cantora|ministro|ministra|back|backs|bv|coro|coral|choir|vocals?)\b/i;
+const plainWords = (text: string | undefined) => (text ?? '').normalize('NFD').replace(/\p{M}/gu, '').replace(/[_\-.]+/g, ' ');
+
+/** Clipe de voz cantada: pelo nome do clipe, do arquivo ou da faixa onde ele está. */
+function isVoiceClip(clip: AudioClip): boolean {
+  const { tracks } = useStore.getState();
+  const track = tracks.find((tr) => tr.id === clip.trackId);
+  return [clip.name, clip.fileName, track?.name].some((t) => VOICE_WORD.test(plainWords(t)));
+}
+
+const SOLO_WORD = /\b(solo|solos)\b/i;
+
+/** Clipe do grupo Solos: está na pasta Solos ou tem "solo" no nome (Violão solo, Sax solo). */
+function isSoloClip(clip: AudioClip): boolean {
+  const { tracks } = useStore.getState();
+  const track = tracks.find((tr) => tr.id === clip.trackId);
+  const target = track?.parentId ?? clip.trackId;
+  return target === 'track-solos' || [clip.name, clip.fileName, track?.name].some((t) => SOLO_WORD.test(plainWords(t)));
+}
+
+/** Taxa da música inteira que vai para a IA de estrutura (a mesma do treino dela). */
+export const STRUCTURE_MODEL_RATE = 44100;
+
+/**
+ * Áudio das regiões automáticas, na régua, mono. A 22050 Hz: a mistura da banda (com as vozes), só as
+ * vozes e só o grupo Solos, quando existem. `forModel`: também a música inteira a 44,1 kHz, com a voz
+ * guia junto, para a IA de estrutura ouvir. Fica tudo neste computador.
+ */
+export async function structureAudio(songId: string, duration: number, stop: () => boolean, forModel = false): Promise<{
+  mix: Float32Array; voice: Float32Array | null; solos: Float32Array | null; sampleRate: number; modelMix: Float32Array | null;
+} | 'interrupted' | 'no-audio' | null> {
+  const mix = await bandRulerMono(songId, duration, stop);
+  if (mix === 'interrupted' || mix === 'no-audio' || mix === null) return mix;
+  const sameLength = (v: Float32Array) => {
+    const out = new Float32Array(mix.length);
+    out.set(v.subarray(0, mix.length));
+    return out;
+  };
+  let voice: Float32Array | null = null;
+  if (bandClips(songId).some(isVoiceClip)) {
+    const v = await bandRulerMono(songId, duration, stop, isVoiceClip);
+    if (v === 'interrupted') return v;
+    if (v instanceof Float32Array) voice = sameLength(v);
+  }
+  let solos: Float32Array | null = null;
+  if (bandClips(songId).some(isSoloClip)) {
+    const v = await bandRulerMono(songId, duration, stop, isSoloClip);
+    if (v === 'interrupted') return v;
+    if (v instanceof Float32Array) solos = sameLength(v);
+  }
+  let modelMix: Float32Array | null = null;
+  if (forModel) {
+    const v = await bandRulerMono(songId, duration, stop, undefined, STRUCTURE_MODEL_RATE, true);
+    if (v === 'interrupted') return v;
+    if (v instanceof Float32Array) modelMix = v;
+  }
+  return { mix, voice, solos, sampleRate: BAND_RATE, modelMix };
 }
 
 /**

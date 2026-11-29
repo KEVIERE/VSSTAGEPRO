@@ -21,6 +21,14 @@ FASTER_WHISPER_VERSION="1.2.1"
 CTRANSLATE2_VERSION="4.9.0"
 TOKENIZERS_VERSION="0.21.1"
 HF_HUB_VERSION="0.26.5"
+# Leitor de estrutura (regiões automáticas): All-In-One sem NATTEN, só no processador. Entra SEM as
+# dependências: o pacote puxa gráficos e outro separador que o programa não usa (ver
+# desktop/structureReader.py). SciPy 1.13.1 é o último com NumPy 1.x e pacote para Mac Intel.
+ALLIN1_VERSION="3.1.0"
+MADMOM_VERSION="0.2.0"
+OMEGACONF_VERSION="2.3.0"
+ANTLR_VERSION="4.9.3"
+SCIPY_VERSION="1.13.1"
 
 echo "======================================================"
 echo "Preparando Motor de IA Embutido para Arquitetura: $ARCH"
@@ -93,6 +101,10 @@ if [ "$ARCH" != "arm64" ]; then
     "numba==0.60.0" "llvmlite==0.43.0" "onnxruntime==1.19.2" \
     "tokenizers==0.22.2" "huggingface_hub==0.36.2"
 fi
+echo "3c. Instalando o leitor de estrutura: all-in-one-infer $ALLIN1_VERSION, madmom-infer $MADMOM_VERSION..."
+${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "all-in-one-infer==$ALLIN1_VERSION" "madmom-infer==$MADMOM_VERSION"
+${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --only-binary=:all: \
+  "omegaconf==$OMEGACONF_VERSION" "antlr4-python3-runtime==$ANTLR_VERSION" "scipy==$SCIPY_VERSION" "numpy==$NUMPY_VERSION"
 # nenhuma dependência do Demucs pode ter trocado a versão do NumPy por baixo
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "numpy==$NUMPY_VERSION"
 
@@ -119,6 +131,25 @@ fi
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -c "import demucs.pretrained; demucs.pretrained.get_model('htdemucs_6s')"
 # Windows (Git Bash) não tem shasum; usa sha256sum, como na conferência da cópia acima
 [ "$( (command -v shasum >/dev/null && shasum -a 256 "$MODEL_PATH" || sha256sum "$MODEL_PATH") | cut -d' ' -f1 | tr -d '\\')" = "$MODEL_SHA256" ] || { echo "::error::Os pesos do htdemucs_6s não conferem"; exit 1; }
+
+# Python do Windows não entende caminho do Git Bash (/d/a/...): passa no formato dele
+winpath() { if [ "$WIN" = 1 ]; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
+echo "4b. Baixando os pesos do leitor de estrutura (All-In-One, MIT, 8 arquivos de 1,4 MB)..."
+# Revisão travada no Hugging Face e SHA-256 de cada arquivo em desktop/structure-model.json.
+"$PY_BIN" - "$(winpath "$(pwd)/structure-model.json")" "$(winpath "$ENGINE_DIR")" <<'PY'
+import hashlib, json, os, sys, urllib.request
+manifest = json.load(open(sys.argv[1]))
+dest = os.path.join(sys.argv[2], manifest["folder"])
+os.makedirs(dest, exist_ok=True)
+for f in manifest["files"]:
+    url = f"https://huggingface.co/{manifest['repo']}/resolve/{manifest['revision']}/{f['path']}"
+    data = urllib.request.urlopen(url, timeout=120).read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != f["sha256"] or len(data) != f["size"]:
+        sys.exit(f"::error::peso {f['path']} não confere ({digest})")
+    open(os.path.join(dest, f["path"]), "wb").write(data)
+print("   pesos do leitor de estrutura conferidos")
+PY
 
 echo "5. Teste: versões e separação real de 3 s de áudio (WAV e MP3), do mesmo jeito que o programa chama..."
 # Mac de usuário comum: sem ffmpeg nem nada instalado além do sistema
@@ -167,6 +198,27 @@ for NAME in teste.wav testemp3.mp3; do
   echo "   ✓ $NAME separado nas 6 faixas"
 done
 rm -rf "$TEST_DIR"
+
+echo "5b. Teste: o leitor de estrutura ouve 20 s de faixas, do mesmo jeito que o programa chama..."
+STRUCT_DIR=$(mktemp -d)
+"${CLEAN_ENV[@]}" ${RUN[@]+"${RUN[@]}"} "$PY_BIN" - "$(winpath "$STRUCT_DIR")" <<'PY'
+import sys, numpy, soundfile
+sr = 44100
+t = numpy.arange(sr * 20) / sr
+rng = numpy.random.default_rng(2)
+for name, sig in {
+    "bass": 0.3 * numpy.sin(2 * numpy.pi * 55 * t),
+    "drums": 0.3 * (rng.standard_normal(t.size) * (numpy.sin(2 * numpy.pi * 2 * t) > 0.95)),
+    "other": 0.2 * numpy.sin(2 * numpy.pi * 330 * t),
+    "vocals": 0.2 * numpy.sin(2 * numpy.pi * 440 * t) * (t > 10),
+}.items():
+    soundfile.write(f"{sys.argv[1]}/{name}.wav", sig.astype("float32"), sr, subtype="PCM_16")
+PY
+"${CLEAN_ENV[@]}" ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -I "$(winpath "$(pwd)/structureReader.py")" --stems "$(winpath "$STRUCT_DIR")" \
+  --weights "$(winpath "$ENGINE_DIR/structure-model")" --out "$(winpath "$STRUCT_DIR/estrutura.json")" | tail -1 | grep -q '"ok": true' \
+  || { echo "::error::O leitor de estrutura não respondeu no teste"; exit 1; }
+rm -rf "$STRUCT_DIR"
+echo "   ✓ leitor de estrutura respondeu"
 
 if [ "$ARCH" != "arm64" ]; then
   echo "6. Teste: o motor de voz do Maestro abre..."

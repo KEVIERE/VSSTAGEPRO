@@ -21,6 +21,14 @@ type DragMode = 'move' | 'start' | 'end';
 const DRAG_THRESHOLD_PX = 3;
 const EDGE_PX = 6;
 
+/** Apaga todas as regiões da música de uma vez: uma mudança só no histórico, o Desfazer volta todas. */
+function removeAllSongRegions(songId: string) {
+  useStore.setState((s) => ({
+    songs: s.songs.map((sg) => (sg.id === songId ? { ...sg, regions: [] } : sg)),
+    queuedRegion: s.queuedRegion?.songId === songId ? null : s.queuedRegion,
+  }));
+}
+
 interface RegionLaneProps {
   song: Song;
   zoomH: number;
@@ -225,6 +233,13 @@ export const RegionLane = memo(function RegionLane({ song, zoomH, editingId, onE
           actions={[
             { label: 'Editar', icon: <Pencil size={14} />, hint: 'Nome, cor e loop', onClick: () => onEdit(menuId) },
             { label: 'Excluir', icon: <Trash2 size={14} />, danger: true, onClick: () => removeSongRegion(song.id, menuId) },
+            ...(regions.length > 1 ? [{
+              label: 'Excluir todas',
+              icon: <Trash2 size={14} />,
+              hint: `As ${regions.length} regiões desta música`,
+              danger: true,
+              onClick: () => removeAllSongRegions(song.id),
+            }] : []),
           ]}
         />
       )}

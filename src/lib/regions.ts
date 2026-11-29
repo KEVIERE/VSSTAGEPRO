@@ -13,9 +13,12 @@ export const REGION_COLORS: Array<{ name: string; value: string }> = [
 
 const SUGGESTED_NAMES = ['Intro', 'Verso', 'Pré-Refrão', 'Refrão', 'Ponte', 'Solo', 'Final'];
 
-/** Nomes prontos da janela de região. Cada parte tem sempre a mesma cor (Refrão vermelho, Ponte azul...). */
+/** Nomes prontos da janela de região. Cada parte tem sempre a mesma cor (Refrão vermelho, Ponte azul...).
+ * Verso 1, Verso 2, Verso 3... dividem a cor roxa: o número não conta na hora de achar a cor. */
 export const REGION_PRESETS: Array<{ name: string; color: string }> = [
   { name: 'Intro', color: '#30d158' },
+  { name: 'Verso 1', color: '#bf5af2' },
+  { name: 'Verso 2', color: '#bf5af2' },
   { name: 'Pré-refrão', color: '#ff9f0a' },
   { name: 'Refrão', color: '#ff453a' },
   { name: 'Ponte', color: '#0a84ff' },

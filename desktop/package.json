@@ -41,14 +41,17 @@
       "maestro-voice-model.json",
       "maestro-packs.json",
       "lyrics-model.json",
+      "structure-model.json",
       "drumPieceSeparator.py",
       "lyricsTranscriber.py",
+      "structureReader.py",
       "maestro-voice-model-cpu.json",
       "maestroVoiceCpu.py"
     ],
     "asarUnpack": [
       "drumPieceSeparator.py",
       "lyricsTranscriber.py",
+      "structureReader.py",
       "maestroVoiceCpu.py"
     ],
     "extraResources": [

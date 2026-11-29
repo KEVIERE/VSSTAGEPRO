@@ -6,7 +6,7 @@ import { Check, ChevronRight, ChevronDown, ZoomIn, ZoomOut, Plus, GripVertical, 
 import { runConsolidateMaestroIa } from '@/lib/maestroConsolidate';
 import SaveCancelButton from '@/components/SaveCancelButton';
 import AiRouteSuggestion from '@/components/AiRouteSuggestion';
-import { memo, useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } from 'react';
+import { memo, useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { anchoredScroll, clampZoom, pastEndReach, previewLow, previewTarget, reachWidthFor, thumbGeometry, timelineWidthFor, visibleWindow, zoomOutWindow } from '@/lib/zoomPreview';
 import { cancelImport } from '@/lib/importManager';
@@ -20,6 +20,8 @@ import { startPlayback, stopPlayback } from '@/lib/transportControl';
 import Playhead from '@/components/Playhead';
 import { formatRegionTime, freeSlotAt, presetColor, suggestRegionStyle } from '@/lib/regions';
 import { RegionNamePicker } from '@/components/LanePopover';
+import { getAutoRegionsStatus, startAutoRegions, subscribeAutoRegions } from '@/lib/autoRegions';
+import AutoRegionsStatus from '@/components/AutoRegionsStatus';
 import { RegionLane, RegionGuides } from '@/components/RegionLane';
 import { NarrationLane, NARRATION_LANE_HEIGHT } from '@/components/NarrationLane';
 import { cursorTime, lastPitch, lastVoice } from '@/lib/maestroVoice';
@@ -2687,7 +2689,9 @@ function TimelinePanel() {
 
   // Botão Região: guarda o ponto do cursor e abre a janela de nomes (Intro, Refrão...); a região
   // só é criada depois que a pessoa escolhe o nome.
-  const [regionSlot, setRegionSlot] = useState<{ songId: string; start: number; end: number } | null>(null);
+  // Sem espaço livre no cursor a janela abre do mesmo jeito: a geração automática ainda vale.
+  const [regionSlot, setRegionSlot] = useState<{ songId: string; start: number; end: number; full?: boolean } | null>(null);
+  const autoRegionsBusy = useSyncExternalStore(subscribeAutoRegions, getAutoRegionsStatus).state === 'working';
   const handleAddRegionAtCursor = () => {
     if (!song) return;
     const st = useStore.getState();
@@ -2695,12 +2699,18 @@ function TimelinePanel() {
       ? audioEngine.getCurrentTime()
       : st.transport.currentTime;
     const slot = freeSlotAt(song, snapTime(cursor, grid, snapStep));
-    if (!slot) { setNoSpaceHint(true); return; }
-    setRegionSlot({ songId: song.id, ...slot });
+    setRegionSlot(slot ? { songId: song.id, ...slot } : { songId: song.id, start: 0, end: 0, full: true });
+  };
+  // A janela fecha na hora: o andamento e o resultado ficam no painel do canto (AutoRegionsStatus).
+  const runAutoRegions = () => {
+    if (!song || autoRegionsBusy) return;
+    setRegionSlot(null);
+    void startAutoRegions(song.id, song.name);
   };
   const createRegionNamed = (name: string) => {
     const slot = regionSlot;
     setRegionSlot(null);
+    if (slot?.full) { setNoSpaceHint(true); return; }
     if (!song || !slot || slot.songId !== song.id) return;
     const id = `region-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
     const color = presetColor(name) ?? suggestRegionStyle(song.regions ?? []).color;
@@ -3358,18 +3368,21 @@ function TimelinePanel() {
                 className={`console-key flex-1 h-full flex items-center justify-center gap-1 px-1 text-[12px] disabled:pointer-events-none ${regionSlot ? 'is-lit-blue' : ''}`}
                 onClick={handleAddRegionAtCursor}
                 disabled={!song || timelineLocked}
-                title="Nova região no cursor: escolha Intro, Pré-refrão, Refrão, Ponte, Solo, Final ou escreva outro nome"
+                title="Nova região no cursor: escolha Intro, Verso, Pré-refrão, Refrão, Ponte, Solo, Final ou escreva outro nome. Ou gere as regiões automaticamente."
               >
                 <Plus size={12} className="shrink-0" />
                 <span className="leading-none">Região</span>
               </button>
             </div>
+            <AutoRegionsStatus />
             {regionSlot && (
               <RegionNamePicker
                 anchor="[data-region-button]"
                 title="Nova região"
                 onPick={createRegionNamed}
                 onClose={() => setRegionSlot(null)}
+                namesDisabled={regionSlot.full}
+                auto={{ busy: autoRegionsBusy, busyLabel: 'A IA já está ouvindo uma música...', existing: song?.regions?.length ?? 0, onRun: runAutoRegions }}
               />
             )}
           </div>

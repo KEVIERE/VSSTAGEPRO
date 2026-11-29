@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Wand2 } from 'lucide-react';
 import { REGION_PRESETS } from '@/lib/regions';
 
 /**
@@ -86,11 +87,21 @@ export function LaneActionMenu({ anchor, title, actions, onClose }: {
   );
 }
 
-/** Janela "Região": nomes prontos (Intro, Pré-refrão, Refrão, Ponte, Solo, Final) ou um nome escrito. */
-export function RegionNamePicker({ anchor, title, current, onPick, onClose }: {
+/** Janela "Região": nomes prontos (Intro, Verso 1, Verso 2, Pré-refrão, Refrão, Ponte, Solo, Final) ou um nome escrito. */
+export function RegionNamePicker({ anchor, title, current, onPick, onClose, auto, namesDisabled }: {
   anchor: string; title: string; current?: string; onPick: (name: string) => void; onClose: () => void;
+  /** Tecla "Gerar regiões automaticamente". Com regiões na música, pede um segundo toque antes de trocar. */
+  auto?: { busy: boolean; busyLabel?: string; existing: number; onRun: () => void };
+  /** Sem espaço livre no cursor: os nomes ficam apagados, só a geração automática funciona. */
+  namesDisabled?: boolean;
 }) {
   const [custom, setCustom] = useState('');
+  const [confirmAuto, setConfirmAuto] = useState(false);
+  const runAuto = () => {
+    if (!auto || auto.busy) return;
+    if (auto.existing > 0 && !confirmAuto) { setConfirmAuto(true); return; }
+    auto.onRun();
+  };
   const inputRef = useRef<HTMLInputElement>(null);
   const pickCustom = () => {
     const name = custom.trim();
@@ -99,12 +110,26 @@ export function RegionNamePicker({ anchor, title, current, onPick, onClose }: {
   return (
     <Popover anchor={anchor} width={252} label={title} onClose={onClose}>
       <span className="console-legend px-1">{title}</span>
+      {auto && (
+        <button
+          className="console-key is-lit-amber flex items-center justify-center gap-2 h-9 px-2.5 text-[13px] font-semibold disabled:opacity-60"
+          onClick={runAuto}
+          disabled={auto.busy}
+          title="A IA ouve a música neste computador e marca intro, versos, pré-refrão, refrão, ponte, solo e final, com as bordas no compasso. Usa a voz guia e o grupo Solos."
+        >
+          <Wand2 size={13} className={`shrink-0 ${auto.busy ? 'animate-pulse' : ''}`} />
+          <span className="truncate">
+            {auto.busy ? auto.busyLabel ?? 'Analisando a música...' : confirmAuto ? `Trocar as ${auto.existing} regiões? Toque de novo` : 'Gerar regiões automaticamente'}
+          </span>
+        </button>
+      )}
       <div className="grid grid-cols-2 gap-1.5">
         {REGION_PRESETS.map((p) => (
           <button
             key={p.name}
-            className={`console-key flex items-center gap-2 h-9 px-2.5 text-[13px] font-semibold ${current === p.name ? 'is-lit-blue' : ''}`}
+            className={`console-key flex items-center gap-2 h-9 px-2.5 text-[13px] font-semibold disabled:opacity-40 ${current === p.name ? 'is-lit-blue' : ''}`}
             onClick={() => onPick(p.name)}
+            disabled={namesDisabled || auto?.busy}
           >
             <span className="w-2.5 h-2.5 rounded-full shrink-0 shadow-[0_0_6px_currentColor]" style={{ backgroundColor: p.color, color: p.color }} />
             <span className="truncate">{p.name}</span>
