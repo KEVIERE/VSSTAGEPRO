@@ -103,8 +103,10 @@ if [ "$ARCH" != "arm64" ]; then
 fi
 echo "3c. Instalando o leitor de estrutura: all-in-one-infer $ALLIN1_VERSION, madmom-infer $MADMOM_VERSION..."
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "all-in-one-infer==$ALLIN1_VERSION" "madmom-infer==$MADMOM_VERSION"
+# o antlr4 4.9.3 (que o omegaconf pede) só existe em código-fonte: Python puro, monta em qualquer processador
+${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet "antlr4-python3-runtime==$ANTLR_VERSION"
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --only-binary=:all: \
-  "omegaconf==$OMEGACONF_VERSION" "antlr4-python3-runtime==$ANTLR_VERSION" "scipy==$SCIPY_VERSION" "numpy==$NUMPY_VERSION"
+  "omegaconf==$OMEGACONF_VERSION" "scipy==$SCIPY_VERSION" "numpy==$NUMPY_VERSION"
 # nenhuma dependência do Demucs pode ter trocado a versão do NumPy por baixo
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "numpy==$NUMPY_VERSION"
 
