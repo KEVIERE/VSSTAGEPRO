@@ -112,6 +112,33 @@
         "NSLocalNetworkUsageDescription": "O VS Stage usa a rede local para enviar o show aos celulares dos músicos, ao produtor e à tela do palco.",
         "NSBonjourServices": [
           "_http._tcp"
+        ],
+        "UTExportedTypeDeclarations": [
+          {
+            "UTTypeIdentifier": "com.vsstage.app.project",
+            "UTTypeDescription": "Projeto VS Stage",
+            "UTTypeConformsTo": [
+              "public.data"
+            ],
+            "UTTypeIconFile": "project-file.icns",
+            "UTTypeTagSpecification": {
+              "public.filename-extension": [
+                "vss",
+                "vsc"
+              ]
+            }
+          }
+        ],
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Projeto VS Stage",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner",
+            "LSItemContentTypes": [
+              "com.vsstage.app.project"
+            ],
+            "CFBundleTypeIconFile": "project-file.icns"
+          }
         ]
       }
     },

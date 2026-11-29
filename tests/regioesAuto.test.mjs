@@ -232,3 +232,13 @@ test('leitor de estrutura do instalador: 8 pesos MIT com SHA-256 e tamanho', asy
   assert.ok(pkg.build.asarUnpack.includes('structureReader.py'));
   assert.ok(pkg.build.files.includes('structure-model.json'));
 });
+
+test('ícone do arquivo de projeto: o Mac recebe o tipo declarado (macOS 13 em diante exige)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const build = JSON.parse(readFileSync(new URL('../desktop/package.json', import.meta.url), 'utf8')).build;
+  const uti = build.mac.extendInfo.UTExportedTypeDeclarations[0];
+  assert.deepEqual(uti.UTTypeTagSpecification['public.filename-extension'], ['vss', 'vsc']);
+  assert.equal(uti.UTTypeIconFile, 'project-file.icns');
+  assert.deepEqual(build.mac.extendInfo.CFBundleDocumentTypes[0].LSItemContentTypes, [uti.UTTypeIdentifier]);
+  assert.equal(build.fileAssociations[0].icon, 'project-file.icns');
+});
