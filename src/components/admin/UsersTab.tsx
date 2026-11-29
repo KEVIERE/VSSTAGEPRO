@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, BadgeCheck, Ban, CheckCircle2, ChevronLeft, ChevronRight, Clock, CreditCard, ExternalLink, Gift, Mail, MessageCircle, RefreshCw, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
+import { AlertTriangle, BadgeCheck, Ban, CheckCircle2, ChevronLeft, ChevronRight, Clock, Copy, CreditCard, ExternalLink, Gift, KeyRound, Mail, MessageCircle, RefreshCw, Search, ShieldCheck, Trash2, Unlock, X } from 'lucide-react';
 import { friendlyError } from '@/lib/friendlyError';
 import { personWhatsAppUrl } from '@/lib/support';
 import { adminApi, dateTime, money, num, paymentMethodLabel, relative, STATE_CLS, STATE_LABEL } from '@/components/admin/adminApi';
@@ -325,6 +325,7 @@ export default function UsersTab({ onCompose }: { onCompose?: (person: OutreachP
 
       {selected && (
         <UserDrawer
+          key={selected.id}
           user={selected} partner={partners.has(selected.id)} onClose={() => setSelected(null)}
           onChanged={async () => { await Promise.all([load(), loadPartners()]); }}
           onCompose={onCompose}
@@ -334,6 +335,16 @@ export default function UsersTab({ onCompose }: { onCompose?: (person: OutreachP
   );
 }
 
+// Senha provisória fácil de ditar: só minúsculas e algarismos, sem os que se confundem
+// (l, o, i, 0, 1), em três blocos: "abcd-efgh-jkmn".
+const PW_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+function newTempPassword(): string {
+  const buf = new Uint32Array(12);
+  crypto.getRandomValues(buf);
+  const c = Array.from(buf, (n) => PW_CHARS[n % PW_CHARS.length]).join('');
+  return `${c.slice(0, 4)}-${c.slice(4, 8)}-${c.slice(8, 12)}`;
+}
+
 function UserDrawer({ user, partner, onClose, onChanged, onCompose }: { user: AdminUser; partner: boolean; onClose: () => void; onChanged: () => Promise<void>; onCompose?: (person: OutreachPerson) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -341,7 +352,50 @@ function UserDrawer({ user, partner, onClose, onChanged, onCompose }: { user: Ad
   const [days, setDays] = useState('');
   const [reason, setReason] = useState('');
 
+  // Senha nova definida pelo admin (nunca dá para ver a senha atual)
+  const [newPw, setNewPw] = useState('');
+  const [pwSignOut, setPwSignOut] = useState(true);
+  // senha que foi salva de fato (o botão de copiar usa esta, não o campo)
+  const [savedPw, setSavedPw] = useState<string | null>(null);
+  const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
+
   useEffect(() => { setMsg(null); setReason(''); }, [user.id]);
+
+  const setPassword = async () => {
+    const pw = newPw.trim();
+    if (pw !== newPw) setNewPw(pw);
+    if (pw.length < 8) { setMsg({ ok: false, text: friendlyError('admin_password_invalid') }); return; }
+    const ok = window.confirm(`Definir a senha nova para ${user.email}?${pwSignOut ? '\n\nA conta vai sair de todos os computadores e celulares em até 1 hora.' : ''}`);
+    if (!ok) return;
+    setBusy('pw');
+    setMsg(null);
+    setCopied(null);
+    try {
+      const r = await adminApi.setUserPassword(user.id, pw, pwSignOut);
+      setSavedPw(pw);
+      setMsg({
+        ok: true,
+        text: pwSignOut && !r.signedOut
+          ? 'Senha trocada. Não deu para desconectar os aparelhos: quem já estava dentro continua até sair.'
+          : `Senha trocada. Passe a senha nova para a pessoa e peça para ela trocar depois de entrar.${pwSignOut ? ' Os aparelhos que estavam dentro saem em até 1 hora.' : ''}`,
+      });
+    } catch (e) {
+      setMsg({ ok: false, text: friendlyError((e as Error).message) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const copySaved = async () => {
+    if (!savedPw) return;
+    try {
+      await navigator.clipboard.writeText(savedPw);
+      setCopied('ok');
+    } catch {
+      setCopied('fail');
+    }
+    window.setTimeout(() => setCopied(null), 2500);
+  };
 
   const run = async (key: string, fn: () => Promise<void>, done: string) => {
     setBusy(key);
@@ -448,6 +502,36 @@ function UserDrawer({ user, partner, onClose, onChanged, onCompose }: { user: Ad
                   </a>
                 )}
               </div>
+            </div>
+          </Section>
+
+          <Section icon={KeyRound} title="Senha"
+            hint="Ninguém consegue ver a senha atual: ela fica guardada embaralhada. Aqui você define uma senha nova, para quem esqueceu e não recebe o e-mail de recuperação, ou para conta invadida. A troca fica no histórico, sem a senha."
+          >
+            <div className="flex gap-1.5">
+              <input
+                className={`${input} font-mono`} type="text" value={newPw} autoComplete="off" spellCheck={false}
+                disabled={busy === 'pw'}
+                onChange={(e) => setNewPw(e.target.value)}
+                placeholder="Senha nova (mínimo 8 caracteres)" aria-label="Senha nova"
+              />
+              <button type="button" className={btnGhost} disabled={!!busy} onClick={() => setNewPw(newTempPassword())} title="Gerar uma senha fácil de ditar">
+                Gerar
+              </button>
+            </div>
+            <label className="flex items-center gap-2 mt-2 text-xs text-logic-text-dim cursor-pointer select-none">
+              <input type="checkbox" checked={pwSignOut} disabled={busy === 'pw'} onChange={(e) => setPwSignOut(e.target.checked)} />
+              Desconectar de todos os computadores e celulares (em até 1 hora)
+            </label>
+            <div className="flex flex-wrap gap-1.5 mt-2">
+              <button type="button" className={btnPrimary} disabled={!!busy || newPw.trim().length < 8 || newPw.trim() === savedPw} onClick={setPassword}>
+                <KeyRound size={13} /> {busy === 'pw' ? 'Salvando…' : 'Definir nova senha'}
+              </button>
+              {savedPw && (
+                <button type="button" className={btnGhost} onClick={copySaved} title="Copiar a senha que foi salva">
+                  <Copy size={13} /> {copied === 'ok' ? 'Senha copiada' : copied === 'fail' ? 'Copie do campo' : 'Copiar senha salva'}
+                </button>
+              )}
             </div>
           </Section>
 

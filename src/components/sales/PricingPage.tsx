@@ -34,9 +34,13 @@ import WhatsAppButton from './WhatsAppButton';
 import { clearLocalSession, supabase } from '@/lib/supabaseClient';
 import { friendlyError } from '@/lib/friendlyError';
 import { signInWithGoogle } from '@/lib/authFlow';
+import GoogleButton, { OrDivider } from '@/components/auth/GoogleButton';
+import { TermsNotice } from '@/components/auth/TermsCheck';
+import { termsAcceptance } from '@/lib/legal';
 import { metaCompleteRegistration, metaViewContent } from '@/lib/metaPixel';
 import PixCheckout from '@/components/PixCheckout';
-import { AccessCard } from '@/components/access/AccessChrome';
+import { AccessCard, AccessNotice, AccessTitle } from '@/components/access/AccessChrome';
+import Field from '@/components/auth/Field';
 import { resolveAffiliateCoupon } from '@/lib/affiliateApi';
 
 export type Plan = 'monthly' | 'yearly';
@@ -212,7 +216,7 @@ export default function PricingPage() {
             email,
             password,
             options: {
-              data: { name: authName.trim() || undefined },
+              data: { name: authName.trim() || undefined, ...termsAcceptance() },
               emailRedirectTo: `${window.location.origin}/#planos`,
             },
           });
@@ -736,210 +740,145 @@ export default function PricingPage() {
         </div>
       )}
 
-      {/* MODAL DE AUTENTICAÇÃO PARA CHECKOUT */}
+      {/* Entrar ou criar conta para assinar: módulo da mesa, igual ao programa e ao download */}
       {authModalOpen && (
         <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md apple-fade-in"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md apple-fade-in overflow-y-auto"
           onClick={() => setAuthModalOpen(false)}
         >
-          <div
-            className="relative w-full max-w-md bg-[#1d1d1f] border border-white/[0.14] rounded-2xl shadow-2xl overflow-hidden p-6 sm:p-7"
+          <AccessCard
+            role="dialog" aria-modal="true" aria-label="Entrar para assinar" width={440} className="max-w-full my-auto"
             onClick={(e) => e.stopPropagation()}
+            label={authMode === 'forgot' ? 'Recuperar senha' : authMode === 'signup' ? 'Criar conta' : 'Entrar'}
+            status={(
+              <button type="button" className="console-key w-7 h-6 flex items-center justify-center" onClick={() => setAuthModalOpen(false)} aria-label="Fechar">
+                <X size={13} />
+              </button>
+            )}
           >
-            {/* Fechar */}
-            <button
-              onClick={() => setAuthModalOpen(false)}
-              className="absolute top-4 right-4 p-1.5 rounded-lg text-apple-text-secondary hover:text-white hover:bg-white/10 transition-colors"
-              aria-label="Fechar"
-            >
-              <X size={18} />
-            </button>
-
-            {/* Topo do Modal */}
-            <div className="text-center mb-6">
-              <div className="mx-auto w-12 h-12 mb-3 rounded-2xl bg-[#0071e3]/15 border border-[#0071e3]/30 flex items-center justify-center text-[#2997ff]">
-                {authMode === 'forgot' ? <KeyRound size={24} /> : <CreditCard size={24} />}
-              </div>
-              <h2 className="text-xl font-semibold text-white">
-                {authMode === 'forgot'
-                  ? 'Recuperar Senha'
-                  : authMode === 'signup'
-                  ? 'Criar conta para assinar'
-                  : 'Entre na sua conta para assinar'}
-              </h2>
-              <p className="text-sm text-apple-text-secondary mt-1.5">
-                {authMode === 'forgot'
-                  ? 'Digite seu e-mail para receber as instruções de recuperação.'
+            <div className="px-6 sm:px-8 pt-7 pb-7 space-y-3.5">
+              <AccessTitle
+                title={authMode === 'forgot' ? 'Recuperar senha' : authMode === 'signup' ? 'Crie sua conta' : 'Entre para assinar'}
+                subtitle={authMode === 'forgot'
+                  ? 'Digite seu e-mail para receber o link de nova senha.'
                   : selectedPlan === 'yearly'
-                  ? `Você escolheu o Plano Anual (${YEARLY_PRICE}/ano)`
-                  : `Você escolheu o Plano Mensal (${MONTHLY_PRICE}/mês)`}
-              </p>
-            </div>
+                  ? `Plano Anual: ${YEARLY_PRICE}/ano`
+                  : `Plano Mensal: ${MONTHLY_PRICE}/mês`}
+              />
 
-            {/* Alternador Criar Conta / Entrar (oculto no modo esqueci senha) */}
-            {authMode !== 'forgot' && (
-              <div className="grid grid-cols-2 gap-1 p-1 bg-black/40 rounded-xl mb-5 border border-white/10">
-                <button
-                  type="button"
-                  onClick={() => { setAuthMode('login'); setAuthError(null); setAuthSuccessMsg(null); }}
-                  className={`py-2 text-xs font-semibold rounded-lg transition-colors ${authMode === 'login' ? 'bg-[#0071e3] text-white shadow' : 'text-apple-text-secondary hover:text-white'}`}
-                >
-                  Já Tenho Conta
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setAuthMode('signup'); setAuthError(null); setAuthSuccessMsg(null); }}
-                  className={`py-2 text-xs font-semibold rounded-lg transition-colors ${authMode === 'signup' ? 'bg-[#0071e3] text-white shadow' : 'text-apple-text-secondary hover:text-white'}`}
-                >
-                  Criar Nova Conta
-                </button>
-              </div>
-            )}
-
-            {authError && (
-              <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs text-center leading-relaxed">
-                {authError}
-              </div>
-            )}
-
-            {authSuccessMsg ? (
-              <div className="p-4 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-center space-y-3">
-                <p className="text-xs text-emerald-400 font-semibold leading-relaxed">✓ {authSuccessMsg}</p>
-                {authMode === 'forgot' ? (
-                  <button
-                    type="button"
-                    onClick={() => { setAuthMode('login'); setAuthSuccessMsg(null); setAuthError(null); }}
-                    className="text-xs text-white bg-white/10 hover:bg-white/20 px-4 py-2 rounded-lg font-semibold transition-colors"
-                  >
-                    Voltar para Entrar
-                  </button>
-                ) : (
-                  <p className="text-2xs text-apple-text-secondary">
-                    Após confirmar seu e-mail, volte a esta página para concluir o pagamento.
-                  </p>
-                )}
-              </div>
-            ) : (
-              <form onSubmit={handleAuthSubmit} className="space-y-4">
-                {authMode === 'signup' && (
-                  <div>
-                    <label className="block text-2xs font-semibold uppercase tracking-wide text-apple-text-secondary mb-1.5">
-                      Seu Nome
-                    </label>
-                    <input
-                      type="text"
-                      value={authName}
-                      onChange={(e) => setAuthName(e.target.value)}
-                      placeholder="Seu nome completo"
-                      autoFocus
-                      className="w-full bg-black/40 text-sm text-white px-3.5 py-2.5 rounded-xl border border-white/15 outline-none focus:border-[#0071e3] transition-colors placeholder:text-apple-text-secondary"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-2xs font-semibold uppercase tracking-wide text-apple-text-secondary mb-1.5">
-                    Seu E-mail
-                  </label>
-                  <input
-                    type="email"
-                    value={authEmail}
-                    onChange={(e) => setAuthEmail(e.target.value)}
-                    placeholder="seuemail@exemplo.com"
-                    required
-                    autoFocus={authMode !== 'signup'}
-                    className="w-full bg-black/40 text-sm text-white px-3.5 py-2.5 rounded-xl border border-white/15 outline-none focus:border-[#0071e3] transition-colors placeholder:text-apple-text-secondary"
-                  />
+              {authMode !== 'forgot' && (
+                <div className="console-well grid grid-cols-2 gap-1 p-1 rounded-md" role="tablist" aria-label="Entrar ou criar conta">
+                  {(['login', 'signup'] as const).map((m) => (
+                    <button
+                      key={m} type="button" role="tab" aria-selected={authMode === m}
+                      onClick={() => { setAuthMode(m); setAuthError(null); setAuthSuccessMsg(null); }}
+                      className={`console-key h-9 text-[0.98rem] ${authMode === m ? 'is-lit-amber' : ''}`}
+                    >
+                      {m === 'login' ? 'Já tenho conta' : 'Criar conta'}
+                    </button>
+                  ))}
                 </div>
+              )}
 
-                {authMode !== 'forgot' && (
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label className="block text-2xs font-semibold uppercase tracking-wide text-apple-text-secondary">
-                        Sua Senha
-                      </label>
-                      {authMode === 'login' && (
-                        <button
-                          type="button"
-                          onClick={() => { setAuthMode('forgot'); setAuthError(null); }}
-                          className="text-2xs text-apple-text-secondary hover:text-[#2997ff] transition-colors"
-                        >
-                          Esqueci minha senha
-                        </button>
-                      )}
-                    </div>
+              {authError && <AccessNotice tone="red"><p>{authError}</p></AccessNotice>}
+
+              {authSuccessMsg ? (
+                <AccessNotice tone="green">
+                  <p>{authSuccessMsg}</p>
+                  {authMode === 'forgot' ? (
+                    <button
+                      type="button"
+                      onClick={() => { setAuthMode('login'); setAuthSuccessMsg(null); setAuthError(null); }}
+                      className="font-semibold text-logic-lcd-amber hover:underline"
+                    >
+                      Voltar para entrar
+                    </button>
+                  ) : (
+                    <p className="text-logic-text-dim">Depois de confirmar o e-mail, volte a esta página para concluir o pagamento.</p>
+                  )}
+                </AccessNotice>
+              ) : (
+                <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+                  {authMode !== 'forgot' && (
+                    <>
+                      <GoogleButton
+                        label={authMode === 'signup' ? 'Criar conta com o Google' : 'Continuar com o Google'}
+                        disabled={authBusy}
+                        onClick={() => {
+                          void signInWithGoogle().catch((err) => setAuthError(friendlyError(err.message)));
+                        }}
+                      />
+                      <TermsNotice />
+                      <OrDivider />
+                    </>
+                  )}
+                  {authMode === 'signup' && (
+                    <Field icon={User} value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
+                  )}
+                  <Field
+                    icon={Mail} type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder={authMode === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} autoComplete="email" required
+                  />
+                  {authMode !== 'forgot' && (
                     <div className="relative">
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={authPassword}
-                        onChange={(e) => setAuthPassword(e.target.value)}
-                        placeholder="Mínimo de 6 caracteres"
-                        required
-                        minLength={6}
-                        className="w-full bg-black/40 text-sm text-white px-3.5 py-2.5 pr-10 rounded-xl border border-white/15 outline-none focus:border-[#0071e3] transition-colors placeholder:text-apple-text-secondary"
+                      <Field
+                        icon={Lock} type={showPassword ? 'text' : 'password'} value={authPassword} onChange={(e) => setAuthPassword(e.target.value)}
+                        placeholder={authMode === 'login' ? 'Senha' : 'Senha (mínimo 6 caracteres)'}
+                        autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} required minLength={6}
+                        className="pr-10"
                       />
                       <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
+                        type="button" onClick={() => setShowPassword((v) => !v)}
                         aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-apple-text-secondary hover:text-white transition-colors"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded text-logic-text-muted hover:text-logic-text transition"
                       >
-                        {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                        {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
                       </button>
                     </div>
-                  </div>
-                )}
-
-                {authMode !== 'forgot' && (
-                  <button
-                    type="button" disabled={authBusy}
-                    onClick={() => void signInWithGoogle().catch((err) => setAuthError(friendlyError(err.message)))}
-                    className="w-full py-2.5 rounded-xl border border-white/[0.14] text-white/[0.9] text-sm font-semibold flex items-center justify-center gap-2 hover:bg-white/10 transition disabled:opacity-50 mb-3"
-                  >
-                    <span className="text-white/[0.8]">G</span> Continuar com o Google
-                  </button>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={authBusy || !authEmail.trim() || (authMode !== 'forgot' && authPassword.length < 6)}
-                  className="w-full h-12 rounded-xl btn-apple-blue text-white font-semibold text-sm flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-50 mt-2"
-                >
-                  {authBusy ? (
-                    <Loader2 size={18} className="animate-spin text-white" />
-                  ) : authMode === 'forgot' ? (
-                    <KeyRound size={18} />
-                  ) : (
-                    <CreditCard size={18} />
                   )}
-                  <span>
-                    {authMode === 'forgot'
-                      ? 'Enviar Link de Recuperação'
-                      : authMode === 'signup'
-                      ? 'Criar Conta e Prosseguir para Pagamento'
-                      : 'Entrar e Prosseguir para Pagamento'}
-                  </span>
-                </button>
+                  {authMode === 'login' && (
+                    <div className="text-right">
+                      <button type="button" onClick={() => { setAuthMode('forgot'); setAuthError(null); }} className="access-link inline-flex items-center gap-1.5">
+                        <KeyRound size={12} /> Esqueci minha senha
+                      </button>
+                    </div>
+                  )}
 
-                {authMode === 'forgot' && (
-                  <button
-                    type="button"
-                    onClick={() => { setAuthMode('login'); setAuthError(null); setAuthSuccessMsg(null); }}
-                    className="w-full text-center text-xs text-apple-text-secondary hover:text-white transition-colors flex items-center justify-center gap-1.5 pt-1"
-                  >
-                    <ChevronLeft size={14} /> Voltar para entrar
-                  </button>
-                )}
-              </form>
-            )}
+                  <div className="pt-1">
+                    <button
+                      type="submit"
+                      disabled={authBusy || !authEmail.trim() || (authMode !== 'forgot' && authPassword.length < 6)}
+                      className="access-key"
+                    >
+                      {authBusy ? <Loader2 size={16} className="animate-spin" /> : authMode === 'forgot' ? <KeyRound size={16} /> : <CreditCard size={16} />}
+                      {authMode === 'forgot'
+                        ? 'Enviar link de recuperação'
+                        : authMode === 'signup'
+                        ? 'Criar conta e ir para o pagamento'
+                        : 'Entrar e ir para o pagamento'}
+                    </button>
+                  </div>
 
-            <div className="mt-5 text-center text-2xs text-apple-text-secondary">
-              Depois de entrar, o pagamento abre na página segura da InfinitePay,
-              onde você escolhe PIX ou cartão.
+                  {authMode === 'forgot' && (
+                    <div className="text-center pt-1">
+                      <button
+                        type="button"
+                        onClick={() => { setAuthMode('login'); setAuthError(null); setAuthSuccessMsg(null); }}
+                        className="access-link inline-flex items-center gap-1.5"
+                      >
+                        <ChevronLeft size={12} /> Voltar para entrar
+                      </button>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              <p className="console-legend text-[0.7rem] leading-relaxed text-center pt-1 flex items-start justify-center gap-1.5">
+                <ShieldCheck size={12} className="shrink-0 mt-[1px] text-logic-lcd-green" />
+                <span>Depois de entrar, o pagamento abre na página segura da InfinitePay, onde você escolhe PIX ou cartão.</span>
+              </p>
             </div>
-          </div>
+          </AccessCard>
         </div>
       )}
     </div>

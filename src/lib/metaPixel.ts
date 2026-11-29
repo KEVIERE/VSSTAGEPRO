@@ -196,6 +196,17 @@ export function metaRegistrationFromSession(user: { id?: string; created_at?: st
   metaCompleteRegistration(user.id);
 }
 
+/**
+ * Clique em baixar o instalador. O download não pede conta (a conta é criada no programa,
+ * onde o Pixel não roda), então este é o sinal de interesse que a campanha recebe do site.
+ * Uma vez por página aberta, mesmo que a pessoa clique em mais de um instalador.
+ */
+let leadSent = false;
+export function metaDownload(arch: string) {
+  if (leadSent || !enabled()) return;
+  if (track('Lead', { content_name: 'Download do instalador', content_category: arch, currency: 'BRL', value: 0 })) leadSent = true;
+}
+
 /** Link de pagamento aberto (Mensal ou Anual), com o valor que a pessoa vai pagar. */
 export function metaInitiateCheckout(charge: ChargeLike) {
   if (charge.status !== 'pending') return;

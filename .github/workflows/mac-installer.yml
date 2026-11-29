@@ -303,6 +303,7 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           BUILD_NUMBER: ${{ github.run_number }}
@@ -356,7 +357,9 @@ jobs:
             done
             rm -rf "$WORK"
             if [ "$ARCH" = arm64 ]; then LABEL="Apple Silicon (M1, M2, M3, M4)"; else LABEL="Intel"; fi
-            BUILDS="$BUILDS{\"arch\":\"$ARCH\",\"label\":\"$LABEL\",\"file\":\"$(basename "$DMG")\",\"size\":$SIZE,\"sha256\":\"$SHA\",\"parts\":[${PARTS%,}]},"
+            # assinatura da atualização automática (desktop/updateSignature.js); sem a chave, para aqui
+            SIG=$(node desktop/scripts/signBuild.cjs "$ARCH" "$VERSION" "$BUILD_NUMBER" "$(basename "$DMG")" "$SIZE" "$SHA")
+            BUILDS="$BUILDS{\"arch\":\"$ARCH\",\"label\":\"$LABEL\",\"file\":\"$(basename "$DMG")\",\"size\":$SIZE,\"sha256\":\"$SHA\",\"sig\":\"$SIG\",\"parts\":[${PARTS%,}]},"
           done
           PUBLISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           printf '{"version":"%s","build":%s,"published":"%s","required":false,"builds":[%s]}' "$VERSION" "$BUILD_NUMBER" "$PUBLISHED" "${BUILDS%,}" > manifest.json
@@ -507,6 +510,7 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           BUILD_NUMBER: ${{ github.run_number }}
           VERSION: ${{ needs.mac.outputs.version }}
         run: |
@@ -536,8 +540,9 @@ jobs:
           done
           rm -rf "$WORK"
           PUBLISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          printf '{"version":"%s","build":%s,"published":"%s","required":false,"builds":[{"arch":"x64-legacy","label":"Intel com macOS 10.15","file":"%s","size":%s,"sha256":"%s","parts":[%s]}]}' \
-            "$VERSION" "$BUILD_NUMBER" "$PUBLISHED" "$(basename "$DMG")" "$SIZE" "$SHA" "${PARTS%,}" > manifest.json
+          SIG=$(node desktop/scripts/signBuild.cjs x64-legacy "$VERSION" "$BUILD_NUMBER" "$(basename "$DMG")" "$SIZE" "$SHA")
+          printf '{"version":"%s","build":%s,"published":"%s","required":false,"builds":[{"arch":"x64-legacy","label":"Intel com macOS 10.15","file":"%s","size":%s,"sha256":"%s","sig":"%s","parts":[%s]}]}' \
+            "$VERSION" "$BUILD_NUMBER" "$PUBLISHED" "$(basename "$DMG")" "$SIZE" "$SHA" "$SIG" "${PARTS%,}" > manifest.json
           # manifest por último: a página só oferece o instalador quando todas as partes subiram
           upload manifest.json mac/legacy/manifest.json
           # guarda só as 2 últimas versões legacy na VPS
@@ -620,6 +625,7 @@ jobs:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           BUILD_NUMBER: ${{ github.run_number }}
           VERSION: ${{ needs.mac.outputs.version }}
         run: |
@@ -652,8 +658,9 @@ jobs:
           done
           rm -rf "$WORK"
           PUBLISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          printf '{"version":"%s","build":%s,"published":"%s","required":false,"builds":[{"arch":"x64","label":"Windows 10 e 11 (64 bits)","file":"%s","size":%s,"sha256":"%s","parts":[%s]}]}' \
-            "$VERSION" "$BUILD_NUMBER" "$PUBLISHED" "$(basename "$EXE")" "$SIZE" "$SHA" "${PARTS%,}" > manifest.json
+          SIG=$(node desktop/scripts/signBuild.cjs x64 "$VERSION" "$BUILD_NUMBER" "$(basename "$EXE")" "$SIZE" "$SHA")
+          printf '{"version":"%s","build":%s,"published":"%s","required":false,"builds":[{"arch":"x64","label":"Windows 10 e 11 (64 bits)","file":"%s","size":%s,"sha256":"%s","sig":"%s","parts":[%s]}]}' \
+            "$VERSION" "$BUILD_NUMBER" "$PUBLISHED" "$(basename "$EXE")" "$SIZE" "$SHA" "$SIG" "${PARTS%,}" > manifest.json
           # manifest por último: a página só oferece o instalador quando todas as partes subiram
           upload manifest.json win/manifest.json
           # guarda só as 2 últimas versões do Windows na VPS

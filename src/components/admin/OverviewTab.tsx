@@ -8,7 +8,6 @@ import {
   Clock,
   Copy,
   CreditCard,
-  ExternalLink,
   Laptop,
   MessageCircle,
   Plus,
@@ -537,18 +536,6 @@ export default function OverviewTab() {
 
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
                             <div className="flex items-center justify-end gap-1.5">
-                              {sub.stripeCustomerId && (
-                                <a
-                                  href={`https://dashboard.stripe.com/customers/${sub.stripeCustomerId}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white text-2xs font-bold transition flex items-center gap-1 border border-white/10"
-                                >
-                                  <CreditCard size={11} />
-                                  <span>Stripe</span>
-                                  <ExternalLink size={10} />
-                                </a>
-                              )}
                               <button
                                 type="button"
                                 onClick={() => handleBlockUser(sub.userId, sub.email)}

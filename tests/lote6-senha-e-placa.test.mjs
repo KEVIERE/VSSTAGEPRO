@@ -223,7 +223,7 @@ test('conferência da conta: uma por vez para a mesma conta', async () => {
 
 test('conferência nova para quem acabou de mudar algo no servidor; compartilhada no resto', () => {
   const fresh = [...access.matchAll(/loadLicense\(NET_WAIT_MS, true\)/g)].length;
-  assert.equal(fresh, 6, 'desconectar o outro Mac, pagamento, internet de volta, código, "Tentar de novo" e "Já assinei"');
+  assert.equal(fresh, 7, 'desconectar o outro Mac, pagamento, internet de volta, código, "Tentar de novo", "Já assinei" e "Conferir de novo"');
   assert.match(access, /window\.addEventListener\(LICENSE_REFRESH_EVENT, refreshNow\);\s*window\.addEventListener\('focus', refresh\);/);
   assert.match(access, /window\.addEventListener\('online', refreshNow\);/);
   assert.match(access, /await loadLicense\(got === 'timeout' \? 0 : NET_WAIT_MS\)/, 'abertura: compartilhada com o INITIAL_SESSION');

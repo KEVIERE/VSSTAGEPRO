@@ -37,7 +37,13 @@ Ele avisa no Telegram no início e no fim. Leva cerca de 15 minutos.
 5. Acompanhe em segundo plano: `gh run watch <id> --interval 30 --exit-status`.
 6. Confira o resultado:
    - `gh run view <id>` mostra cada etapa. Se algo falhar, as anotações dizem o motivo.
-   - `curl -s https://download.vsstagepro.com.br/mac/manifest.json` precisa mostrar a versão nova.
+   - **Regra do dono: todo upgrade vai para TODAS as versões.** Os três manifestos precisam mostrar a mesma versão nova e o mesmo build, e todas as partes de cada instalador precisam responder 200 (o caminho de cada parte já começa na pasta da versão: `https://download.vsstagepro.com.br/<parte>`):
+     - Mac Apple Silicon e Intel: `https://download.vsstagepro.com.br/mac/manifest.json` (arm64 e x64);
+     - Mac Catalina: `https://download.vsstagepro.com.br/mac/legacy/manifest.json` (x64-legacy);
+     - Windows: `https://download.vsstagepro.com.br/win/manifest.json` (x64).
+   - Se uma versão ficou para trás, o upgrade não terminou: corrija e publique de novo antes de dizer que acabou.
+
+Antes de disparar, confira também o que vai e o que não vai: nenhum arquivo fora do commit, pacotes do Maestro 2 e 3 travados em `desktop/maestro-packs.json` e respondendo no servidor, falas novas com áudio e trabalho de outras abas já na branch. Mostre essa lista ao dono.
 
 Se só a parte do Mac falhar, dá para rodar só ela: `gh workflow run mac-installer.yml --ref <branch>`. Esse caminho não manda aviso no Telegram.
 

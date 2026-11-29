@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { authRedirect } from '@/lib/authRedirect';
-import { Check, ChevronLeft, Eye, EyeOff, KeyRound, Loader2, Lock, Mail, Phone, User } from 'lucide-react';
+import { ChevronLeft, Eye, EyeOff, KeyRound, Loader2, Lock, Mail, Phone, User } from 'lucide-react';
 import { maskPhone, normalizePhone, signInWithGoogle } from '@/lib/authFlow';
 
 const SAVED_EMAIL_LS = 'vs-download-login-email';
@@ -19,7 +19,10 @@ import { friendlyError } from '@/lib/friendlyError';
 import { metaCompleteRegistration } from '@/lib/metaPixel';
 import VsLogo from '@/components/VsLogo';
 import Field from '@/components/auth/Field';
-import { CheckCircle2 } from 'lucide-react';
+import GoogleButton, { OrDivider } from '@/components/auth/GoogleButton';
+import { TermsNotice } from '@/components/auth/TermsCheck';
+import { termsAcceptance } from '@/lib/legal';
+import { AccessCard, AccessNotice, AccessStage, AccessStatus, AccessTitle } from '@/components/access/AccessChrome';
 
 type View = 'signin' | 'signup' | 'forgot' | 'recovery';
 
@@ -58,6 +61,7 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
   const [showPassword, setShowPassword] = useState(false);
   const [remember, setRemember] = useState(() => savedLogin().remember);
   const [busy, setBusy] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [errorIsAlreadyRegistered, setErrorIsAlreadyRegistered] = useState(false);
   const [errorHasNoAccount, setErrorHasNoAccount] = useState(false);
@@ -84,6 +88,13 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
     });
     return () => { alive = false; sub.subscription.unsubscribe(); };
   }, [hash]);
+
+  // quem volta do Google pelo botão Voltar do navegador encontra a página guardada: libera o botão
+  useEffect(() => {
+    const reset = () => setGoogleBusy(false);
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
+  }, []);
 
   const go = (v: View) => { setError(null); setErrorIsAlreadyRegistered(false); setErrorHasNoAccount(false); setInfo(null); setView(v); };
 
@@ -113,7 +124,7 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
           email: email.trim(),
           password,
           options: {
-          data: { name: name.trim(), phone: normalizedPhone },
+          data: { name: name.trim(), phone: normalizedPhone, ...termsAcceptance() },
           emailRedirectTo: authRedirect(`/#${hash}`),
         },
         });
@@ -170,7 +181,7 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
   if (!ready) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-black">
-        <Loader2 className="animate-spin text-apple-text-secondary" />
+        <Loader2 className="animate-spin text-logic-text-muted" />
       </div>
     );
   }
@@ -178,57 +189,46 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
   if (session) return <>{children(session, doSignOut)}</>;
 
   const signup = view === 'signup';
+  const withGoogle = view === 'signin' || signup;
+  const startGoogle = () => {
+    setError(null);
+    setGoogleBusy(true);
+    // o navegador sai da página para o Google; se falhar antes, o botão volta
+    void signInWithGoogle().catch((err) => { setGoogleBusy(false); setError(friendlyError(err.message)); });
+  };
 
   return (
-    <div className="min-h-screen bg-black text-apple-text font-apple flex items-center justify-center p-4 sm:p-6 relative overflow-y-auto overflow-x-hidden py-8 sm:py-12">
-      <div className="absolute inset-0 pointer-events-none overflow-hidden" aria-hidden="true">
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[900px] h-[480px] bg-gradient-to-b from-[#0071e3]/14 via-purple-600/8 to-transparent blur-[140px]" />
-      </div>
+    <AccessStage>
+      <AccessCard
+        label={<><VsLogo size={14} /> {TITLES[view]}</>}
+        status={signup ? <AccessStatus tone="green">48 h grátis</AccessStatus> : undefined}
+        width={440}
+        className="apple-fade-in"
+      >
+        <form onSubmit={submit} className="px-6 sm:px-8 pt-7 pb-7 space-y-3.5">
+          {justConfirmed && <AccessNotice tone="green"><p>Conta criada e ativada com sucesso.</p></AccessNotice>}
+          <AccessTitle
+            title={
+              view === 'signin' ? text.heading
+                : signup ? 'Crie sua conta'
+                : view === 'forgot' ? 'Recuperar senha'
+                : 'Nova senha'
+            }
+            subtitle={
+              view === 'signin' ? text.signin
+                : signup ? text.signup
+                : view === 'forgot' ? 'Digite seu e-mail para receber o link de nova senha.'
+                : 'Escolha uma nova senha para sua conta.'
+            }
+          />
 
-      <div className="relative w-[420px] max-w-full bg-[#1d1d1f]/95 border border-white/[0.14] rounded-2xl shadow-2xl backdrop-blur-xl overflow-hidden apple-fade-in">
-        <div className="flex items-center justify-between px-6 py-3.5 border-b border-white/[0.1] bg-white/[0.02]">
-          <div className="flex items-center gap-2">
-            <VsLogo size={20} />
-            <span className="vs-brand text-sm text-white">VS Stage Pro</span>
-          </div>
-          <span className="text-2xs font-semibold tracking-tight text-apple-text-secondary uppercase px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/10">
-            {TITLES[view]}
-          </span>
-        </div>
-
-        <form onSubmit={submit} className="p-6 sm:p-8 space-y-4">
-          <div className="text-center mb-6">
-            {justConfirmed && (
-              <div className="mb-4 px-3 py-2 rounded-xl border bg-emerald-500/15 border-emerald-500/40 text-emerald-400 text-xs flex items-center justify-center gap-1.5">
-                <CheckCircle2 size={14} /> Conta criada e ativada com sucesso!
-              </div>
-            )}
-            <h1 className="text-2xl font-semibold text-white tracking-tight">
-              {view === 'signin' && text.heading}
-              {view === 'signup' && 'Criar Conta de Acesso'}
-              {view === 'forgot' && 'Recuperar Senha'}
-              {view === 'recovery' && 'Criar Nova Senha'}
-            </h1>
-            <p className="text-sm text-apple-text-secondary mt-1.5 leading-relaxed">
-              {view === 'signin' && text.signin}
-              {view === 'signup' && text.signup}
-              {view === 'forgot' && 'Digite seu e-mail para receber as instruções de recuperação.'}
-              {view === 'recovery' && 'Escolha uma nova senha segura para sua conta.'}
-            </p>
-          </div>
-
-          {(view === 'signin' || view === 'signup') && (
-            <div className="grid grid-cols-2 p-1.5 rounded-xl bg-black/40 border border-white/[0.08] mb-2">
+          {withGoogle && (
+            <div className="console-well grid grid-cols-2 gap-1 p-1 rounded-md" role="tablist" aria-label="Entrar ou criar conta">
               {(['signin', 'signup'] as const).map((v) => (
                 <button
-                  key={v}
-                  type="button"
+                  key={v} type="button" role="tab" aria-selected={view === v}
                   onClick={() => go(v)}
-                  className={`py-2 rounded-lg text-xs font-semibold transition-all ${
-                    view === v
-                      ? 'bg-white/[0.12] text-white shadow-sm border border-white/10'
-                      : 'text-apple-text-secondary hover:text-white'
-                  }`}
+                  className={`console-key h-9 text-[0.98rem] ${view === v ? 'is-lit-amber' : ''}`}
                 >
                   {v === 'signin' ? 'Entrar' : 'Criar conta'}
                 </button>
@@ -237,60 +237,60 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
           )}
 
           {error && (
-            <div className="px-3 py-2 rounded-lg border bg-rose-500/15 border-rose-500/40 text-rose-400 text-xs text-center space-y-1.5">
+            <AccessNotice tone="red">
               <p>{error}</p>
               {errorIsAlreadyRegistered && (
-                <button
-                  type="button"
-                  onClick={() => go('signin')}
-                  className="text-apple-link font-semibold hover:underline"
-                >
+                <button type="button" onClick={() => go('signin')} className="font-semibold text-logic-lcd-amber hover:underline">
                   Ir para "Entrar"
                 </button>
               )}
               {errorHasNoAccount && (
-                <button
-                  type="button"
-                  onClick={() => go('signup')}
-                  className="text-apple-link font-semibold hover:underline"
-                >
+                <button type="button" onClick={() => go('signup')} className="font-semibold text-logic-lcd-amber hover:underline">
                   Ir para "Criar conta"
                 </button>
               )}
-            </div>
+            </AccessNotice>
           )}
-          {info && (
-            <div className="px-3 py-2 rounded-lg border bg-emerald-500/15 border-emerald-500/40 text-emerald-400 text-xs text-center">
-              {info}
-            </div>
+          {info && <AccessNotice tone="green"><p>{info}</p></AccessNotice>}
+
+          {withGoogle && (
+            <>
+              <GoogleButton
+                label={signup ? 'Criar conta com o Google' : 'Continuar com o Google'}
+                loading={googleBusy}
+                disabled={busy || googleBusy}
+                onClick={startGoogle}
+              />
+              <TermsNotice />
+              <OrDivider />
+            </>
           )}
 
           {signup && (
             <>
-              <Field icon={User} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={60} autoFocus />
-              <Field icon={Phone} type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="Seu telefone" autoComplete="tel" maxLength={20} required />
+              <Field icon={User} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
+              <Field icon={Phone} type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="Seu telefone (WhatsApp)" autoComplete="tel" maxLength={20} required />
             </>
           )}
-          {(view === 'signin' || view === 'signup' || view === 'forgot') && (
+          {(withGoogle || view === 'forgot') && (
             <Field
               icon={Mail} type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-              placeholder="E-mail" autoComplete="email" required autoFocus={!signup && view !== 'forgot' ? true : view === 'forgot'}
+              placeholder={view === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} autoComplete="email" required autoFocus={view === 'forgot'}
             />
           )}
-          {(view === 'signin' || view === 'signup' || view === 'recovery') && (
+          {(withGoogle || view === 'recovery') && (
             <div className="relative">
               <Field
                 icon={Lock} type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
-                placeholder={view === 'recovery' ? 'Nova senha (mín. 6 caracteres)' : 'Senha'}
+                placeholder={view === 'signin' ? 'Senha' : 'Senha (mínimo 6 caracteres)'}
                 autoComplete={view === 'signin' ? 'current-password' : 'new-password'} required minLength={6}
                 autoFocus={view === 'recovery'}
-                className="pr-9"
+                className="pr-10"
               />
               <button
-                type="button"
-                onClick={() => setShowPassword((v) => !v)}
+                type="button" onClick={() => setShowPassword((v) => !v)}
                 aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-apple-text-secondary hover:text-white transition-colors"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded text-logic-text-muted hover:text-logic-text transition"
               >
                 {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
               </button>
@@ -298,51 +298,49 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
           )}
 
           {view === 'signin' && (
-            <button
-              type="button" onClick={() => setRemember((v) => !v)}
-              className="w-full flex items-center gap-2 text-xs text-apple-text-secondary hover:text-white transition-colors"
-            >
-              <span className={`w-4 h-4 shrink-0 rounded flex items-center justify-center border transition-colors ${remember ? 'bg-[#0071e3] border-[#0071e3]' : 'border-white/20'}`}>
-                {remember && <Check size={11} className="text-white" strokeWidth={3} />}
-              </span>
-              Salvar para a próxima vez
-            </button>
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <button
+                type="button" onClick={() => setRemember((v) => !v)} aria-pressed={remember}
+                className="console-key h-7 px-2.5 text-[0.85rem] inline-flex items-center gap-2"
+              >
+                <span className={`console-led ${remember ? 'is-on-green' : ''}`} />
+                Salvar e-mail
+              </button>
+              <button type="button" onClick={() => go('forgot')} className="access-link inline-flex items-center gap-1.5">
+                <KeyRound size={12} /> Esqueci minha senha
+              </button>
+            </div>
           )}
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full h-12 rounded-full btn-apple-blue text-white text-sm font-semibold transition-all active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-[#0071e3]/25"
-          >
-            {busy && <Loader2 size={16} className="animate-spin text-white" />}
-            {view === 'signin' && text.button}
-            {view === 'signup' && 'Criar Conta e Liberar Download'}
-            {view === 'forgot' && 'Enviar link de recuperação'}
-            {view === 'recovery' && 'Salvar nova senha'}
-          </button>
-
-          {view === 'signin' && (
-            <button type="button" onClick={() => go('forgot')} className="w-full text-center text-xs text-apple-text-secondary hover:text-white transition-colors flex items-center justify-center gap-1.5">
-              <KeyRound size={12} /> Esqueci minha senha
+          <div className="pt-1">
+            <button type="submit" disabled={busy || googleBusy} className="access-key">
+              {busy && <Loader2 size={16} className="animate-spin" />}
+              {view === 'signin' && text.button}
+              {signup && 'Criar conta com e-mail'}
+              {view === 'forgot' && 'Enviar link de recuperação'}
+              {view === 'recovery' && 'Salvar nova senha'}
             </button>
+          </div>
+
+          {signup && (
+            <ul className="grid grid-cols-3 gap-2 pt-2" aria-label="O que vem com a conta">
+              {['48 h grátis', 'Mac e Windows', 'Mesma conta do programa'].map((t) => (
+                <li key={t} className="console-legend text-[0.68rem] uppercase tracking-[0.08em] flex items-start gap-1.5 leading-tight">
+                  <span className="console-led is-on-green mt-[3px] shrink-0" /> {t}
+                </li>
+              ))}
+            </ul>
           )}
 
-          {(view === 'signin' || view === 'signup') && (
-            <button
-              type="button" disabled={busy}
-              onClick={() => void signInWithGoogle().catch((err) => setError(friendlyError(err.message)))}
-              className="w-full py-2.5 rounded-xl border border-white/[0.14] text-white/[0.9] text-sm font-semibold flex items-center justify-center gap-2 hover:bg-white/10 transition disabled:opacity-50"
-            >
-              <span className="text-white/[0.8]">G</span> Continuar com o Google
-            </button>
-          )}
-          {view === 'forgot' && (
-            <button type="button" onClick={() => go('signin')} className="w-full text-center text-xs text-apple-text-secondary hover:text-white transition-colors flex items-center justify-center gap-1.5">
-              <ChevronLeft size={12} /> Voltar para entrar
-            </button>
+          {(view === 'forgot' || view === 'recovery') && (
+            <div className="text-center pt-1">
+              <button type="button" onClick={() => go('signin')} className="access-link inline-flex items-center gap-1.5">
+                <ChevronLeft size={12} /> Voltar para entrar
+              </button>
+            </div>
           )}
         </form>
-      </div>
-    </div>
+      </AccessCard>
+    </AccessStage>
   );
 }

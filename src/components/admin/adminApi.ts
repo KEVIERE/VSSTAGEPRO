@@ -602,6 +602,9 @@ export const adminApi = {
     callEdgeFn<{ ok: true }>('admin-insights', { action: 'block', userId, reason }),
   unblockInsightUser: (userId: string) =>
     callEdgeFn<{ ok: true }>('admin-insights', { action: 'unblock', userId }),
+  /** Define uma senha nova para a conta (ninguém vê a senha atual). signOut: desconecta de todos os aparelhos. */
+  setUserPassword: (userId: string, password: string, signOut: boolean) =>
+    callEdgeFn<{ ok: true; signedOut: boolean }>('admin-insights', { action: 'set-password', userId, password, signOut }),
   extendInsightTrial: (userId: string, hours: number) =>
     callEdgeFn<{ ok: true; newHours: number }>('admin-insights', { action: 'extend-trial', userId, hours }),
   pingPresence: (version?: string) => {

@@ -7,6 +7,9 @@ import { clearLocalSession, emailLinkType, rpcWithStoredSession, storedSession, 
 import { REFUSED_TEXT, REPLACED_TEXT, lastSeenText, otherDeviceLabel, readDeviceVerdict, type DeviceVerdict } from '@/lib/deviceLock';
 import { useStore } from '@/store';
 import { NEED_INTERNET_TEXT, decideOffline, type LicenseCache, type NeedInternetReason } from '@/lib/offlineLicense';
+import GoogleButton, { OrDivider } from '@/components/auth/GoogleButton';
+import { TermsNotice } from '@/components/auth/TermsCheck';
+import { termsAcceptance } from '@/lib/legal';
 import { AccessCard, AccessFoot, AccessNotice, AccessStage, AccessStatus, AccessTitle, FootKey, TrialClock } from '@/components/access/AccessChrome';
 import { friendlyError } from '@/lib/friendlyError';
 import SubscribeDialog from '@/components/SubscribeDialog';
@@ -17,7 +20,8 @@ import { forgetVoices } from '@/lib/maestroVoice';
 import { metaCompleteRegistration } from '@/lib/metaPixel';
 
 export type License = {
-  status: 'anonymous' | 'trial' | 'active' | 'expired' | 'blocked';
+  /** 'pending': o teste ainda não começou (resposta do site). Só 'trial' e 'active' abrem o programa. */
+  status: 'anonymous' | 'pending' | 'trial' | 'active' | 'expired' | 'blocked';
   /** 'blocked': motivo do bloqueio. 'expired' (servidor novo): 'paid_period_over' (já pagou)
    *  ou 'trial_over' (nunca pagou). */
   reason?: string | null;
@@ -102,6 +106,17 @@ const gatePassedNow = () => { try { sessionStorage.setItem(GATE_SS, '1'); } catc
 
 // E-mail lembrado entre aberturas quando a pessoa marca "Salvar para a próxima vez".
 const SAVED_EMAIL_LS = 'vs-login-email';
+// Este computador já entrou numa conta alguma vez. Sem isso, a primeira abertura (quem
+// acabou de baixar, sem cadastro no site) já abre em "Criar conta".
+const HAD_ACCOUNT_LS = 'vs-program-had-account';
+
+function hadAccountHere(): boolean {
+  try {
+    return Boolean(localStorage.getItem(HAD_ACCOUNT_LS) || localStorage.getItem(SAVED_EMAIL_LS));
+  } catch {
+    return true;
+  }
+}
 function savedLogin(): { email: string; remember: boolean } {
   try {
     const email = localStorage.getItem(SAVED_EMAIL_LS) ?? '';
@@ -189,13 +204,18 @@ export default function DirectorAccess({ children }: { children: (license: Licen
   const [session, setSession] = useState<Session | null>(null);
   const [ready, setReady] = useState(false);
   const [license, setLicense] = useState<License | null>(null);
-  const [view, setView] = useState<'signin' | 'signup' | 'forgot'>('signin');
+  const [view, setView] = useState<'signin' | 'signup' | 'forgot'>(() => (hadAccountHere() ? 'signin' : 'signup'));
+  useEffect(() => {
+    if (!session) return;
+    try { localStorage.setItem(HAD_ACCOUNT_LS, '1'); } catch { /* sem storage */ }
+  }, [session]);
   // "Assinar agora" na tela de entrada (ou #programa/assinar no site): depois do login abre os planos.
   const [subscribeOpen, setSubscribeOpen] = useState(() => window.location.hash.includes('assinar'));
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState(() => savedLogin().email);
   const [password, setPassword] = useState('');
+  // Aceite dos Termos de Uso e da Política de Privacidade (obrigatório para criar conta)
   const [showPassword, setShowPassword] = useState(false);
   const [remember, setRemember] = useState(() => savedLogin().remember);
   const [busy, setBusy] = useState(false);
@@ -356,7 +376,13 @@ export default function DirectorAccess({ children }: { children: (license: Licen
       ({ data: p }) => (p as { partner?: boolean } | null)?.partner === true,
       () => false,
     );
-    const { data, error: err } = await supabase.rpc('license_status');
+    // Um teste grátis por computador: o servidor confere o código deste computador.
+    const device = await getDevice().catch(() => null);
+    let { data, error: err } = await supabase.rpc('license_status', device ? { p_device: device.id } : {});
+    // banco ainda sem a regra nova (função sem o parâmetro): pergunta do jeito antigo
+    if (err && device && /PGRST202|license_status/i.test(`${err.code ?? ''} ${err.message ?? ''}`)) {
+      ({ data, error: err } = await supabase.rpc('license_status'));
+    }
     if (err) throw err;
     const lic = { ...(data as License) };
     if (lic.status === 'trial' || lic.status === 'active') {
@@ -581,7 +607,7 @@ export default function DirectorAccess({ children }: { children: (license: Licen
           email: email.trim(),
           password,
           options: {
-          data: { name: name.trim(), phone: normalizedPhone },
+          data: { name: name.trim(), phone: normalizedPhone, ...termsAcceptance() },
           // confirmou o e-mail: vai direto para a página de downloads do Mac
           emailRedirectTo: authRedirect('/#baixar'),
         },
@@ -640,7 +666,10 @@ export default function DirectorAccess({ children }: { children: (license: Licen
   // encerrado ou conta bloqueada esperam a música parar para mostrar a tela de acesso. Até lá o
   // editor continua com a última licença que valia (só a trava de um Mac por vez já fazia isso).
   const isPlaying = useStore((s) => s.transport.isPlaying);
-  const locked = !!deviceConflict || (!!needInternet && !license) || license?.status === 'blocked' || license?.status === 'expired';
+  // Só teste ou assinatura ativa abrem o editor; qualquer outra resposta ('pending', conta
+  // sem login, resposta desconhecida) fica na tela de acesso.
+  const notUsable = !!license && license.status !== 'trial' && license.status !== 'active';
+  const locked = !!deviceConflict || (!!needInternet && !license) || notUsable;
   useEffect(() => {
     if (!locked && license) usableLicenseRef.current = license;
   }, [locked, license]);
@@ -725,6 +754,35 @@ export default function DirectorAccess({ children }: { children: (license: Licen
             {info && <AccessNotice tone="green"><p>{info}</p></AccessNotice>}
             {notice && !info && !error && <AccessNotice tone={notice.tone}><p>{notice.text}</p></AccessNotice>}
 
+            {view !== 'forgot' && (
+              // Conta criada com o Google não tem senha: entra pelo mesmo caminho.
+              <>
+                {googleWaiting ? (
+                  <div className="console-key h-auto w-full px-3 py-2.5 text-[0.84rem] flex items-center justify-between gap-2 text-logic-text">
+                    <span className="flex items-center gap-2 text-left">
+                      <Loader2 size={14} className="animate-spin text-logic-lcd-amber shrink-0" />
+                      Termine no navegador. O VS Stage volta sozinho.
+                    </span>
+                    <button type="button" onClick={cancelGoogleSignIn} className="access-link shrink-0">
+                      Cancelar
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <GoogleButton
+                      label={signup ? 'Criar conta com o Google' : 'Continuar com o Google'}
+                      disabled={busy}
+                      onClick={() => {
+                        startGoogle();
+                      }}
+                    />
+                    <TermsNotice />
+                  </>
+                )}
+                <OrDivider />
+              </>
+            )}
+
             {view === 'forgot' ? (
               <Field icon={Mail} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="E-mail cadastrado" autoComplete="email" required autoFocus />
             ) : (
@@ -790,28 +848,6 @@ export default function DirectorAccess({ children }: { children: (license: Licen
                   : view === 'forgot' ? 'Enviar link de recuperação' : (subscribeOpen ? 'Entrar e assinar' : 'Entrar')}
               </button>
             </div>
-            {view !== 'forgot' && (
-              // Conta criada com o Google não tem senha: entra pelo mesmo caminho.
-              googleWaiting ? (
-                <div className="console-key h-auto w-full px-3 py-2 text-[0.84rem] flex items-center justify-between gap-2 text-logic-text">
-                  <span className="flex items-center gap-2 text-left">
-                    <Loader2 size={14} className="animate-spin text-logic-lcd-amber shrink-0" />
-                    Termine no navegador. O VS Stage volta sozinho.
-                  </span>
-                  <button type="button" onClick={cancelGoogleSignIn} className="access-link shrink-0">
-                    Cancelar
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button" disabled={busy}
-                  onClick={startGoogle}
-                  className="console-key h-10 w-full text-[0.9rem] flex items-center justify-center gap-2 text-logic-text disabled:opacity-50"
-                >
-                  <span className="font-bold text-logic-lcd-amber">G</span> Entrar com o Google
-                </button>
-              )
-            )}
             {view === 'signin' && (
               <div className="text-center pt-1">
                 <button
@@ -929,16 +965,20 @@ export default function DirectorAccess({ children }: { children: (license: Licen
   if (license?.status === 'expired') {
     // Quem já pagou e deixou vencer não vê "teste grátis terminou" (servidor antigo não manda esses campos).
     const paidOver = license.reason === 'paid_period_over' || !!license.paid_before || !!license.had_paid;
+    // Um teste grátis por computador: este computador já teve o teste de outra conta.
+    const deviceUsed = license.reason === 'device_trial_used';
     const paidUntil = paidOver && license.paid_until && Number.isFinite(Date.parse(license.paid_until))
       ? formatBrasiliaDate(license.paid_until) : null;
     return (
       <AccessStage>
         <SubscribeDialog
           embedded
-          label={paidOver ? 'Assinatura vencida' : 'Teste grátis encerrado'}
+          label={paidOver ? 'Assinatura vencida' : deviceUsed ? 'Teste grátis já usado' : 'Teste grátis encerrado'}
           status={<AccessStatus tone="red">0:00</AccessStatus>}
-          title={paidOver ? (paidUntil ? `Sua assinatura venceu em ${paidUntil}` : 'Sua assinatura venceu') : 'Seu teste grátis terminou'}
-          subtitle={paidOver
+          title={paidOver ? (paidUntil ? `Sua assinatura venceu em ${paidUntil}` : 'Sua assinatura venceu') : deviceUsed ? 'Este computador já usou o teste grátis' : 'Seu teste grátis terminou'}
+          subtitle={deviceUsed
+            ? 'O teste grátis de 48 horas é um por computador, e este já usou o dele com outra conta. Faça sua assinatura para continuar usando o VS Stage Pro.'
+            : paidOver
             ? 'Renove para continuar usando o VS Stage Pro. O pagamento (PIX ou cartão) não renova sozinho. Seus shows e projetos continuam salvos: ao renovar, tudo volta exatamente de onde parou.'
             : 'Faça sua assinatura para continuar usando o VS Stage Pro. Seus shows e projetos continuam salvos: ao assinar, tudo volta exatamente de onde parou.'}
           initialPlan={paidOver && license.last_plan ? license.last_plan : undefined}
@@ -984,6 +1024,31 @@ export default function DirectorAccess({ children }: { children: (license: Licen
             <a href="#baixar" className="access-key">
               <Laptop size={16} /> Baixar para Mac ou Windows
             </a>
+          </div>
+          <AccessFoot cols={1}>
+            <FootKey onClick={() => doSignOut()}><LogOut size={14} /> Sair da conta</FootKey>
+          </AccessFoot>
+        </AccessCard>
+      </AccessStage>
+    );
+  }
+
+  // Resposta que não abre o programa: teste que ainda não começou ('pending', vem do site),
+  // conta sem login no servidor ou resposta desconhecida. Fica aqui, nunca no editor.
+  if (license && license.status !== 'trial' && license.status !== 'active') {
+    return (
+      <AccessStage>
+        <AccessCard label="Conta" status={<AccessStatus tone="amber">Conferindo</AccessStatus>}>
+          <div className="px-6 pt-7 pb-6 text-center">
+            <AccessTitle
+              title={license.status === 'pending' ? 'Seu teste ainda não começou' : 'Não deu para liberar sua conta'}
+              subtitle={license.status === 'pending'
+                ? 'O teste grátis de 48 horas começa quando você abre o VS Stage Pro no computador.'
+                : 'Confira a internet e tente de novo. Se continuar, saia e entre de novo na sua conta.'}
+            />
+            <button type="button" className="access-key" onClick={() => { loadLicense(NET_WAIT_MS, true).catch(() => {}); }}>
+              <RefreshCw size={16} /> Conferir de novo
+            </button>
           </div>
           <AccessFoot cols={1}>
             <FootKey onClick={() => doSignOut()}><LogOut size={14} /> Sair da conta</FootKey>

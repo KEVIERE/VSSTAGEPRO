@@ -97,6 +97,9 @@ test('cancelar antes de abrir o Google: o wait responde cancelado, não erro', a
 test('página do navegador manda voltar ao VS Stage, em português e sem travessão', () => {
   const ok = resultPage(true);
   assert.match(ok, /voltar ao VS Stage/);
+  assert.match(ok, /Bem-vindo ao VS Stage Pro/);
+  assert.match(ok, /<img src="data:image\/png;base64,/, 'ícone oficial do programa');
+  assert.doesNotMatch(ok, /https?:\/\/(?!www\.w3\.org)/, 'página sem nada de fora');
   assert.match(ok, /lang="pt-BR"/);
   assert.match(resultPage(false), /tente de novo/);
   assert.doesNotMatch(ok + resultPage(false), /—/);

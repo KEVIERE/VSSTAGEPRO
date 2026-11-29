@@ -11,7 +11,6 @@ import {
   HelpCircle,
   Laptop,
   Loader2,
-  LogOut,
   MonitorPlay,
   RotateCcw,
   ShieldCheck,
@@ -19,10 +18,9 @@ import {
   Timer,
   Wifi,
 } from 'lucide-react';
-import type { Session } from '@supabase/supabase-js';
 import { DownloadError, UA_ARCH_EVENT, downloadMacBuild, fetchMacLegacyBuild, fetchMacManifest, fetchWinBuild, guessMacArch, saveBlob, type MacBuild, type MacManifest } from '@/lib/macDownload';
 import VsLogo from '@/components/VsLogo';
-import DownloadAccess from '@/components/DownloadAccess';
+import { metaDownload } from '@/lib/metaPixel';
 
 const TRUST_BADGES = [
   { icon: ShieldCheck, text: 'Download verificado com hash SHA-256' },
@@ -93,15 +91,10 @@ const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)} MB`;
 const PREVIEW = import.meta.env.DEV && new URLSearchParams(window.location.search).has('previa');
 const previewBuild = (arch: MacBuild['arch'], file: string, size: number): MacBuild => ({ arch, label: '', file, size, sha256: '', parts: ['previa'] });
 
+// O download é livre: a conta é criada dentro do programa, na primeira abertura, e é lá
+// que o teste de 48 horas começa. Os instaladores já são arquivos públicos; quem protege o
+// uso é o login e a licença do programa (DirectorAccess), não esta página.
 export default function MacDownloadPage() {
-  if (PREVIEW) {
-    const fake = { user: { email: 'previa@local' } } as unknown as Session;
-    return <MacDownloadPageContent session={fake} onSignOut={() => {}} />;
-  }
-  return <DownloadAccess>{(session, signOut) => <MacDownloadPageContent session={session} onSignOut={signOut} />}</DownloadAccess>;
-}
-
-function MacDownloadPageContent({ session, onSignOut }: { session: Session; onSignOut: () => void }) {
   const [manifest, setManifest] = useState<MacManifest | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [legacy, setLegacy] = useState<MacBuild | null>(null);
@@ -134,6 +127,7 @@ function MacDownloadPageContent({ session, onSignOut }: { session: Session; onSi
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setStatus({ kind: 'downloading', arch: build.arch, received: 0 });
+    metaDownload(build.arch);
     try {
       const blob = await downloadMacBuild(
         build,
@@ -186,21 +180,12 @@ function MacDownloadPageContent({ session, onSignOut }: { session: Session; onSi
               ← Voltar ao Início
             </a>
 
-            <div className="flex items-center gap-2 pl-3 border-l border-white/10">
-              <div className="text-right hidden md:block">
-                <div className="text-2xs font-bold text-white truncate max-w-[160px]">{session.user.email}</div>
-                <div className="text-[10px] text-emerald-400 font-medium">Conta Liberada</div>
-              </div>
-
-              <button
-                onClick={onSignOut}
-                title="Sair da conta"
-                className="p-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-[#86868b] hover:text-white border border-white/10 transition flex items-center gap-1.5 text-xs"
-              >
-                <LogOut size={14} />
-                <span className="hidden sm:inline">Sair</span>
-              </button>
-            </div>
+            <a
+              href="#planos"
+              className="px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-white transition"
+            >
+              Planos
+            </a>
           </div>
         </div>
       </header>
@@ -231,7 +216,7 @@ function MacDownloadPageContent({ session, onSignOut }: { session: Session; onSi
           </h1>
 
           <p className="text-[#86868b] text-base sm:text-lg max-w-2xl mx-auto mt-5 leading-relaxed">
-            Escolha abaixo o instalador do seu computador: Mac (Apple Silicon ou Intel) ou Windows 10 e 11. O tempo do teste grátis só começa a ser contado a partir do momento em que você abre o aplicativo instalado no seu computador.
+            Escolha abaixo o instalador do seu computador: Mac (Apple Silicon ou Intel) ou Windows 10 e 11. Não precisa de cadastro para baixar: você cria sua conta quando abrir o programa, e o teste grátis de 48 horas começa ali.
           </p>
 
           {/* Badges de Confiança */}
@@ -486,7 +471,6 @@ function MacDownloadPageContent({ session, onSignOut }: { session: Session; onSi
           <div className="flex items-center gap-6">
             <a href="/" className="hover:text-white transition">Página Inicial</a>
             <a href="#planos" className="hover:text-white transition">Planos & Preços</a>
-            <button onClick={onSignOut} className="hover:text-white transition">Sair da Conta</button>
           </div>
         </div>
       </footer>

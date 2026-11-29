@@ -19,7 +19,7 @@ export const OFFLINE_GRACE_MS = 3 * 24 * 3600 * 1000;
 export const CLOCK_BACK_TOLERANCE_MS = 3600 * 1000;
 
 export type CachedLicense = {
-  status: 'anonymous' | 'trial' | 'active' | 'expired' | 'blocked';
+  status: 'anonymous' | 'pending' | 'trial' | 'active' | 'expired' | 'blocked';
   reason?: string | null;
   ends_at?: string;
   hours_left?: number;

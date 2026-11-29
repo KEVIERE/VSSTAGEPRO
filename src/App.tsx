@@ -50,6 +50,7 @@ const AdminPage = lazy(() => import('@/components/admin/AdminPage'));
 const AffiliatePage = lazy(() => import('@/components/affiliate/AffiliatePage'));
 const SubscriberArea = lazy(() => import('@/components/SubscriberArea'));
 const StageDownloadPage = lazy(() => import('@/components/StageDownloadPage'));
+const LegalPage = lazy(() => import('@/components/legal/LegalPage'));
 // Telas de quem entra por um link próprio (músico, telão, produtor, controle no celular). Só
 // páginas de entrada: janelas usadas durante o show continuam no pacote principal, para nunca
 // dependerem de buscar arquivo com a música tocando.
@@ -97,13 +98,16 @@ function SitePageFallback() {
   return <div className="min-h-screen bg-black" />;
 }
 
-function routeFromUrl(): 'musician' | 'screen' | 'producer' | 'download' | 'director' | 'sales' | 'subscribed' | 'admin' | 'recovery' | 'pricing' | 'remote' | 'affiliate' | 'subscriber' | 'stagedownload' {
+function routeFromUrl(): 'musician' | 'screen' | 'producer' | 'download' | 'director' | 'sales' | 'subscribed' | 'admin' | 'recovery' | 'pricing' | 'remote' | 'affiliate' | 'subscriber' | 'stagedownload' | 'terms' | 'privacy' {
   const { pathname, hash, search } = window.location;
   // No build de staging (servido em /staging/, mesmo domínio), o próprio prefixo
   // entra no pathname — ignora esse primeiro segmento pra rotear igual à produção.
   const seg = pathname.replace(/^\/+|\/+$/g, '').toLowerCase().replace(/^staging\/?/, '');
   if (seg === 'show' || seg === 'controle' || seg === 'remoto' || hash.startsWith('#show') || hash.startsWith('#controle') || hash.startsWith('#remoto')) return 'remote';
   if (seg === 'admin' || hash.startsWith('#admin')) return 'admin';
+  // Termos de Uso e Política de Privacidade: abrem iguais no computador e no celular
+  if (seg === 'termos' || hash.startsWith('#termos')) return 'terms';
+  if (seg === 'privacidade' || hash.startsWith('#privacidade')) return 'privacy';
   if (seg === 'afiliado' || hash.startsWith('#afiliado')) return 'affiliate';
   // Área do Assinante (bônus): abre igual no computador e no celular
   if (seg === 'area-do-assinante' || hash.startsWith('#area-do-assinante')) return 'subscriber';
@@ -355,6 +359,13 @@ function App() {
     return (
       <ErrorBoundary>
         <Suspense fallback={<SitePageFallback />}><SubscriptionReturn /></Suspense>
+      </ErrorBoundary>
+    );
+  }
+  if (route === 'terms' || route === 'privacy') {
+    return (
+      <ErrorBoundary>
+        <Suspense fallback={<SitePageFallback />}><LegalPage doc={route === 'terms' ? 'termos' : 'privacidade'} /></Suspense>
       </ErrorBoundary>
     );
   }

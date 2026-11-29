@@ -136,6 +136,52 @@ Deno.serve(async (req) => {
     return json({ ok: true, newHours });
   }
 
+  // Ação "set-password": o admin define uma senha nova para a conta de um cliente (cliente que
+  // esqueceu a senha e não recebe o e-mail de recuperação, ou conta invadida).
+  // - Ninguém vê a senha atual: ela é guardada embaralhada pelo serviço de login.
+  // - Não troca a senha de outro administrador nem a própria (a própria se troca pela conta).
+  // - A senha nova não fica gravada em lugar nenhum, nem no histórico do admin.
+  // - Por padrão desconecta a conta de todos os computadores e celulares.
+  if (action === "set-password") {
+    const targetUserId = String(body.userId || "");
+    const password = typeof body.password === "string" ? body.password : "";
+    const signOut = body.signOut !== false;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetUserId)) {
+      return json({ error: "missing_user" }, 400);
+    }
+    const bytes = new TextEncoder().encode(password).length;
+    if (password !== password.trim() || password.length < 8 || bytes > 72) return json({ error: "admin_password_invalid" }, 400);
+    if (adminCheck.userId === targetUserId) return json({ error: "admin_password_own" }, 400);
+
+    // conta de administrador nunca tem a senha trocada por aqui (na dúvida, recusa)
+    const { data: targetAdmin, error: adminErr } = await admin
+      .from("app_admins").select("user_id").eq("user_id", targetUserId).maybeSingle();
+    if (adminErr) return json({ error: "update_failed" }, 500);
+    if (targetAdmin) return json({ error: "admin_password_target_admin" }, 403);
+
+    const { error: pwErr } = await admin.auth.admin.updateUserById(targetUserId, { password });
+    if (pwErr) {
+      const m = String(pwErr.message || "");
+      if (/not.?found/i.test(m)) return json({ error: "missing_user" }, 404);
+      if (/password/i.test(m)) return json({ error: "admin_password_rejected" }, 400);
+      return json({ error: "update_failed" }, 500);
+    }
+
+    let signedOut = false;
+    if (signOut) {
+      const { error: outErr } = await admin.rpc("admin_revoke_sessions", { p_user: targetUserId });
+      signedOut = !outErr;
+    }
+
+    await admin.from("admin_audit").insert({
+      admin_id: adminCheck.userId === "service_role" ? null : adminCheck.userId,
+      action: "set_password",
+      target_user: targetUserId,
+      details: { signed_out: signedOut },
+    });
+    return json({ ok: true, signedOut });
+  }
+
   // Ação "online": quem está com o programa aberto agora.
   // O programa manda um heartbeat a cada poucos minutos (desktop/antiTamper.js → app-heartbeat);
   // considera-se "aberto agora" quem mandou sinal nos últimos 15 minutos.

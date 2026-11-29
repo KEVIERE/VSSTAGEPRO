@@ -350,8 +350,10 @@ declare global {
 
 export interface UpdateInfo {
   version: string;
+  /** Número do build publicado (entra no texto assinado do instalador) */
+  buildNumber?: number;
   base: string;
-  build: { arch: 'arm64' | 'x64'; label: string; file: string; size: number; sha256: string; parts: string[] };
+  build: { arch: 'arm64' | 'x64' | 'x64-legacy'; label: string; file: string; size: number; sha256: string; parts: string[]; sig?: string };
   // "upgrade": versão mais nova publicada. "downgrade": o backoffice reverteu para uma
   // versão anterior — todo app mais novo também precisa voltar.
   direction: 'upgrade' | 'downgrade';

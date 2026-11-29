@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const https = require('https');
 const os = require('os');
 const { machineArch } = require('./machineArch');
+const { verifyBuild } = require('./updateSignature');
 
 const execFileAsync = promisify(execFile);
 const IS_WIN = process.platform === 'win32';
@@ -133,12 +134,18 @@ async function checkForUpdate(_supabaseUrl) {
     if (cmp === 0 && Number(manifest.build) === currentBuild() && !wrongChip) return null;
     const build = manifest.builds.find((b) => b.arch === (IS_WIN ? 'x64' : legacy ? 'x64-legacy' : archForThisMac()));
     if (!build) return null;
+    // Só oferece instalador assinado pelo CI do VS Stage (ver updateSignature.js). Sem assinatura
+    // válida não há atualização: nem aviso, nem atualização obrigatória que trave o programa.
+    if (!verifyBuild(manifest.version, manifest.build, build)) {
+      console.warn('Atualização ignorada: assinatura do instalador não confere.');
+      return null;
+    }
     // Programa do processador errado instalado: é sempre "atualizar", nunca "voltar",
     // mesmo com a versão publicada igual ou mais baixa que a instalada.
     const direction = wrongChip
       ? 'upgrade'
       : cmp !== 0 ? (cmp > 0 ? 'upgrade' : 'downgrade') : (Number(manifest.build) > currentBuild() ? 'upgrade' : 'downgrade');
-    return { version: manifest.version, build, base, direction, // o programa de teste (sem instalador) nunca fica bloqueado: ele não instala atualização
+    return { version: manifest.version, buildNumber: Number(manifest.build), build, base, direction, // o programa de teste (sem instalador) nunca fica bloqueado: ele não instala atualização
       required: manifest.required === true && app.isPackaged, archSwap: wrongChip };
   } catch {
     return null;
@@ -150,10 +157,15 @@ async function checkForUpdate(_supabaseUrl) {
  * e devolve o caminho do app atualizado, pronto para relançar. Reporta progresso (0 a 1).
  * Em qualquer falha, desfaz o que já tiver feito e relança um erro — o app atual continua intacto.
  */
-async function downloadAndInstall({ build, base }, onProgress) {
+async function downloadAndInstall({ version, buildNumber, build }, onProgress) {
+  // O pedido vem da tela (renderer): o endereço é sempre o nosso e a assinatura é conferida de
+  // novo aqui. O sha256 do arquivo baixado é comparado com o sha256 assinado.
+  const base = UPDATES_BASE;
+  if (!build || !Array.isArray(build.parts) || !verifyBuild(version, buildNumber, build)) throw new Error('bad_signature');
+  if (build.parts.some((p) => typeof p !== 'string' || p.includes('..') || /^[a-z]+:/i.test(p) || p.startsWith('/'))) throw new Error('bad_part');
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-update-'));
   currentWork = work;
-  const dmgPath = path.join(work, build.file);
+  const dmgPath = path.join(work, path.basename(String(build.file)));
   let keepWork = false;
   try {
     const out = fs.createWriteStream(dmgPath);
