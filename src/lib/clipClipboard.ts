@@ -10,6 +10,23 @@ interface ClipboardItem {
 }
 
 let clipboard: ClipboardItem[] = [];
+/** Fim do último Colar, para o próximo seguir dali quando a música está tocando (o cursor não pode pular). */
+let lastPaste: { songId: string; end: number; ids: string[]; starts: number[]; cursor: number; at: number; playing: boolean } | null = null;
+
+/** O último Colar ainda vale como ponto de partida? Não vale se o cursor pulou ou se o que entrou saiu do lugar. */
+function pasteStillThere(cursor: number): boolean {
+  const last = lastPaste;
+  if (!last?.playing) return false;
+  const passed = (performance.now() - last.at) / 1000;
+  if (cursor < last.cursor - 0.3 || cursor > last.cursor + passed * 2 + 0.5) return false;
+  const clips = useStore.getState().clips;
+  return last.ids.every((id, i) => clips.some((c) => c.id === id && c.startTime === last.starts[i]));
+}
+
+/** Onde o Colar entra: no cursor; com a música tocando, logo depois do que acabou de ser colado. */
+export function pasteStart(cursor: number, playing: boolean, songId: string, last: { songId: string; end: number } | null): number {
+  return playing && last && last.songId === songId && cursor < last.end ? last.end : cursor;
+}
 
 export function hasCopiedClips(): boolean {
   return clipboard.length > 0;
@@ -24,6 +41,7 @@ export function copyClips(clipIds?: string[]): number {
   const targets = store.clips.filter((c) => targetSet.has(c.id));
   if (targets.length === 0) return 0;
 
+  lastPaste = null;
   clipboard = targets.map((c) => ({
     clip: { ...c },
     source: getClipSource(c.id),
@@ -51,7 +69,8 @@ export function pasteClips(targetTrackId?: string, targetTime?: number): string[
   const currentSongId = store.selectedSongId ?? store.playlist[0]?.songId;
   if (!currentSongId) return [];
 
-  const pasteTime = targetTime !== undefined ? targetTime : store.transport.currentTime;
+  const playing = store.transport.isPlaying && store.transport.currentSongId === currentSongId;
+  const pasteTime = targetTime !== undefined ? targetTime : pasteStart(store.transport.currentTime, playing, currentSongId, pasteStillThere(store.transport.currentTime) ? lastPaste : null);
   const minStart = Math.min(...clipboard.map((c) => c.clip.startTime));
   const now = Date.now();
   const newClips: AudioClip[] = [];
@@ -77,6 +96,17 @@ export function pasteClips(targetTrackId?: string, targetTime?: number): string[
   }
 
   store.addClips(newClips);
+
+  // Como no REAPER: o cursor vai para o fim do que entrou, e colar de novo segue a sequência.
+  const end = Math.max(...newClips.map((c) => c.startTime + clipPlayLength(c)));
+  lastPaste = {
+    songId: currentSongId, end, ids: newClips.map((c) => c.id), starts: newClips.map((c) => c.startTime),
+    cursor: store.transport.currentTime, at: performance.now(), playing,
+  };
+  if (!playing) {
+    store.setCurrentTime(end);
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('vs-timeline-show', { detail: { time: end } }));
+  }
 
   const msg = newClips.length === 1 ? '1 clipe colado' : `${newClips.length} clipes colados`;
   store.setImportProgress({

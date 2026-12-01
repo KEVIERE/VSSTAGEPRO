@@ -23,7 +23,7 @@ function pending(): string[] {
   return order.filter((id) => {
     const song = st.songs.find((s) => s.id === id);
     if (!song || song.musicKey) return false;
-    const sig = loudnessSignature(id, st.clips);
+    const sig = loudnessSignature(id, st.clips, st.tracks);
     if (!sig || failed.get(id) === sig) return false;
     return st.songKeys?.[id]?.sig !== sig;
   });
@@ -43,7 +43,7 @@ async function run() {
           const st = useStore.getState();
           const song = st.songs.find((s) => s.id === id);
           if (!song || song.musicKey) continue;
-          const sig = loudnessSignature(id, st.clips);
+          const sig = loudnessSignature(id, st.clips, st.tracks);
           if (!sig || failed.get(id) === sig || st.songKeys?.[id]?.sig === sig) continue;
           try {
             const r = await detectSongKey(song, st);

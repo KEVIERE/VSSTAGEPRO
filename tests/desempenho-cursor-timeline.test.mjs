@@ -16,7 +16,7 @@ test('selectClip(null) sem seleção não troca a referência (não redesenha a 
 
 test('arrasto na régua grava a posição no máximo uma vez por quadro e a final no pointerup', () => {
   const tl = read('src', 'components', 'TimelinePanel.tsx');
-  const start = tl.indexOf('const handleRulerPointerDown');
+  const start = tl.indexOf('const startCursorDrag');
   const body = tl.slice(start, tl.indexOf('}, [zoomH, setCurrentTime', start));
   assert.match(body, /rafId = requestAnimationFrame\(/);
   assert.match(body, /if \(rafId\) return;/);
@@ -60,4 +60,44 @@ test('ClipBlock em memo com handlers estáveis', () => {
   assert.doesNotMatch(tl, /onMoveStart=\{handleMoveStart\}/);
   assert.match(tl, /const stableTrimStart = useCallback\(/);
   assert.match(tl, /const stableMoveStart = useCallback\(/);
+});
+
+test('o cursor se arrasta pela linha, sem tapar a timeline, e clicar nele não o tira do lugar', () => {
+  const ph = read('src', 'components', 'Playhead.tsx');
+  assert.match(ph, /GRAB_PX = 7;/);
+  assert.match(ph, /pointer-events-none z-30/);
+  assert.match(ph, /pointer-events-auto cursor-ew-resize/);
+  const tl = read('src', 'components', 'TimelinePanel.tsx');
+  assert.match(tl, /<Playhead songId=\{song\.id\} onGrab=\{handleCursorGrab\} \/>/);
+  assert.match(tl, /if \(!moved\) return;\s*const finalT/);
+});
+
+test('colar em sequência: o próximo entra no fim do que acabou de ser colado', async () => {
+  const src = read('src', 'lib', 'clipClipboard.ts');
+  const body = src.slice(src.indexOf('export function pasteStart'), src.indexOf('export function hasCopiedClips'));
+  const fn = new Function('cursor', 'playing', 'songId', 'last', body.slice(body.indexOf('return'), body.lastIndexOf('}')));
+  assert.equal(fn(10, false, 's', { songId: 's', end: 30 }), 10, 'parado: vale o cursor, que já está no fim do que foi colado');
+  assert.equal(fn(12, true, 's', { songId: 's', end: 30 }), 30, 'tocando: segue a sequência');
+  assert.equal(fn(31, true, 's', { songId: 's', end: 30 }), 31);
+  assert.equal(fn(12, true, 'outra', { songId: 's', end: 30 }), 12);
+  assert.match(src, /if \(!playing\) \{\s*store\.setCurrentTime\(end\);/);
+});
+
+test('Guia: áudios um depois do outro ficam na mesma faixa; só dois ao mesmo tempo viram pasta', () => {
+  const st = read('src', 'store.ts');
+  const body = st.slice(st.indexOf('function groupGuides'), st.indexOf('// Tira clipes e recalcula'));
+  assert.match(body, /c\.startTime < end - 0\.05/);
+});
+
+test('a IA de tom passa as faixas para a assinatura (sem elas, dava erro e nenhum tom era achado)', () => {
+  assert.doesNotMatch(read('src', 'lib', 'songKeyWatcher.ts'), /loudnessSignature\(id, st\.clips\)/);
+});
+
+test('o W não recomeça a música no Modo Show, e a régua das falas continua mandando no clique duplo', () => {
+  assert.match(read('src', 'lib', 'shortcuts', 'appCommands.ts'), /playlistMaximized && st\(\)\.transport\.isPlaying && e\.key\.length === 1\) return true/);
+  const ph = read('src', 'components', 'Playhead.tsx');
+  assert.match(ph, /data-narration-lane/);
+  assert.match(ph, /onDoubleClick=\{passDouble\}/);
+  assert.match(read('src', 'components', 'TimelinePanel.tsx'), /if \(dragging && !edgeRaf\)/);
+  assert.match(read('src', 'lib', 'clipClipboard.ts'), /pasteStillThere/);
 });

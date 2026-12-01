@@ -2001,6 +2001,9 @@ const VIEW_MARGIN_PX = 600;
 
 export default memo(TimelinePanel);
 
+/** A esta distância da borda, arrastando o cursor, a timeline rola. */
+const CURSOR_EDGE_PX = 28;
+
 function TimelinePanel() {
   // Só a estrutura: fader, pan e LED de clip não redesenham a timeline inteira (ver useLayoutTracks)
   const tracks = useLayoutTracks();
@@ -3208,22 +3211,33 @@ function TimelinePanel() {
   }, []);
   const resetHeaderWidth = useCallback(() => setTrackHeaderWidth(220), [setTrackHeaderWidth]);
 
-  const handleRulerPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+  /**
+   * Arrasto do cursor, da régua ou do próprio cursor. Na régua o clique já leva o cursor; pegando o
+   * cursor, ele só sai do lugar quando o mouse anda (clicar nele não muda nada). Perto da borda a
+   * timeline rola junto.
+   */
+  const startCursorDrag = useCallback((e: React.PointerEvent<HTMLElement>, origin: () => number, moveAtOnce: boolean) => {
     e.preventDefault();
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
-    const rect = target.getBoundingClientRect();
+    const downX = e.clientX;
+    let moved = moveAtOnce;
+    let dragging = false; // passou de 3 px: um clique que treme não rola a timeline
+    let lastX = e.clientX;
+    let lastAlt = e.altKey;
+    // a origem é lida na hora: a timeline pode rolar no meio do arrasto
     const computeTime = (clientX: number, free = false) =>
-      snapTime(Math.max(0, (clientX - rect.left) / zoomH), grid, free ? 'off' : snapStep);
+      snapTime(Math.max(0, (clientX - origin()) / zoomH), grid, free ? 'off' : snapStep);
     const startTime = computeTime(e.clientX, e.altKey);
-    audioEngine.beginUserSeek(startTime);
-    setCurrentTime(startTime);
+    if (moved) {
+      audioEngine.beginUserSeek(startTime);
+      setCurrentTime(startTime);
+    }
 
     // durante o arrasto grava a posição no store no máximo uma vez por quadro
     let rafId = 0;
     let pendingT = startTime;
-    const move = (ev: PointerEvent) => {
-      const t = computeTime(ev.clientX, ev.altKey);
+    const queue = (t: number) => {
       audioEngine.beginUserSeek(t);
       pendingT = t;
       if (rafId) return;
@@ -3232,12 +3246,38 @@ function TimelinePanel() {
         setCurrentTime(pendingT);
       });
     };
+    let edgeRaf = 0;
+    const edgeStep = () => {
+      edgeRaf = 0;
+      const el = scrollRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const past = lastX > r.right - CURSOR_EDGE_PX ? lastX - (r.right - CURSOR_EDGE_PX)
+        : lastX < r.left + CURSOR_EDGE_PX ? lastX - (r.left + CURSOR_EDGE_PX) : 0;
+      // só quando o mouse andou na direção da borda
+      if (!past || Math.sign(past) !== Math.sign(lastX - downX)) return;
+      const before = el.scrollLeft;
+      el.scrollLeft += Math.sign(past) * Math.min(24, 2 + Math.abs(past) / 3);
+      if (el.scrollLeft !== before) queue(computeTime(lastX, lastAlt));
+      edgeRaf = requestAnimationFrame(edgeStep);
+    };
+    const move = (ev: PointerEvent) => {
+      lastX = ev.clientX;
+      lastAlt = ev.altKey;
+      if (Math.abs(ev.clientX - downX) >= 3) dragging = true;
+      if (!moved && !dragging) return;
+      moved = true;
+      queue(computeTime(ev.clientX, ev.altKey));
+      if (dragging && !edgeRaf) edgeRaf = requestAnimationFrame(edgeStep);
+    };
     const up = (ev: PointerEvent) => {
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-      target.releasePointerCapture(e.pointerId);
+      if (edgeRaf) { cancelAnimationFrame(edgeRaf); edgeRaf = 0; }
+      try { target.releasePointerCapture(e.pointerId); } catch { /* já soltou */ }
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', up);
       target.removeEventListener('pointercancel', up);
+      if (!moved) return;
       const finalT = computeTime(ev.clientX, ev.altKey);
       setCurrentTime(finalT);
       // tocando ou não, lido na hora de soltar: o painel não assina o Play (Play e Stop não
@@ -3252,6 +3292,28 @@ function TimelinePanel() {
     target.addEventListener('pointerup', up);
     target.addEventListener('pointercancel', up);
   }, [zoomH, setCurrentTime, song, grid, snapStep]);
+  const handleRulerPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const ruler = e.currentTarget;
+    startCursorDrag(e, () => ruler.getBoundingClientRect().left, true);
+  }, [startCursorDrag]);
+  const handleCursorGrab = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    startCursorDrag(e, () => contentZoomRef.current?.getBoundingClientRect().left ?? 0, false);
+  }, [startCursorDrag]);
+
+  // Ir para o início ou o fim pelo atalho: a timeline mostra o ponto
+  useEffect(() => {
+    const show = (ev: Event) => {
+      const time = Number((ev as CustomEvent<{ time?: number }>).detail?.time);
+      const el = scrollRef.current;
+      if (!el || !Number.isFinite(time)) return;
+      const x = time * useStore.getState().zoomH;
+      if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 24) el.scrollLeft = Math.max(0, x - el.clientWidth / 2);
+    };
+    window.addEventListener('vs-timeline-show', show);
+    return () => window.removeEventListener('vs-timeline-show', show);
+  }, []);
 
   // Duplo clique na barra de rolagem horizontal: a música inteira (até o último clipe) cabe na
   // tela. Liga o modo "caber na tela": cada música selecionada depois também se ajusta sozinha,
@@ -3647,7 +3709,7 @@ function TimelinePanel() {
 
                 <DragGuides />
 
-                <Playhead songId={song.id} />
+                <Playhead songId={song.id} onGrab={handleCursorGrab} />
               </div>
               </div>
             </div>

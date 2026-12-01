@@ -682,7 +682,7 @@ handle('separateStemsLocal', async (filename, audioData, opts) => {
     const input = await separationInput(mod, audioData, 'raw');
     if (separationCancels !== cancelsAtStart) throw cancelledError();
     const result = wantFiles
-      ? await mod.separateStemsLocal(win, filename, input, undefined, { files: true, ...(opts.quality === 'avancado' || opts.quality === 'vozes' ? { quality: opts.quality } : {}) })
+      ? await mod.separateStemsLocal(win, filename, input, undefined, { files: true, ...(['avancado', 'vozes', 'playback'].includes(opts.quality) ? { quality: opts.quality } : {}) })
       : await mod.separateStemsLocal(win, filename, input);
     return await separationReply(result, wantFiles, true);
   } finally { musicSeparations--; }

@@ -300,7 +300,7 @@ declare global {
          * faixas ficam no disco: lidas por stemFileUrl e soltas com stemFilesRelease. Quem separa
          * ainda sem esse modo devolve os bytes, como na forma de cima.
          */
-        (filename: string, audioData: ArrayBuffer | { path: string }, opts: { files?: boolean; quality?: 'padrao' | 'avancado' | 'vozes' }): Promise<LocalStemsBytes | StemFilesReply>;
+        (filename: string, audioData: ArrayBuffer | { path: string }, opts: { files?: boolean; quality?: 'playback' | 'padrao' | 'avancado' | 'vozes' }): Promise<LocalStemsBytes | StemFilesReply>;
       };
       /** Para a separação por IA em andamento (botão Cancelar do diálogo). */
       cancelStemSeparation?: () => Promise<boolean>;

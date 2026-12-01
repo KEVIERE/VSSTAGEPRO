@@ -40,10 +40,14 @@ export function registerAppCommands(opts: {
     if (!s.playlistMaximized) return false;
     s.togglePlaylistMaximized();
   });
-  on('transport.goToStart', () => {
+  on('transport.goToStart', (e) => {
     const song = songNow();
     if (!song) return false;
+    // no Modo Show tocando, uma letra solta (W) não pode recomeçar a música sem querer; o Home continua
+    if (st().playlistMaximized && st().transport.isPlaying && e.key.length === 1) return true;
     seekToPosition(song.id, 0);
+    // com zoom, a timeline também volta para o começo
+    window.dispatchEvent(new CustomEvent('vs-timeline-show', { detail: { time: 0 } }));
   });
   on('transport.goToEnd', () => {
     const song = songNow();
@@ -52,6 +56,7 @@ export function registerAppCommands(opts: {
     // um End sem querer não pode pular a música. Tocando, a tecla fica tomada e não faz nada.
     if (st().transport.isPlaying) return true;
     seekToPosition(song.id, Math.max(0, song.duration));
+    window.dispatchEvent(new CustomEvent('vs-timeline-show', { detail: { time: Math.max(0, song.duration) } }));
   });
   on('transport.cyclePlayFlow', () => { st().cyclePlayFlow(); });
   on('transport.clearSolos', () => { st().clearAllSolos(); });

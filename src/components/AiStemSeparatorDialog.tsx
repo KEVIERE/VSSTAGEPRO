@@ -22,10 +22,13 @@ import {
   type StemSeparationProgress,
 } from '@/lib/stemSeparator';
 
-type Quality = 'padrao' | 'avancado';
+type Quality = 'playback' | 'padrao' | 'avancado';
 const QUALITY_KEY = 'vs-separacao-modo';
 function savedQuality(): Quality {
-  try { return localStorage.getItem(QUALITY_KEY) === 'avancado' ? 'avancado' : 'padrao'; } catch { return 'padrao'; }
+  try {
+    const v = localStorage.getItem(QUALITY_KEY);
+    return v === 'avancado' || v === 'playback' ? v : 'padrao';
+  } catch { return 'padrao'; }
 }
 
 interface AiStemSeparatorDialogProps {
@@ -42,7 +45,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
   const [quality, setQualityState] = useState<Quality>(savedQuality);
   // modo Avançado: se este programa tem, e se o modelo já foi baixado
   const [advanced, setAdvanced] = useState<{ available: boolean; ready: boolean; bytes: number } | null>(null);
-  const mode: Quality = advanced?.available ? quality : 'padrao';
+  const mode: Quality = quality === 'avancado' && !advanced?.available ? 'padrao' : quality;
   const setQuality = (q: Quality) => {
     setQualityState(q);
     try { localStorage.setItem(QUALITY_KEY, q); } catch { /* sem armazenamento: vale só agora */ }
@@ -282,9 +285,10 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
               </div>
 
               {/* Modo da separação */}
-              <div role="radiogroup" aria-label="Modo da separação" className="grid grid-cols-2 gap-3">
+              <div role="radiogroup" aria-label="Modo da separação" className="grid grid-cols-3 gap-2">
                 {([
-                  ['padrao', 'Padrão', 'Mais rápido', 'Bateria inteira, baixo, violões ou guitarras, teclados, voz e outros.'],
+                  ['playback', 'Playback', 'Mais leve', 'Só a voz separada do resto da música. Ideal para computador mais simples.'],
+                  ['padrao', 'Padrão', 'Completo', 'Bateria inteira, baixo, violões ou guitarras, teclados, voz e outros.'],
                   ['avancado', 'Avançado', 'Mais instrumentos', 'Violão, guitarra, sanfona, piano, órgão, cordas, metais, sopros, percussão, backing e público, cada um na sua faixa. Bateria em peças.'],
                 ] as const).map(([id, title, tag, text]) => {
                   const on = mode === id;
@@ -301,7 +305,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                         on ? 'bg-logic-lcd-green/15 border-logic-lcd-green/60' : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05]'
                       }`}
                     >
-                      <span className="flex items-center justify-between gap-2">
+                      <span className="flex flex-col items-start gap-0.5">
                         <span className="flex items-center gap-2 text-xs font-bold text-white">
                           <span className={`w-2 h-2 rounded-full ${on ? 'bg-logic-lcd-green shadow-[0_0_6px_currentColor] text-logic-lcd-green' : 'bg-white/20'}`} />
                           {title}
@@ -365,6 +369,11 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                   <Sparkles size={13} className="text-logic-lcd-green" />
                   <span>Stems separadas automaticamente:</span>
                 </p>
+                {mode === 'playback' ? (
+                  <p className="leading-relaxed">
+                    <strong>Voz</strong>: pasta Guia. <strong>A música sem a voz</strong>: faixa Playback, na pasta Outros. <strong>Click</strong>: pasta Click.
+                  </p>
+                ) : (
                 <p className="leading-relaxed">
                   <strong>Bateria</strong>: pasta Bateria{mode === 'avancado' ? ' (em Bumbo, Caixa, Pratos e Tons)' : ' inteira'}. <strong>Baixo</strong>: pasta Contrabaixo.{' '}
                   {mode === 'avancado'
@@ -372,6 +381,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                     : <><strong>Violões ou guitarras</strong>: na pasta que a IA ouvir. <strong>Teclados</strong>: pasta Teclados. </>}
                   <strong>Voz</strong>: pasta Guia. <strong>O resto</strong>: pasta Outros. <strong>Click</strong>: pasta Click.
                 </p>
+                )}
               </div>
             </div>
           )}

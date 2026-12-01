@@ -70,7 +70,7 @@ export const COMMANDS: CommandDef[] = [
   // Transporte
   C({ id: 'transport.playPause', name: 'Tocar / Pausar', group: 'Transporte', defaults: ['Space'], loose: 'all', inSelect: true, noRepeat: true, blur: true, priority: 100, hint: 'Em todo o programa, menos ao digitar. No Modo Show só toca.' }),
   C({ id: 'transport.stop', name: 'Parar (volta ao último marcador ou ao início)', group: 'Transporte', defaults: ['Escape'], loose: 'all', yieldIfHandled: true, hint: 'Fora do Modo Show. Uma janela aberta fecha antes.' }),
-  C({ id: 'transport.goToStart', name: 'Ir para o início da música', group: 'Transporte', defaults: ['Home'], noRepeat: true, hint: 'Com uma música aberta.' }),
+  C({ id: 'transport.goToStart', name: 'Ir para o início da música', group: 'Transporte', defaults: ['Home', 'W'], noRepeat: true, hint: 'Com uma música aberta. W como no REAPER.' }),
   C({ id: 'transport.goToEnd', name: 'Ir para o fim da música', group: 'Transporte', defaults: ['End'], noRepeat: true, hint: 'Só com a música parada.' }),
   C({ id: 'transport.cyclePlayFlow', name: 'Alternar fluxo de reprodução', group: 'Transporte', defaults: [], noRepeat: true }),
 

@@ -358,11 +358,11 @@ async function readStems(stemsDir) {
  * Faixas prontas deixadas no disco (modo `files`): só os caminhos, sem ler. Guitarra e piano
  * podem faltar; as outras quatro, não (a mesma regra de readStems).
  */
-function stemFilesIn(stemsDir, voices) {
+function stemFilesIn(stemsDir, voices, playback) {
   const file = (name) => path.join(stemsDir, `${name}.wav`);
   // Separar vozes: vocals (primeira voz) e x_segunda/x_backing; nada quando há uma voz só
   if (voices && !fs.existsSync(stemsDir)) return {};
-  if (!voices && (!fs.existsSync(file('vocals')) || !fs.existsSync(file('drums')))) {
+  if (!voices && (!fs.existsSync(file('vocals')) || !fs.existsSync(file(playback ? 'other' : 'drums')))) {
     throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
   }
   const files = {};
@@ -374,7 +374,7 @@ function stemFilesIn(stemsDir, voices) {
     const m = /^(x_[a-z]{2,20})\.wav$/.exec(f);
     if (m) files[m[1]] = path.join(stemsDir, f);
   }
-  if (!voices && (!files.bass || !files.other)) throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
+  if (!voices && !playback && (!files.bass || !files.other)) throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
   return files;
 }
 
@@ -391,6 +391,7 @@ function inputFilePath(audioData) {
  *                   faixas; a pasta fica para o principal servir e apagar depois. Sem isso, os bytes.
  *                   `{ quality: 'avancado' }` (só com `files`): mais instrumentos (stemAdvanced.py). A
  *                   resposta leva `advanced: 'ok'` ou o motivo de ter saído no modo Padrão.
+ *                   `{ quality: 'playback' }`: só `vocals` e `other` (a música sem a voz).
  *                   `{ quality: 'vozes' }`: a entrada é só voz e sai em primeira, segunda e coro.
  */
 async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
@@ -465,6 +466,8 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
   let advanced = null; // null: modo Padrão pedido
   let modelDir = null;
   const voices = !!(opts && opts.files && opts.quality === 'vozes');
+  // Playback: só a voz e o resto (stemRunner.py --playback). Sem o motor embutido, sai o Padrão e a tela soma.
+  const playback = !!(opts && opts.files && opts.quality === 'playback') && ownRunner;
   if (opts && opts.files && (opts.quality === 'avancado' || voices)) {
     advanced = 'o motor de IA desta instalação não tem o modo Avançado';
     if (ownRunner && fs.existsSync(advancedScript)) {
@@ -497,7 +500,7 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
     const spawnArgs = runner.type === 'bin'
       ? ['-n', 'htdemucs_6s', '-o', outDir, inputPath]
       : modelDir ? [advancedScript, '-o', outDir, '-m', modelDir, ...(voices ? ['--vozes'] : []), inputPath]
-        : ownRunner ? [script, '-o', outDir, inputPath] : ['-m', 'demucs.separate', '-n', 'htdemucs_6s', '-o', outDir, inputPath];
+        : ownRunner ? [script, '-o', outDir, ...(playback ? ['--playback'] : []), inputPath] : ['-m', 'demucs.separate', '-n', 'htdemucs_6s', '-o', outDir, inputPath];
 
     const proc = spawn(spawnCmd, spawnArgs, {
       // detached no Mac: cancelar mata o grupo inteiro. No Windows abriria uma janela de console.
@@ -605,7 +608,7 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
       if (opts && opts.files) {
         try {
           if (voices && advanced !== 'ok') throw new Error(advanced);
-          const files = stemFilesIn(path.join(outDir, 'htdemucs_6s', 'input'), voices);
+          const files = stemFilesIn(path.join(outDir, 'htdemucs_6s', 'input'), voices, playback);
           if (cancelRequested) { await cleanup(); reject(cancelledError()); return; }
           // a pasta fica: o principal serve as faixas e apaga quando a tela terminar de ler
           resolve({ files, dir: workDir, ...(advanced ? { advanced } : {}) });

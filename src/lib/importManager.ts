@@ -874,6 +874,8 @@ async function structureStems(songId: string, duration: number, stop: () => bool
   const group = (c: AudioClip): keyof StructureStems => (isVoice(c) || isAiBacking(c) ? 'vocals'
     : /^track-(bateria|percuss)/.test(target(c)) ? 'drums'
       : target(c) === 'track-contrabaixo' ? 'bass' : 'other');
+  // modo Playback: a banda inteira numa faixa só não serve de bateria e baixo
+  if (!mine.some((c) => group(c) === 'drums') || !mine.some((c) => group(c) === 'bass')) return null;
   const out = {} as StructureStems;
   let peak = 0, length = 0;
   for (const id of ['bass', 'drums', 'other', 'vocals'] as const) {

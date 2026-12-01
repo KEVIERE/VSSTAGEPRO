@@ -28,7 +28,7 @@ const letter = (ch, opts = {}) => ev(opts.shift ? ch.toUpperCase() : ch, { code:
 test('padrão igual ao de antes da lista de atalhos', () => {
   const d = defaultBindings();
   const want = {
-    'transport.playPause': ['Space'], 'transport.stop': ['Escape'], 'transport.goToStart': ['Home'], 'transport.goToEnd': ['End'],
+    'transport.playPause': ['Space'], 'transport.stop': ['Escape'], 'transport.goToStart': ['Home', 'W'], 'transport.goToEnd': ['End'],
     'file.save': ['Mod+S'], 'edit.undo': ['Mod+Z'], 'edit.redo': ['Mod+Shift+Z', 'Mod+Y'],
     'edit.copyClips': ['Mod+C'], 'edit.pasteClips': ['Mod+V'], 'edit.duplicateClips': ['Mod+D'],
     'edit.deleteClips': ['Delete', 'Backspace'], 'edit.selectAllClips': ['Mod+A'], 'edit.split': ['S', 'Mod+T'],
@@ -76,6 +76,8 @@ test('padrão: as teclas de antes chamam os mesmos comandos (Mac e Windows)', ()
     assert.equal(first(letter('s', { shift: true }), p), 'edit.split');
     assert.equal(first(letter('t', mod), p), 'edit.split');
     assert.equal(first(ev('Home'), p), 'transport.goToStart');
+    assert.equal(first(letter('w'), p), 'transport.goToStart', 'W como no REAPER');
+    assert.notEqual(first(letter('w', mod), p), 'transport.goToStart', 'o W do sistema fecha a janela');
     assert.equal(first(ev('Home', { shift: true }), p), undefined, 'Home com Shift não fazia nada');
     assert.deepEqual(matchCommands(ev('Escape'), b, p), ['show.exit', 'transport.stop']);
     assert.deepEqual(matchCommands(ev('Delete'), b, p), ['maestro.deleteCue', 'edit.deleteClips']);

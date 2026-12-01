@@ -26,7 +26,7 @@ test('o original sai e as vozes entram num passo só do Desfazer, agrupando a Gu
 });
 
 test('o programa leva o pedido até o motor, e sem modelo avisa em vez de devolver o Padrão', () => {
-  assert.match(ler('desktop/main.js'), /opts\.quality === 'vozes'/);
+  assert.match(ler('desktop/main.js'), /'avancado', 'vozes', 'playback'/);
   const js = ler('desktop/stemSeparatorLocal.js');
   assert.match(js, /'--vozes'/);
   assert.match(js, /if \(voices && !modelDir\) \{ await cleanup\(\); throw/);

@@ -577,9 +577,18 @@ function groupGuides(tracks: Track[], clips: AudioClip[]) {
   const onGuia = clips.filter((c) => c.trackId === 'track-guia');
   if (onGuia.length === 0) return { tracks, clips };
   if (!guia.isSubgroup) {
-    const perSong = new Map<string, number>();
-    for (const c of onGuia) perSong.set(c.songId, (perSong.get(c.songId) ?? 0) + 1);
-    if (![...perSong.values()].some((n) => n > 1)) return { tracks, clips };
+    // duas guias são dois áudios ao mesmo tempo; um depois do outro (colado em sequência, cortado) é uma só
+    const perSong = new Map<string, AudioClip[]>();
+    for (const c of onGuia) perSong.set(c.songId, [...(perSong.get(c.songId) ?? []), c]);
+    const together = (list: AudioClip[]) => {
+      let end = -Infinity;
+      for (const c of [...list].sort((x, y) => x.startTime - y.startTime)) {
+        if (c.startTime < end - 0.05) return true;
+        end = Math.max(end, c.startTime + clipPlayLength(c));
+      }
+      return false;
+    };
+    if (![...perSong.values()].some(together)) return { tracks, clips };
   }
   const asFolder = tracks.map((t) => (t.id === 'track-guia' && !t.isSubgroup
     ? { ...t, isSubgroup: true, type: 'subgroup' as const, children: t.children.filter((id) => tracks.some((x) => x.id === id && x.parentId === 'track-guia')) }

@@ -66,9 +66,10 @@ export interface StemSeparationOptions {
   songName?: string;
   /**
    * 'avancado': muitos instrumentos, cada um na sua faixa (stemAdvanced.py), e a bateria em bumbo, caixa,
-   * pratos e tons. Padrão: as seis de sempre, com a bateria inteira (bem mais rápido).
+   * pratos e tons. Padrão: as seis de sempre, com a bateria inteira (bem mais rápido). 'playback': só a voz
+   * na Guia e o resto da música numa faixa Playback (playbackRunner.py), para computador fraco.
    */
-  quality?: 'padrao' | 'avancado';
+  quality?: 'playback' | 'padrao' | 'avancado';
 }
 
 /** Instrumentos do modo Avançado: arquivo x_<id> → pasta e nome da faixa. Na ordem em que entram. */
@@ -227,6 +228,7 @@ export async function separateSongToVS(
   const extraBlobs: Record<string, ArrayBuffer | Blob> = {};
   let advancedNotice: string | null = null;
   let advancedDone = false;
+  let playback = false;
 
   if (typeof window !== 'undefined' && window.vsDesktop?.separateStemsLocal) {
     onProgress?.({
@@ -252,8 +254,10 @@ export async function separateSongToVS(
       const tooLong = duration > ADVANCED_MAX_SEC;
       const advanced = options.quality === 'avancado' && useFiles && !tooLong;
       if (options.quality === 'avancado' && !advanced) advancedNotice = tooLong ? 'a música passa de 15 minutos' : 'este programa ainda não tem o modo Avançado';
+      playback = options.quality === 'playback' && useFiles;
+      const quality = advanced ? 'avancado' as const : playback ? 'playback' as const : null;
       const reply = await (useFiles
-        ? separate(file.name, filePath ? { path: filePath } : await file.arrayBuffer(), { files: true, ...(advanced ? { quality: 'avancado' as const } : {}) })
+        ? separate(file.name, filePath ? { path: filePath } : await file.arrayBuffer(), { files: true, ...(quality ? { quality } : {}) })
         : separate(file.name, await file.arrayBuffer())
       ).catch((err) => {
         // Cancelado no meio da IA: não é erro de verdade, só encerra sem criar o VS.
@@ -265,7 +269,7 @@ export async function separateSongToVS(
       const rawStems: Record<string, ArrayBuffer | Blob | null | undefined> = isStemFilesReply(reply)
         ? await readStemFiles(reply)
         : (reply as unknown as Record<string, ArrayBuffer | null | undefined>);
-      if (!rawStems.vocals || !rawStems.bass || !rawStems.drums || !rawStems.other) {
+      if (!rawStems.vocals || !rawStems.other || (!playback && (!rawStems.bass || !rawStems.drums))) {
         throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
       }
       if (advanced) {
@@ -283,18 +287,30 @@ export async function separateSongToVS(
 
       const [v, b, d, o, g, p] = await Promise.all([
         decodeBlob(asWav(rawStems.vocals)),
-        decodeBlob(asWav(rawStems.bass)),
-        decodeBlob(asWav(rawStems.drums)),
+        rawStems.bass ? decodeBlob(asWav(rawStems.bass)) : Promise.resolve(null),
+        rawStems.drums ? decodeBlob(asWav(rawStems.drums)) : Promise.resolve(null),
         decodeBlob(asWav(rawStems.other)),
         rawStems.guitar ? decodeBlob(asWav(rawStems.guitar)) : Promise.resolve(null),
         rawStems.piano ? decodeBlob(asWav(rawStems.piano)) : Promise.resolve(null),
       ]);
+      if (playback && d) {
+        // motor que não conhece o Playback devolveu as faixas todas: o instrumental é a soma delas
+        for (const part of [b, d, g, p]) {
+          if (!part) continue;
+          for (let c = 0; c < o.numberOfChannels; c++) {
+            const out = o.getChannelData(c), add = part.getChannelData(Math.min(c, part.numberOfChannels - 1));
+            const n = Math.min(out.length, add.length);
+            for (let i = 0; i < n; i++) out[i] += add[i];
+          }
+        }
+      }
       vocalsBuffer = v;
-      bassBuffer = b;
-      drumsBuffer = d;
+      bassBuffer = playback ? o : b ?? o;
+      // no Playback o pulso da música é lido do instrumental
+      drumsBuffer = playback ? o : d ?? o;
       otherBuffer = o;
-      guitarBuffer = g;
-      pianoBuffer = p;
+      guitarBuffer = playback ? null : g;
+      pianoBuffer = playback ? null : p;
     } finally {
       unbind?.();
     }
@@ -305,13 +321,14 @@ export async function separateSongToVS(
   // 2.4 Isolamento Inteligente de Gritos e Ambiência de Show ao Vivo
   // Limpa a voz do cantor (Guia) e separa os gritos/assobios da plateia em uma trilha exclusiva (mutada por padrão)
   // (no Avançado a voz já sai sem a plateia, que vai para a faixa Público pelo modelo próprio)
-  const crowdResult = advancedDone ? null : isolateLiveCrowdAmbience(vocalsBuffer);
+  // (no Playback a voz e o resto têm de somar a música, e a conta a mais pesa em computador fraco)
+  const crowdResult = advancedDone || playback ? null : isolateLiveCrowdAmbience(vocalsBuffer);
   if (crowdResult) vocalsBuffer = crowdResult.cleanedVocals;
   const crowdAmbienceBuffer = crowdResult?.crowdAmbience ?? null;
 
   // Cada faixa no volume que tem na música: o que passa do pico desce e o ganho do clipe devolve.
-  const drumsGain = fitPeak(drumsBuffer);
-  const bassGain = fitPeak(bassBuffer);
+  const drumsGain = playback ? 1 : fitPeak(drumsBuffer);
+  const bassGain = playback ? 1 : fitPeak(bassBuffer);
   const vocalsGain = fitPeak(vocalsBuffer);
   const otherGain = fitPeak(otherBuffer);
   const guitarGain = guitarBuffer ? fitPeak(guitarBuffer) : 1;
@@ -423,7 +440,9 @@ export async function separateSongToVS(
 
   // Bateria: no Avançado, em peças, cada uma na sua faixa dentro da pasta Bateria (Bumbo, Caixa,
   // Pratos, Tons). No Padrão, uma faixa só com a bateria inteira.
-  if (drumPieces) {
+  if (playback) {
+    // nada a separar aqui: o instrumental inteiro entra abaixo, na faixa Playback
+  } else if (drumPieces) {
     // O separador já entrega as peças somando a bateria: elas entram no volume dela, sem atenuar.
     // (Antes entravam a -6 dB, e a bateria do VS ficava mais baixa que a da música.)
     const aux = drumsGain;
@@ -454,7 +473,7 @@ export async function separateSongToVS(
     });
   }
 
-  stemConfigs.push(
+  if (!playback) stemConfigs.push(
     {
       name: songName + ' - Baixo',
       childName: 'Baixo',
@@ -524,8 +543,8 @@ export async function separateSongToVS(
   // O stem "outros" é uma mistura (sanfona, cordas, sintetizador, teclado...): fica em Outros.
   // Tentar adivinhar o instrumento dele mandava teclado para Sanfonas.
   stemConfigs.push({
-    name: songName + ' - Outros Instrumentos',
-    childName: 'Outros Instrumentos',
+    name: songName + (playback ? ' - Playback' : ' - Outros Instrumentos'),
+    childName: playback ? 'Playback' : 'Outros Instrumentos',
     buffer: otherBuffer,
     parentTrackId: 'track-outros',
     startTime: leadIn,

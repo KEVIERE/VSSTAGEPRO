@@ -135,3 +135,17 @@ for secs in (3, 9, 17.3, 41):
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim().split('\n').filter((l) => / True True 0\.0$/.test(l)).length, 4, r.stdout);
 });
+
+test('Playback: só voz e o resto, o mesmo motor em todas as versões, e a soma é a música', () => {
+  const run = ler('desktop/stemRunner.py');
+  assert.match(run, /"--two-stems", "vocals"/);
+  assert.match(run, /x\[:, :n\] -= voice\[:, :n\]/);
+  const js = ler('desktop/stemSeparatorLocal.js');
+  assert.match(js, /playback \? \['--playback'\] : \[\]/);
+  assert.match(js, /file\(playback \? 'other' : 'drums'\)/);
+  assert.match(ler('desktop/main.js'), /\['avancado', 'vozes', 'playback'\]\.includes\(opts\.quality\)/);
+  const ts = ler('src/lib/stemSeparator.ts');
+  assert.match(ts, /childName: playback \? 'Playback' : 'Outros Instrumentos'/);
+  assert.match(ts, /if \(!playback\) stemConfigs\.push\(/);
+  assert.match(ler('src/components/AiStemSeparatorDialog.tsx'), /\['playback', 'Playback'/);
+});
