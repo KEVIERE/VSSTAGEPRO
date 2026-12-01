@@ -802,7 +802,6 @@ export default function PricingPage() {
                   {authMode !== 'forgot' && (
                     <>
                       <GoogleButton
-                        label={authMode === 'signup' ? 'Criar conta com o Google' : 'Continuar com o Google'}
                         disabled={authBusy}
                         onClick={() => {
                           void signInWithGoogle().catch((err) => setAuthError(friendlyError(err.message)));
@@ -813,20 +812,18 @@ export default function PricingPage() {
                     </>
                   )}
                   {authMode === 'signup' && (
-                    <Field icon={User} value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
+                    <Field icon={User} label="Nome" value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
                   )}
                   <Field
-                    icon={Mail} type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)}
-                    placeholder={authMode === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} autoComplete="email" required
+                    icon={Mail} label={authMode === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder="voce@exemplo.com" autoComplete="email" required
                   />
                   {authMode !== 'forgot' && (
-                    <div className="relative">
                       <Field
-                        icon={Lock} type={showPassword ? 'text' : 'password'} value={authPassword} onChange={(e) => setAuthPassword(e.target.value)}
-                        placeholder={authMode === 'login' ? 'Senha' : 'Senha (mínimo 6 caracteres)'}
+                        icon={Lock} label="Senha" type={showPassword ? 'text' : 'password'} value={authPassword} onChange={(e) => setAuthPassword(e.target.value)}
+                        placeholder={authMode === 'login' ? 'Sua senha' : 'Mínimo 6 caracteres'}
                         autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} required minLength={6}
-                        className="pr-10"
-                      />
+                      >
                       <button
                         type="button" onClick={() => setShowPassword((v) => !v)}
                         aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
@@ -834,7 +831,7 @@ export default function PricingPage() {
                       >
                         {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
                       </button>
-                    </div>
+                      </Field>
                   )}
                   {authMode === 'login' && (
                     <div className="text-right">

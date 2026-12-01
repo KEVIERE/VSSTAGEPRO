@@ -4,20 +4,20 @@
 // volta as de antes). Sem a IA (navegador ou instalador antigo), as contas daqui fazem sozinhas.
 // Nada sai do computador.
 import { useStore } from '@/store';
-import { STRUCTURE_MODEL_RATE, structureAudio } from '@/lib/importManager';
+import { STRUCTURE_MODEL_RATE, structureAudio, type StructureStems } from '@/lib/importManager';
 import { analyzeSongStructure } from '@/lib/audioAnalysis';
 import { sectionsToRegions, songBarEdges, type StructureModel } from '@/lib/songStructure';
 
 export type AutoRegionsResult =
   | { ok: true; count: number; usedModel: boolean }
-  | { ok: false; reason: 'no-song' | 'no-bpm' | 'no-audio' | 'missing-audio' | 'too-short' | 'changed' | 'canceled' | 'failed' };
+  | { ok: false; reason: 'no-song' | 'no-bpm' | 'no-audio' | 'missing-audio' | 'too-short' | 'changed' | 'canceled' | 'stopped' | 'failed' };
 
 /** Andamento para a tela: etapa e fração (0 a 1). */
 export interface AutoRegionsProgress { stage: 'audio' | 'model' | 'regions'; pct: number }
 
 interface StructureDesk {
-  structureReaderStatus?: () => Promise<{ supported: boolean; busy: boolean; progress: { stage: string; pct: number } | null }>;
-  structureAnalyze?: (wav: ArrayBuffer) => Promise<{ model: StructureModel; seconds: number | null } | { why: string }>;
+  structureReaderStatus?: () => Promise<{ supported: boolean; stems?: boolean; busy: boolean; progress: { stage: string; pct: number } | null }>;
+  structureAnalyze?: (wav: ArrayBuffer | Record<keyof StructureStems, ArrayBuffer>) => Promise<{ model: StructureModel; seconds: number | null } | { why: string }>;
   structureAnalyzeCancel?: () => Promise<boolean>;
 }
 
@@ -26,6 +26,8 @@ function desk(): StructureDesk | null {
 }
 
 let running = false;
+/** A análise que vale agora. Cancelar troca o número: a antiga para e o resultado dela é ignorado. */
+let current = 0;
 
 export function autoRegionsRunning(): boolean {
   return running;
@@ -45,7 +47,7 @@ export function encodeMonoWav16(samples: Float32Array, sampleRate: number): Arra
 }
 
 /** A IA de estrutura deste computador, se houver. Falha nela nunca impede as regiões: só fica sem ela. */
-async function askModel(mix: Float32Array, onProgress: (p: AutoRegionsProgress) => void): Promise<StructureModel | 'canceled' | null> {
+async function askModel(sound: Float32Array | StructureStems, onProgress: (p: AutoRegionsProgress) => void): Promise<StructureModel | 'canceled' | null> {
   const d = desk();
   if (!d?.structureAnalyze || !d.structureReaderStatus) return null;
   try {
@@ -54,7 +56,9 @@ async function askModel(mix: Float32Array, onProgress: (p: AutoRegionsProgress) 
       void d.structureReaderStatus?.().then((s) => { if (s.progress) onProgress({ stage: 'model', pct: s.progress.pct }); }).catch(() => {});
     }, 1000);
     try {
-      const res = await d.structureAnalyze(encodeMonoWav16(mix, STRUCTURE_MODEL_RATE));
+      const wav = (x: Float32Array) => encodeMonoWav16(x, STRUCTURE_MODEL_RATE);
+      const res = await d.structureAnalyze(sound instanceof Float32Array ? wav(sound)
+        : { bass: wav(sound.bass), drums: wav(sound.drums), other: wav(sound.other), vocals: wav(sound.vocals) });
       if ('why' in res) {
         if (res.why === 'canceled') return 'canceled';
         console.warn('[regiões automáticas] IA de estrutura não respondeu:', res.why);
@@ -73,6 +77,9 @@ async function askModel(mix: Float32Array, onProgress: (p: AutoRegionsProgress) 
 export async function generateAutoRegions(songId: string, onProgress: (p: AutoRegionsProgress) => void = () => {}): Promise<AutoRegionsResult> {
   if (running) return { ok: false, reason: 'failed' };
   running = true;
+  const me = ++current;
+  const stop = () => me !== current;
+  const CANCELED: AutoRegionsResult = { ok: false, reason: 'stopped' };
   try {
     const song = useStore.getState().songs.find((s) => s.id === songId);
     if (!song) return { ok: false, reason: 'no-song' };
@@ -83,17 +90,23 @@ export async function generateAutoRegions(songId: string, onProgress: (p: AutoRe
 
     onProgress({ stage: 'audio', pct: 0 });
     const withModel = !!desk()?.structureAnalyze;
-    const audio = await structureAudio(songId, song.duration, () => false, withModel);
+    const stemsAllowed = withModel && !!(await desk()?.structureReaderStatus?.().catch(() => null))?.stems;
+    if (stop()) return CANCELED;
+    const audio = await structureAudio(songId, song.duration, stop, withModel, stemsAllowed);
+    if (stop()) return CANCELED;
     if (audio === null) return { ok: false, reason: 'no-audio' };
     if (audio === 'no-audio') return { ok: false, reason: 'missing-audio' };
     if (audio === 'interrupted') return { ok: false, reason: 'failed' };
 
     onProgress({ stage: 'model', pct: 0 });
-    const model = audio.modelMix ? await askModel(audio.modelMix, onProgress) : null;
+    const sound = audio.stems ?? audio.modelMix;
+    const model = sound ? await askModel(sound, onProgress) : null;
+    if (stop()) return CANCELED;
     if (model === 'canceled') return { ok: false, reason: 'canceled' };
 
     onProgress({ stage: 'regions', pct: 1 });
     const sections = await analyzeSongStructure(audio, edges, model);
+    if (stop()) return CANCELED;
     const regions = sectionsToRegions(sections, edges);
     if (!regions.length) return { ok: false, reason: 'too-short' };
 
@@ -112,15 +125,20 @@ export async function generateAutoRegions(songId: string, onProgress: (p: AutoRe
     }));
     return { ok: true, count: placed.length, usedModel: !!model };
   } catch (err) {
+    if (stop()) return CANCELED;
     console.warn('[regiões automáticas] falhou', err);
     return { ok: false, reason: 'failed' };
   } finally {
-    running = false;
+    if (me === current) running = false;
   }
 }
 
-/** Para a análise em curso (o play começou). */
+/** Botão Cancelar: para na hora, em qualquer etapa, e o painel fecha. A música fica como estava. */
 export function cancelAutoRegions(): void {
+  if (!running) return;
+  current++;
+  running = false;
+  setStatus({ state: 'idle', songName: '', message: '', percent: 0 });
   void desk()?.structureAnalyzeCancel?.().catch(() => {});
 }
 
@@ -178,12 +196,16 @@ export function autoRegionsPercent(p: AutoRegionsProgress): number {
 export async function startAutoRegions(songId: string, songName: string): Promise<AutoRegionsResult | null> {
   if (running) return null;
   let percent = 2;
+  const me = current + 1;
   setStatus({ state: 'working', songName, message: autoRegionsProgressLabel(null), percent });
   const result = await generateAutoRegions(songId, (p) => {
+    if (me !== current) return;
     // a barra nunca volta
     percent = Math.max(percent, autoRegionsPercent(p));
     setStatus({ state: 'working', songName, message: autoRegionsProgressLabel(p), percent });
   });
+  // cancelada (ou outra já começou): o painel não é mais dela
+  if (me !== current) return result;
   setStatus({ state: result.ok ? 'done' : 'error', songName, message: autoRegionsMessage(songName, result), percent: 100 });
   return result;
 }

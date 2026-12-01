@@ -728,6 +728,8 @@ export async function synthesize(text: string, voice: string, span: number, pace
       }
     }
     if (cue && buffer) {
+      // a duração que vale é a da palavra: com o resto do arquivo junto, o número saía acelerado
+      buffer = tightenSpeech(buffer, Array.isArray(group) && group.length > 0);
       const fit = fitTempo(buffer.duration, span, pace);
       tempo = fit.tempo;
       result = {
@@ -760,7 +762,7 @@ export async function synthesize(text: string, voice: string, span: number, pace
   if (onlineVoice && !buffer) {
     try {
       const natural = await onlineNatural(trimmed, onlineVoice);
-      buffer = natural.buffer;
+      buffer = tightenSpeech(natural.buffer, Array.isArray(group) && group.length > 0);
       const fit = fitTempo(buffer.duration, span, pace);
       tempo = fit.tempo;
       result = {

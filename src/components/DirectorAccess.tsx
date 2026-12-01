@@ -7,7 +7,9 @@ import { clearLocalSession, emailLinkType, rpcWithStoredSession, storedSession, 
 import { REFUSED_TEXT, REPLACED_TEXT, lastSeenText, otherDeviceLabel, readDeviceVerdict, type DeviceVerdict } from '@/lib/deviceLock';
 import { useStore } from '@/store';
 import { NEED_INTERNET_TEXT, decideOffline, type LicenseCache, type NeedInternetReason } from '@/lib/offlineLicense';
-import GoogleButton, { OrDivider } from '@/components/auth/GoogleButton';
+import GoogleButton, { GoogleWaiting, OrDivider } from '@/components/auth/GoogleButton';
+import AccountAside from '@/components/auth/AccountAside';
+import Field from '@/components/auth/Field';
 import { TermsNotice } from '@/components/auth/TermsCheck';
 import { termsAcceptance } from '@/lib/legal';
 import { AccessCard, AccessFoot, AccessNotice, AccessStage, AccessStatus, AccessTitle, FootKey, TrialClock } from '@/components/access/AccessChrome';
@@ -187,16 +189,6 @@ function PromoRedeem({ onRedeemed }: { onRedeemed: () => void }) {
       </div>
       {msg && <AccessNotice tone={msg.ok ? 'green' : 'red'}><p>{msg.text}</p></AccessNotice>}
     </form>
-  );
-}
-
-// Campo rebaixado no painel, com o ícone à esquerda (acende âmbar ao digitar)
-function Field({ icon: Icon, className = '', ...props }: { icon: typeof Mail } & React.InputHTMLAttributes<HTMLInputElement>) {
-  return (
-    <div className="access-input relative">
-      <Icon size={15} className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-      <input {...props} className={`access-field ${className}`} />
-    </div>
   );
 }
 
@@ -694,14 +686,13 @@ export default function DirectorAccess({ children }: { children: (license: Licen
     const label = subscribeOpen ? 'Entre para assinar' : view === 'forgot' ? 'Recuperar senha' : signup ? 'Criar conta' : 'Entrar';
     return (
       <AccessStage>
-        <AccessCard label={label}>
-          <form onSubmit={submit} className="px-6 pt-7 pb-6 space-y-3">
+        <AccessCard label={label} aside={<AccountAside trial={signup && !subscribeOpen} />}>
+          <form onSubmit={submit} className="px-6 sm:px-9 pt-7 pb-6 space-y-3.5">
             <AccessTitle
-              brand
-              title="VS Stage Pro"
+              title={view === 'forgot' ? 'Recuperar senha' : signup ? 'Crie sua conta' : 'Entre na sua conta'}
               subtitle={subscribeOpen
                 ? 'Entre ou crie sua conta para escolher seu plano'
-                : view === 'forgot' ? 'Digite seu e-mail para receber o link de nova senha' : signup ? 'Crie sua conta e use grátis' : 'Entre para abrir seu show'}
+                : view === 'forgot' ? 'Digite seu e-mail para receber o link de nova senha' : signup ? 'Use 48 horas grátis, sem cartão' : 'Entre para abrir seu show'}
             />
 
             {view === 'forgot' ? (
@@ -758,19 +749,10 @@ export default function DirectorAccess({ children }: { children: (license: Licen
               // Conta criada com o Google não tem senha: entra pelo mesmo caminho.
               <>
                 {googleWaiting ? (
-                  <div className="console-key h-auto w-full px-3 py-2.5 text-[0.84rem] flex items-center justify-between gap-2 text-logic-text">
-                    <span className="flex items-center gap-2 text-left">
-                      <Loader2 size={14} className="animate-spin text-logic-lcd-amber shrink-0" />
-                      Termine no navegador. O VS Stage volta sozinho.
-                    </span>
-                    <button type="button" onClick={cancelGoogleSignIn} className="access-link shrink-0">
-                      Cancelar
-                    </button>
-                  </div>
+                  <GoogleWaiting onCancel={cancelGoogleSignIn} />
                 ) : (
                   <>
                     <GoogleButton
-                      label={signup ? 'Criar conta com o Google' : 'Continuar com o Google'}
                       disabled={busy}
                       onClick={() => {
                         startGoogle();
@@ -784,22 +766,20 @@ export default function DirectorAccess({ children }: { children: (license: Licen
             )}
 
             {view === 'forgot' ? (
-              <Field icon={Mail} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="E-mail cadastrado" autoComplete="email" required autoFocus />
+              <Field icon={Mail} label="E-mail cadastrado" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="voce@exemplo.com" autoComplete="email" required autoFocus />
             ) : (
-              <>
+              <div className={`access-fields ${signup ? 'is-two' : ''}`}>
                 {signup && (
                   <>
-                    <Field icon={User} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" maxLength={60} autoFocus />
-                    <Field icon={Phone} type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="Seu telefone" autoComplete="tel" maxLength={20} required />
+                    <Field icon={User} label="Nome" value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} autoFocus />
+                    <Field icon={Phone} label="Telefone (WhatsApp)" type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="(00) 00000-0000" autoComplete="tel" maxLength={20} required />
                   </>
                 )}
-                <Field icon={Mail} type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="E-mail" autoComplete="email" required autoFocus={!signup} />
-                <div className="relative">
-                  <Field
-                    icon={Lock} type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Senha" autoComplete={signup ? 'new-password' : 'current-password'} required minLength={6}
-                    className="pr-10"
-                  />
+                <Field icon={Mail} label="E-mail" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="voce@exemplo.com" autoComplete="email" required autoFocus={!signup} />
+                <Field
+                  icon={Lock} label="Senha" type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
+                  placeholder={signup ? 'Mínimo 6 caracteres' : 'Sua senha'} autoComplete={signup ? 'new-password' : 'current-password'} required minLength={6}
+                >
                   <button
                     type="button" onClick={() => setShowPassword((v) => !v)}
                     aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
@@ -807,8 +787,8 @@ export default function DirectorAccess({ children }: { children: (license: Licen
                   >
                     {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
                   </button>
-                </div>
-              </>
+                </Field>
+              </div>
             )}
 
             <div className="flex items-center justify-between gap-3 flex-wrap">

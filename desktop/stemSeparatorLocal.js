@@ -4,6 +4,7 @@ const fsp = require('fs/promises');
 const path = require('path');
 const os = require('os');
 const { machineArch } = require('./machineArch');
+const advancedModel = require('./advancedModel');
 
 const IS_WIN = process.platform === 'win32';
 /** Python dentro de uma pasta ai-engine: no Windows o python-build-standalone traz python\\python.exe. */
@@ -11,6 +12,8 @@ const enginePython = (dir) => (IS_WIN ? path.join(dir, 'python', 'python.exe') :
 const APP_AI_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'VS Stage', 'ai-engine');
 const APP_AI_PYTHON = enginePython(APP_AI_DIR);
 const APP_AI_DEMUCS = path.join(APP_AI_DIR, 'python', 'bin', 'demucs');
+/** Onde o aiDevice.py guarda se a placa de vídeo deste Mac Intel serve (o teste roda uma vez). */
+const AI_DEVICE_STATE = path.join(os.homedir(), process.platform === 'darwin' ? 'Library/Application Support/VS Stage' : '.vsstage', 'ia-dispositivo.json');
 
 // Candidatos a executável direto do Demucs (Intel e Apple Silicon)
 const DEMUCS_BIN_CANDIDATES = [
@@ -53,6 +56,7 @@ const PYTHON_CANDIDATES = [
 
 const running = new Set();
 let cancelRequested = false;
+let modelDownload = null; // download do modelo Avançado em andamento
 
 /**
  * Prioridade abaixo do normal para a IA (nice 10 no Mac, BELOW_NORMAL no Windows): quando a tela e
@@ -302,6 +306,7 @@ function killTree(proc) {
 }
 function cancelStemSeparation() {
   cancelRequested = true;
+  modelDownload?.abort();
   for (const proc of running) killTree(proc);
   return true;
 }
@@ -353,16 +358,23 @@ async function readStems(stemsDir) {
  * Faixas prontas deixadas no disco (modo `files`): só os caminhos, sem ler. Guitarra e piano
  * podem faltar; as outras quatro, não (a mesma regra de readStems).
  */
-function stemFilesIn(stemsDir) {
+function stemFilesIn(stemsDir, voices) {
   const file = (name) => path.join(stemsDir, `${name}.wav`);
-  if (!fs.existsSync(file('vocals')) || !fs.existsSync(file('drums'))) {
+  // Separar vozes: vocals (primeira voz) e x_segunda/x_backing; nada quando há uma voz só
+  if (voices && !fs.existsSync(stemsDir)) return {};
+  if (!voices && (!fs.existsSync(file('vocals')) || !fs.existsSync(file('drums')))) {
     throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
   }
   const files = {};
   for (const name of ['vocals', 'bass', 'drums', 'other', 'guitar', 'piano']) {
     if (fs.existsSync(file(name))) files[name] = file(name);
   }
-  if (!files.bass || !files.other) throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
+  // modo Avançado: cada instrumento a mais é x_<instrumento>.wav
+  for (const f of fs.readdirSync(stemsDir)) {
+    const m = /^(x_[a-z]{2,20})\.wav$/.exec(f);
+    if (m) files[m[1]] = path.join(stemsDir, f);
+  }
+  if (!voices && (!files.bass || !files.other)) throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
   return files;
 }
 
@@ -377,6 +389,9 @@ function inputFilePath(audioData) {
  * @param audioData  bytes da música, ou `{ path }` com o arquivo no disco (acceptsInputPath)
  * @param opts       `{ files: true }`: devolve `{ files: { vocals: caminho, ... }, dir }` sem ler as
  *                   faixas; a pasta fica para o principal servir e apagar depois. Sem isso, os bytes.
+ *                   `{ quality: 'avancado' }` (só com `files`): mais instrumentos (stemAdvanced.py). A
+ *                   resposta leva `advanced: 'ok'` ou o motivo de ter saído no modo Padrão.
+ *                   `{ quality: 'vozes' }`: a entrada é só voz e sai em primeira, segunda e coro.
  */
 async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
   cancelRequested = false;
@@ -442,11 +457,47 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
     ? [path.dirname(runner.path), path.join(path.dirname(runner.path), 'Scripts'), process.env.PATH || ''].join(path.delimiter)
     : `${path.dirname(runner.path)}:${extendedPath}`;
 
-  return new Promise((resolve, reject) => {
-    const spawnCmd = runner.type === 'bin' ? runner.path : runner.path;
+  // Motor embutido: stemRunner.py escolhe a placa de vídeo quando o computador tem. O Demucs instalado
+  // pelo usuário segue pelo comando dele. Dentro do app.asar o Python não abre o script.
+  const script = path.join(__dirname, 'stemRunner.py').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+  const ownRunner = runner.type === 'python' && fs.existsSync(script);
+  const advancedScript = path.join(path.dirname(script), 'stemAdvanced.py');
+  let advanced = null; // null: modo Padrão pedido
+  let modelDir = null;
+  const voices = !!(opts && opts.files && opts.quality === 'vozes');
+  if (opts && opts.files && (opts.quality === 'avancado' || voices)) {
+    advanced = 'o motor de IA desta instalação não tem o modo Avançado';
+    if (ownRunner && fs.existsSync(advancedScript)) {
+      modelDownload = new AbortController();
+      if (cancelRequested) modelDownload.abort();
+      let last = -1;
+      try {
+        modelDir = await advancedModel.ensure((got, total) => {
+          const pct = Math.floor((got / total) * 100);
+          if (pct === last || got >= total) return;
+          last = pct;
+          if (win && !win.isDestroyed()) {
+            win.webContents.send('separation:progress', { percent: voices ? 8 : 15, message: `Baixando ${voices ? 'a IA das vozes' : 'os instrumentos do modo Avançado'}, só desta vez (${pct}%)...` });
+          }
+        }, modelDownload.signal, voices ? { only: advancedModel.VOICE_FILES } : {});
+      } catch (err) {
+        if (cancelRequested) { await cleanup(); throw cancelledError(); }
+        console.error('modelo do modo Avançado:', err);
+        advanced = advancedModel.whyFailed(err);
+      } finally {
+        modelDownload = null;
+      }
+      if (modelDir) advanced = 'a separação avançada não terminou';
+    }
+  }
+  // Separar vozes não tem modo Padrão para onde voltar
+  if (voices && !modelDir) { await cleanup(); throw new Error(advanced); }
+  const attempt = (extraEnv) => new Promise((resolve, reject) => {
+    const spawnCmd = runner.path;
     const spawnArgs = runner.type === 'bin'
       ? ['-n', 'htdemucs_6s', '-o', outDir, inputPath]
-      : ['-m', 'demucs.separate', '-n', 'htdemucs_6s', '-o', outDir, inputPath];
+      : modelDir ? [advancedScript, '-o', outDir, '-m', modelDir, ...(voices ? ['--vozes'] : []), inputPath]
+        : ownRunner ? [script, '-o', outDir, inputPath] : ['-m', 'demucs.separate', '-n', 'htdemucs_6s', '-o', outDir, inputPath];
 
     const proc = spawn(spawnCmd, spawnArgs, {
       // detached no Mac: cancelar mata o grupo inteiro. No Windows abriria uma janela de console.
@@ -455,6 +506,10 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
       env: {
         ...process.env,
         PATH: runPath,
+        VS_AI_DEVICE_STATE: AI_DEVICE_STATE,
+        // no Windows a saída viria na codificação local e os acentos chegavam quebrados
+        PYTHONIOENCODING: 'utf-8',
+        ...extraEnv,
         ...(runner.torchHome ? { TORCH_HOME: runner.torchHome } : {})
       }
     });
@@ -464,6 +519,24 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
 
     let lastProgress = 0;
     const stderrLogs = [];
+    let phase = modelDir ? 'demucs' : null;
+    let lines = '';
+
+    // modo Avançado: linhas próprias na saída padrão. A separação base é a primeira quinta parte da barra.
+    const parseAdvanced = (chunk) => {
+      lines += chunk.toString();
+      const all = lines.split(/\r?\n/);
+      lines = all.pop() || '';
+      for (const line of all) {
+        if (line.startsWith('VS_FASE instrumentos')) phase = 'instrumentos';
+        else if (line.startsWith('VS_AVANCADO_OK')) advanced = 'ok';
+        else if (line.startsWith('VS_AVANCADO_FALHOU ')) advanced = line.slice(19).trim() || 'erro';
+        else {
+          const m = /^VS_PCT (\d+) (.+)$/.exec(line);
+          if (m && win && !win.isDestroyed()) win.webContents.send('separation:progress', { percent: Number(m[1]), message: `${m[2]}...` });
+        }
+      }
+    };
 
     const parseProgress = (chunk) => {
       const text = chunk.toString();
@@ -473,8 +546,8 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
       // Procura porcentagem do tqdm: " 45%|████"
       const match = text.match(/(\d+)%/);
       if (match) {
-        const pct = parseInt(match[1], 10);
-        if (pct !== lastProgress) {
+        const pct = Math.round(parseInt(match[1], 10) * (phase === 'demucs' ? 0.2 : 1));
+        if (pct !== lastProgress && phase !== 'instrumentos') {
           lastProgress = pct;
           if (win && !win.isDestroyed()) {
             win.webContents.send('separation:progress', {
@@ -487,7 +560,9 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
       }
     };
 
-    proc.stdout.on('data', parseProgress);
+    proc.stdout?.setEncoding?.('utf8');
+    proc.stderr?.setEncoding?.('utf8');
+    proc.stdout.on('data', modelDir ? parseAdvanced : parseProgress);
     proc.stderr.on('data', parseProgress);
 
     proc.on('error', (err) => {
@@ -507,6 +582,19 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
         reject(cancelledError());
         return;
       }
+      // o motor morreu ouvindo os instrumentos: as faixas do modo Padrão já estão prontas
+      if (code !== 0 && phase === 'instrumentos' && !voices && opts && opts.files) {
+        try {
+          const files = stemFilesIn(path.join(outDir, 'htdemucs_6s', 'input'));
+          resolve({ files, dir: workDir, advanced });
+          return;
+        } catch { /* sem elas, segue para a nova tentativa */ }
+      }
+      // a placa de vídeo derrubou o motor: uma tentativa só no processador antes de desistir
+      if (code !== 0 && ownRunner && !extraEnv) {
+        attempt({ VS_AI_DEVICE: 'cpu' }).then(resolve, reject);
+        return;
+      }
       if (code !== 0) {
         const lastErr = stderrLogs.slice(-10).join('\n').trim();
         await cleanup();
@@ -516,10 +604,11 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
 
       if (opts && opts.files) {
         try {
-          const files = stemFilesIn(path.join(outDir, 'htdemucs_6s', 'input'));
+          if (voices && advanced !== 'ok') throw new Error(advanced);
+          const files = stemFilesIn(path.join(outDir, 'htdemucs_6s', 'input'), voices);
           if (cancelRequested) { await cleanup(); reject(cancelledError()); return; }
           // a pasta fica: o principal serve as faixas e apaga quando a tela terminar de ler
-          resolve({ files, dir: workDir });
+          resolve({ files, dir: workDir, ...(advanced ? { advanced } : {}) });
         } catch (err) {
           await cleanup();
           reject(err);
@@ -538,6 +627,7 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
       }
     }
   });
+  return attempt(null);
 }
 
 module.exports = {

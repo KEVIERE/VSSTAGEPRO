@@ -15,11 +15,18 @@ import {
 } from 'lucide-react';
 import { decodeFile } from '@/lib/audioDecoder';
 import {
+  ADVANCED_MAX_SEC,
   SEPARATION_CANCELLED,
   cancelStemSeparation,
   separateSongToVS,
   type StemSeparationProgress,
 } from '@/lib/stemSeparator';
+
+type Quality = 'padrao' | 'avancado';
+const QUALITY_KEY = 'vs-separacao-modo';
+function savedQuality(): Quality {
+  try { return localStorage.getItem(QUALITY_KEY) === 'avancado' ? 'avancado' : 'padrao'; } catch { return 'padrao'; }
+}
 
 interface AiStemSeparatorDialogProps {
   open: boolean;
@@ -31,8 +38,21 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
   const [file, setFile] = useState<File | null>(null);
   const [songName, setSongName] = useState('');
   const [includeClick, setIncludeClick] = useState(true);
-  const [splitDrums, setSplitDrums] = useState(true);
   const [beatsPerBar, setBeatsPerBar] = useState<4 | 3 | 6>(4);
+  const [quality, setQualityState] = useState<Quality>(savedQuality);
+  // modo Avançado: se este programa tem, e se o modelo já foi baixado
+  const [advanced, setAdvanced] = useState<{ available: boolean; ready: boolean; bytes: number } | null>(null);
+  const mode: Quality = advanced?.available ? quality : 'padrao';
+  const setQuality = (q: Quality) => {
+    setQualityState(q);
+    try { localStorage.setItem(QUALITY_KEY, q); } catch { /* sem armazenamento: vale só agora */ }
+  };
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    void window.vsDesktop?.advancedSeparationStatus?.().then((s) => { if (alive) setAdvanced(s); }).catch(() => {});
+    return () => { alive = false; };
+  }, [open]);
 
 
   const [busy, setBusy] = useState(false);
@@ -122,7 +142,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
           includeClick,
           beatsPerBar,
           songName: songName.trim() || undefined,
-          splitDrums,
+          quality: mode,
         },
         (p) => { if (!cancelRef.current) setProgress(p); },
         () => cancelRef.current
@@ -160,12 +180,12 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
       }}
     >
       <div
-        className="w-full max-w-lg bg-[#121319] border border-white/15 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-lg max-h-[calc(100vh-2rem)] bg-[#121319] border border-white/15 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDrop}
       >
         {/* Topo / Header */}
-        <div className="flex items-center justify-between px-5 h-12 border-b border-white/10 bg-white/[0.02]">
+        <div className="shrink-0 flex items-center justify-between px-5 h-12 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center gap-2">
             <div className="w-6 h-6 rounded-lg bg-logic-lcd-green/20 text-logic-lcd-green flex items-center justify-center font-bold">
               <Sparkles size={14} />
@@ -184,7 +204,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
         </div>
 
         {/* Conteúdo */}
-        <div className="p-6 space-y-5">
+        <div className="p-6 space-y-5 min-h-0 overflow-y-auto">
           {error && (
             <div className="p-3 rounded-xl bg-logic-lcd-red/15 border border-logic-lcd-red/40 text-xs text-logic-lcd-red flex items-center gap-2">
               <AlertTriangle size={15} className="shrink-0" />
@@ -261,23 +281,45 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                 />
               </div>
 
-              {/* Motor Oficial de IA */}
-              <div className="p-3.5 rounded-xl bg-gradient-to-r from-logic-lcd-green/15 to-emerald-500/5 border border-logic-lcd-green/30 text-xs flex items-center justify-between gap-3 shadow-md">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <Sparkles size={14} className="text-logic-lcd-green" />
-                    <span className="font-bold text-white text-xs">
-                      Inteligência Artificial do VS Stage · Qualidade Máxima de Estúdio
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-logic-text-dim">
-                    Separação avançada em alta fidelidade: Bateria, Contrabaixo, Guitarras, Violões, Teclados, Voz/Guia e Outros.
-                  </p>
-                </div>
-                <span className="px-2 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wider bg-logic-lcd-green/20 text-logic-lcd-green border border-logic-lcd-green/40 shrink-0">
-                  IA ATIVA
-                </span>
+              {/* Modo da separação */}
+              <div role="radiogroup" aria-label="Modo da separação" className="grid grid-cols-2 gap-3">
+                {([
+                  ['padrao', 'Padrão', 'Mais rápido', 'Bateria inteira, baixo, violões ou guitarras, teclados, voz e outros.'],
+                  ['avancado', 'Avançado', 'Mais instrumentos', 'Violão, guitarra, sanfona, piano, órgão, cordas, metais, sopros, percussão, backing e público, cada um na sua faixa. Bateria em peças.'],
+                ] as const).map(([id, title, tag, text]) => {
+                  const on = mode === id;
+                  const off = id === 'avancado' && !advanced?.available;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      disabled={off}
+                      onClick={() => setQuality(id)}
+                      className={`text-left p-3 rounded-xl border transition flex flex-col gap-1 disabled:opacity-40 disabled:cursor-not-allowed ${
+                        on ? 'bg-logic-lcd-green/15 border-logic-lcd-green/60' : 'bg-white/[0.02] border-white/10 hover:bg-white/[0.05]'
+                      }`}
+                    >
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2 text-xs font-bold text-white">
+                          <span className={`w-2 h-2 rounded-full ${on ? 'bg-logic-lcd-green shadow-[0_0_6px_currentColor] text-logic-lcd-green' : 'bg-white/20'}`} />
+                          {title}
+                        </span>
+                        <span className={`text-[10px] font-bold ${on ? 'text-logic-lcd-green' : 'text-logic-text-dim'}`}>{tag}</span>
+                      </span>
+                      <span className="text-[10px] leading-snug text-logic-text-dim">{off ? 'Não disponível nesta versão do programa.' : text}</span>
+                    </button>
+                  );
+                })}
               </div>
+              {mode === 'avancado' && advanced && (
+                <p className="text-[10px] leading-relaxed text-logic-text-dim -mt-1">
+                  Entram só os instrumentos que a música tem. É mais demorado, ainda mais em computador Intel ou sem placa de vídeo, e vale para músicas de até {ADVANCED_MAX_SEC / 60} minutos.
+                  {!advanced.ready && ` Na primeira vez baixa ${Math.round(advanced.bytes / 1e6)} MB, uma vez só.`}
+                  {' '}Modelos: MVSep Mega 53 (ZFTurbo, licença MIT) e UVR Crowd (Aufr33, Ultimate Vocal Remover).
+                </p>
+              )}
 
               {/* Opções de Click e Compasso */}
               <div className="grid grid-cols-2 gap-3 pt-1">
@@ -317,23 +359,6 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                 </div>
               </div>
 
-              {/* Bateria em peças, como o Moises: bumbo, caixa, pratos e tons em faixas próprias */}
-              <label className="flex items-center gap-2.5 p-3 rounded-xl bg-white/[0.02] border border-white/10 cursor-pointer hover:bg-white/[0.04] transition">
-                <input
-                  type="checkbox"
-                  checked={splitDrums}
-                  onChange={(e) => setSplitDrums(e.target.checked)}
-                  className="accent-logic-lcd-green w-4 h-4 rounded cursor-pointer"
-                />
-                <div className="text-xs min-w-0">
-                  <span className="font-bold text-white block">Separar a bateria em peças</span>
-                  <span className="text-[10px] text-logic-text-dim block">
-                    Bumbo, Caixa, Pratos e Tons em faixas próprias, dentro da pasta Bateria.
-                    Baixa um modelo uma vez e deixa o processamento mais demorado.
-                  </span>
-                </div>
-              </label>
-
               {/* Explicação de Stems Separadas */}
               <div className="p-3 rounded-xl bg-logic-lcd-green/[0.07] border border-logic-lcd-green/20 text-2xs text-logic-text-dim space-y-1">
                 <p className="font-bold text-white text-xs flex items-center gap-1.5">
@@ -341,7 +366,11 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                   <span>Stems separadas automaticamente:</span>
                 </p>
                 <p className="leading-relaxed">
-                  🥁 <strong>Bateria</strong> ➔ Pasta Bateria{splitDrums ? ' (em Bumbo, Caixa, Pratos e Tons)' : ' inteira'} &nbsp;|&nbsp; 🎸 <strong>Baixo</strong> ➔ Pasta Contrabaixo &nbsp;|&nbsp; 🎸 <strong>Violões ou guitarras</strong> ➔ Pasta Violões ou Guitarras (a IA ouve e decide) &nbsp;|&nbsp; 🎹 <strong>Teclados</strong> ➔ Pasta Teclados &nbsp;|&nbsp; 🎤 <strong>Voz</strong> ➔ Pasta Guia &nbsp;|&nbsp; 🎻 <strong>Demais instrumentos</strong> ➔ Pasta Outros &nbsp;|&nbsp; ⏱️ <strong>Click</strong> ➔ Pasta Click.
+                  <strong>Bateria</strong>: pasta Bateria{mode === 'avancado' ? ' (em Bumbo, Caixa, Pratos e Tons)' : ' inteira'}. <strong>Baixo</strong>: pasta Contrabaixo.{' '}
+                  {mode === 'avancado'
+                    ? <><strong>Cada instrumento que a música tem</strong>: na pasta dele (Violões, Guitarras, Sanfonas, Teclados, Percussões ou Outros). </>
+                    : <><strong>Violões ou guitarras</strong>: na pasta que a IA ouvir. <strong>Teclados</strong>: pasta Teclados. </>}
+                  <strong>Voz</strong>: pasta Guia. <strong>O resto</strong>: pasta Outros. <strong>Click</strong>: pasta Click.
                 </p>
               </div>
             </div>
@@ -381,7 +410,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
         </div>
 
         {/* Rodapé / Ações */}
-        <div className="px-5 py-3.5 border-t border-white/10 bg-white/[0.02] flex items-center justify-between">
+        <div className="shrink-0 px-5 py-3.5 border-t border-white/10 bg-white/[0.02] flex items-center justify-between">
           <button
             type="button"
             onClick={handleCancel}

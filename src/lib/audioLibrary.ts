@@ -1,5 +1,5 @@
 import { decodeBlob, deviceSampleRate } from '@/lib/audioDecoder';
-import { fullCopyName, readEntry, readyDir, writeEntry } from '@/lib/readyStore';
+import { fullCopyName, openEntryRange, readEntry, readyDir, writeEntry } from '@/lib/readyStore';
 import { readWav, wavConvertsRate } from '@/lib/wavReader';
 import { useStore } from '@/store';
 
@@ -328,6 +328,11 @@ export function clearAudioLibrary() {
   retained = new Set();
 }
 
+const COPY_OPEN_TIMEOUT_MS = 15_000;
+
+/** Cópias prontas sendo gravadas agora. */
+const copyWrites = new Map<string, Promise<void>>();
+
 /**
  * Abre o áudio inteiro de uma faixa pelo caminho mais rápido: WAV direto do arquivo, ou a
  * cópia pronta guardada no disco. Só na primeira vez um MP3/M4A (ou um WAV em outra taxa)
@@ -340,7 +345,11 @@ export async function openClipAudio(songId: string, clipId: string, source: Blob
   const name = fullCopyName(songId, clipId, source, rate);
   const readCopy = async () => {
     if (!dir) return null;
-    const copy = await readEntry(dir, name);
+    // cópia que não responde: abre pelo arquivo original em vez de esperar para sempre
+    const copy = await Promise.race([
+      readEntry(dir, name),
+      new Promise<null>((r) => setTimeout(() => r(null), COPY_OPEN_TIMEOUT_MS)),
+    ]);
     if (copy && copy.sampleRate === rate && copy.channels[0].length === copy.fullFrames) {
       return { channels: copy.channels, sampleRate: copy.sampleRate, length: copy.fullFrames };
     }
@@ -348,7 +357,16 @@ export async function openClipAudio(songId: string, clipId: string, source: Blob
   };
   const keep = (audio: ClipAudio) => {
     if (!dir || audio.sampleRate !== rate) return;
-    const saving = writeEntry(dir, name, audio.sampleRate, audio.channels, audio.length, audio.length);
+    // Regravar a cópia invalida quem já está lendo dela: uma gravação por vez, e só se ainda faltar.
+    let saving = copyWrites.get(name);
+    if (!saving) {
+      saving = (async () => {
+        const ready = await openEntryRange(dir, name);
+        if (ready && ready.sampleRate === audio.sampleRate && ready.frames === ready.fullFrames && ready.frames === audio.length) return;
+        await writeEntry(dir, name, audio.sampleRate, audio.channels, audio.length, audio.length);
+      })().finally(() => copyWrites.delete(name));
+      copyWrites.set(name, saving);
+    }
     if (options?.waitForCopy) return saving;
     saving.catch(() => { /* fica para a próxima */ });
   };

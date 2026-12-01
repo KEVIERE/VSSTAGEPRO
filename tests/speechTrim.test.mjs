@@ -137,3 +137,30 @@ test('voz online: a velocidade segue a mesma regra da voz de IA do Mac', () => {
   assert.equal(fitTempo(1.2, 1).tempo, 1.2);
   assert.equal(fitTempo(3, 1).tempo, 1.35);
 });
+
+// Resto no fim ("Um. U..."): o gerador começa a repetir a palavra e o arquivo fica com um pedacinho
+// depois de um silêncio. O número da contagem saía acelerado para caber no tempo.
+{
+  const R = 44100;
+  const tom = (out, deS, ateS, vol) => { for (let i = Math.round(deS * R); i < Math.round(ateS * R); i++) out[i] += Math.sin((2 * Math.PI * 180 * i) / R) * vol; };
+  test('contagem: o pedacinho da palavra repetida no fim sai, e a duração é a da palavra', () => {
+    const x = new Float32Array(Math.round(1.05 * R));
+    tom(x, 0, 0.36, 0.5);
+    tom(x, 1.02, 1.05, 0.08);
+    const { start, end } = speechBounds(x, R, { singleWord: true });
+    assert.ok(start < 0.01 * R);
+    assert.ok(end < 0.45 * R, `fim em ${(end / R).toFixed(2)} s`);
+  });
+  test('contagem: a segunda sílaba de "oito" fica, mesmo depois da pausa do "t"', () => {
+    const x = new Float32Array(Math.round(0.7 * R));
+    tom(x, 0, 0.22, 0.5);
+    tom(x, 0.345, 0.52, 0.25);
+    assert.ok(speechBounds(x, R, { singleWord: true }).end > 0.5 * R);
+  });
+  test('fala comum: palavra curta no fim, depois de pausa, fica', () => {
+    const x = new Float32Array(Math.round(1.5 * R));
+    tom(x, 0, 0.6, 0.5);
+    tom(x, 0.9, 1.05, 0.3);
+    assert.ok(speechBounds(x, R).end > 1.0 * R);
+  });
+}

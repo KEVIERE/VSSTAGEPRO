@@ -19,7 +19,7 @@ export const SUBSCRIBER_AREA_HASH = 'area-do-assinante';
 const GATE_TEXT = {
   heading: 'Área do Assinante',
   signin: 'Entre com a mesma conta do VS Stage Pro para ver os seus bônus.',
-  signup: 'Crie sua conta. Os bônus ficam liberados para quem é assinante.',
+  signup: 'Os bônus ficam liberados para quem é assinante.',
   button: 'Entrar',
 };
 

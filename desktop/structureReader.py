@@ -29,10 +29,13 @@ import types
 # Apple Silicon: a separação roda na placa de vídeo (MPS), mais que o dobro da velocidade no M2, com
 # a mesma conta. Operação que a placa não tiver volta sozinha para o processador.
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 SR = 44100
 FPS = 100
 OUT_FPS = 20
+VOICE_FPS = 40
+VOICE_COEFS = 13
 STEMS = ["bass", "drums", "other", "vocals"]
 LABELS = ["start", "end", "intro", "outro", "break", "bridge", "inst", "solo", "verse", "chorus"]
 WEIGHT_FILES = [
@@ -141,12 +144,16 @@ def separate(path):
     ref = wav.mean(0)
     mean, std = float(ref.mean()), float(ref.std()) or 1.0
     x = torch.from_numpy((wav - mean) / std)
-    devices = ["mps", "cpu"] if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else ["cpu"]
+    import aiDevice
+
+    aiDevice.tune_cpu()
+    picked = aiDevice.pick()
+    devices = [picked, "cpu"] if picked != "cpu" else ["cpu"]
     out = None
     for device in devices:
         try:
             with torch.no_grad():
-                out = apply_model(model, x[None], device=device, split=True, overlap=0.25, progress=True)[0].cpu()
+                out = apply_model(model, x[None], device=device, split=True, overlap=0.1, progress=True)[0].cpu()
             break
         except Exception as err:  # noqa: BLE001
             if device == devices[-1]:
@@ -192,13 +199,73 @@ def spectrogram(stems):
     return np.stack(specs)
 
 
-def load_models(weights):
+def mel_bank(n_mels, n_fft, sr, lo, hi):
+    import numpy as np
+
+    to_mel = lambda f: 2595 * np.log10(1 + f / 700)  # noqa: E731
+    points = 700 * (10 ** (np.linspace(to_mel(lo), to_mel(hi), n_mels + 2) / 2595) - 1)
+    bins = np.floor((n_fft + 1) * points / sr).astype(int)
+    bank = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+    for k in range(n_mels):
+        a, c, d = bins[k], bins[k + 1], bins[k + 2]
+        for x in range(a, c):
+            bank[k, x] = (x - a) / max(1, c - a)
+        for x in range(c, d):
+            bank[k, x] = (d - x) / max(1, d - c)
+    return bank
+
+
+def voice_features(vocals):
+    """O som da voz quadro a quadro (coeficientes de mel, vezes 10, em inteiros) e o volume dela em dB.
+    O programa compara um compasso com o outro por aqui: a letra que volta igual é o refrão
+    (src/lib/songParts.ts)."""
+    import numpy as np
+    import torch
+
+    n_fft, hop = 2048, 441
+    x = torch.from_numpy(np.ascontiguousarray(vocals))
+    # em pedaços de 60 s: a música inteira de uma vez ocupava memória demais num Mac de 8 GB
+    bank = mel_bank(40, n_fft, SR, 120, 8000)
+    dct = np.array([[np.cos(np.pi * k * (2 * i + 1) / 80) for i in range(40)] for k in range(1, VOICE_COEFS + 1)], dtype=np.float32) * np.sqrt(2 / 40)
+    feats, levels = [], []
+    win = torch.hann_window(n_fft)
+    size = 60 * SR
+    for at in range(0, len(x), size):
+        piece = x[at: at + size]
+        if len(piece) < n_fft:
+            piece = torch.nn.functional.pad(piece, (0, n_fft - len(piece)))
+        spec = torch.stft(piece, n_fft, hop, window=win, center=True, return_complex=True).abs().numpy()
+        spec = spec[:, : int(np.ceil(min(size, len(x) - at) / hop))] / (n_fft / 4)
+        feats.append(dct @ np.log(bank @ spec + 1e-4))
+        levels.append(20 * np.log10(np.sqrt((spec ** 2).mean(0)) + 1e-9))
+    feat, level = np.concatenate(feats, 1), np.concatenate(levels)
+    count = int(feat.shape[1] * VOICE_FPS / 100)
+    edges = (np.arange(count + 1) * 100 / VOICE_FPS).astype(int)
+    out = [[int(round(float(v) * 10)) for v in feat[:, a:max(a + 1, b)].mean(1)] for a, b in zip(edges[:-1], edges[1:])]
+    db = [round(float(level[a:max(a + 1, b)].mean()), 1) for a, b in zip(edges[:-1], edges[1:])]
+    return out, db
+
+
+def is_sung(vocals):
+    """A voz canta de verdade em boa parte da música? (então as partes saem da letra, e um modelo basta)"""
+    import numpy as np
+
+    hop = SR // 10
+    n = len(vocals) // hop
+    if n == 0:
+        return False
+    level = np.sqrt((vocals[: n * hop].reshape(n, hop) ** 2).mean(1)) + 1e-9
+    ref = np.percentile(level, 90)
+    return ref > 0.005 and float((level > ref * 0.15).mean()) > 0.25
+
+
+def load_models(weights, names=None):
     import torch
     from omegaconf import OmegaConf
 
     AllInOne, Ensemble = open_model_package()
     models = []
-    for name in WEIGHT_FILES:
+    for name in names or WEIGHT_FILES:
         ckpt = torch.load(os.path.join(weights, name), map_location="cpu")
         model = AllInOne(OmegaConf.create(ckpt["config"]))
         model.load_state_dict(ckpt["state_dict"])
@@ -237,18 +304,23 @@ def main():
     progress("spectrogram", 0.65)
     spec = spectrogram(stems)
     progress("model", 0.7)
-    model = load_models(args.weights)
+    # medido em 10 músicas: 1 modelo acerta o mesmo que 8 quando há voz, em um oitavo do tempo
+    model = load_models(args.weights, WEIGHT_FILES[:1] if is_sung(stems["vocals"]) else None)
     with torch.no_grad():
         out = model(torch.from_numpy(spec).unsqueeze(0))
     section = torch.sigmoid(out.logits_section[0]).numpy()
     function = torch.softmax(out.logits_function[0], dim=0).numpy()
     step = FPS // OUT_FPS
+    voice_feat, voice_db = voice_features(stems["vocals"])
     result = {
         "fps": OUT_FPS,
         "labels": LABELS,
         "section": [round(float(v), 4) for v in pool(section, step, "max")],
         "function": [[round(float(v), 4) for v in row] for row in pool(function, step, "mean").T],
         "vocals": [round(float(v), 4) for v in pool(np.abs(stems["vocals"])[None], SR // OUT_FPS, "mean")[0]],
+        "voiceFps": VOICE_FPS,
+        "voiceFeat": voice_feat,
+        "voiceDb": voice_db,
         "seconds": round(time.time() - t0, 1),
     }
     with open(args.out, "w") as f:

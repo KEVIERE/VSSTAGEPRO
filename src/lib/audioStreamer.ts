@@ -375,6 +375,8 @@ export interface DiskHandle extends StreamHandle {
   /** true quando o trecho do ponto de largada já chegou ao reprodutor; false se cancelou ou falhou. */
   readonly first: Promise<boolean>;
   readonly failed: boolean;
+  /** Trechos que já chegaram ao reprodutor. */
+  delivered(): Array<[number, number]>;
 }
 
 interface DiskJob {
@@ -388,7 +390,12 @@ interface DiskJob {
   firstPending: boolean;
   firstResolve: (ok: boolean) => void;
   resolve: () => void;
-  retries: number;
+  /** Tentativas gastas por trecho (chave: o começo dele). */
+  retries: Map<number, number>;
+  have: Array<[number, number]>;
+  /** Trechos que não abriram: ficam para o fim, para não segurar o resto da faixa. */
+  bad: number;
+  badInRow: number;
 }
 
 /** Trecho já lido do disco, a partir de `start` (quadros já com os cortes aplicados). */
@@ -412,6 +419,22 @@ function ownedView(arr: Int16Array, n: number, same?: Int16Array, sameOut?: Int1
 const DISK_CONCURRENCY = 6;
 export const DISK_CHUNK_FRAMES = 1 << 16;
 const DISK_RETRIES = 2;
+/** Espera antes de cada nova tentativa: uma falha passageira do disco não gasta todas de uma vez. */
+const DISK_RETRY_WAIT_MS = [120, 400];
+/**
+ * Leitura sem resposta: conta como falha. Uma leitura presa segurava a vaga para sempre, e com as
+ * vagas todas presas nenhuma música do projeto recebia áudio até fechar o programa.
+ */
+const DISK_READ_TIMEOUT_MS = 8000;
+
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new DOMException('leitura sem resposta', 'TimeoutError')), ms);
+    p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+  });
+}
 /**
  * Próxima/selecionada com uma música no ar: uma leitura por vez e no máximo ~12 MB/s. Sem teto,
  * 6 leituras rápidas despejavam dezenas de 'append' no mesmo instante na thread de áudio (cada um
@@ -449,12 +472,14 @@ export class DiskStreamer {
   private paceWhen: () => boolean = () => true;
   private lowPiece: number;
   private yieldBetween: () => Promise<void>;
+  private readTimeoutMs: number;
 
-  constructor(options?: { concurrency?: number; chunkFrames?: number; lowConcurrency?: number; lowBytesPerSec?: number; lowPieceFrames?: number; yieldBetween?: () => Promise<void> }) {
+  constructor(options?: { readTimeoutMs?: number; concurrency?: number; chunkFrames?: number; lowConcurrency?: number; lowBytesPerSec?: number; lowPieceFrames?: number; yieldBetween?: () => Promise<void> }) {
     this.concurrency = options?.concurrency ?? DISK_CONCURRENCY;
     this.chunk = options?.chunkFrames ?? DISK_CHUNK_FRAMES;
     this.lowPiece = Math.max(1, options?.lowPieceFrames ?? LOW_PIECE_FRAMES);
     this.yieldBetween = options?.yieldBetween ?? defaultYield;
+    this.readTimeoutMs = options?.readTimeoutMs ?? DISK_READ_TIMEOUT_MS;
     this.lowConcurrency = Math.max(1, options?.lowConcurrency ?? LOW_CONCURRENCY);
     this.lowBytesPerSec = options?.lowBytesPerSec ?? LOW_BYTES_PER_SEC;
   }
@@ -481,7 +506,7 @@ export class DiskStreamer {
    * Vão junto na mensagem 'stream' do jeito que chegaram do leitor (transferidos, sem cópia);
    * o reprodutor monta a tabela de pedaços. Nada do tamanho da música é criado.
    */
-  start(port: StreamPort, reader: RangeReader, options: { from: number; priority: number; initial?: InitialWindow | InitialWindow[] }): DiskHandle {
+  start(port: StreamPort, reader: RangeReader, options: { from: number; priority: number; initial?: InitialWindow | InitialWindow[]; have?: Array<[number, number]> }): DiskHandle {
     const total = reader.length;
     const stereo = reader.channelCount > 1;
     const wanted: Array<[number, number]> = [];
@@ -498,8 +523,9 @@ export class DiskStreamer {
       pieces.push({ offset: s, left, right });
       wanted.push([s, s + n]);
     }
-    const have = mergeRanges(wanted);
-    port.postMessage({ type: 'stream', total, stereo, pieces }, transferList(pieces));
+    // Continuação (`have`): o reprodutor já tem estes trechos. Sem 'stream', que apagaria tudo.
+    const have = mergeRanges(options.have ? [...options.have] : wanted);
+    if (!options.have) port.postMessage({ type: 'stream', total, stereo, pieces }, transferList(pieces));
     const from = Math.max(0, Math.min(total, options.from | 0));
     let resolve!: () => void;
     const done = new Promise<void>((r) => { resolve = r; });
@@ -508,7 +534,8 @@ export class DiskStreamer {
     const job: DiskJob = {
       port, reader, priority: options.priority,
       queue: planChunks(total, have, from, this.chunk, SLOT_FRAMES),
-      inFlight: 0, done: false, failed: false, firstPending: have.length === 0, firstResolve, resolve, retries: 0,
+      inFlight: 0, done: false, failed: false, firstPending: have.length === 0, firstResolve, resolve, retries: new Map(),
+      have, bad: 0, badInRow: 0,
     };
     if (!job.firstPending) firstResolve(true);
     if (job.queue.length === 0) {
@@ -524,6 +551,7 @@ export class DiskStreamer {
       first,
       get finished() { return job.done; },
       get failed() { return job.failed; },
+      delivered: () => mergeRanges(job.have),
       cancel() { finish(false); },
       focus(frame: number, prio?: number) {
         if (job.done) return;
@@ -585,7 +613,10 @@ export class DiskStreamer {
         this.active--;
         if (low) this.lowActive--;
         job.inFlight--;
-        if (!job.done && job.queue.length === 0 && job.inFlight === 0) this.finish(job, true);
+        if (!job.done && job.queue.length === 0 && job.inFlight === 0) {
+          job.failed = job.bad > 0;
+          this.finish(job, !job.failed);
+        }
         this.pump();
       });
     }
@@ -594,16 +625,31 @@ export class DiskStreamer {
   private async readOne(job: DiskJob, [s, e]: [number, number]) {
     let channels: Int16Array[];
     try {
-      channels = await job.reader.read(s, e - s);
-    } catch {
+      channels = await withTimeout(job.reader.read(s, e - s), this.readTimeoutMs);
+      // trecho do meio que volta vazio é arquivo cortado, não fim da faixa
+      if (!channels[0]?.length && s < job.reader.length - SLOT_FRAMES) throw new Error('trecho vazio');
+    } catch (err) {
       if (job.done) return;
-      if (job.retries++ < DISK_RETRIES) { job.queue.unshift([s, e]); return; }
+      // sem resposta já gastou o tempo de espera: só mais uma tentativa
+      const timedOut = err instanceof DOMException && err.name === 'TimeoutError';
+      const tries = job.retries.get(s) ?? 0;
+      job.retries.set(s, tries + (timedOut ? 2 : 1));
+      if (tries < DISK_RETRIES) {
+        if (!timedOut) await wait(DISK_RETRY_WAIT_MS[tries] ?? 400);
+        if (!job.done) job.queue.unshift([s, e]);
+        return;
+      }
+      // um trecho ruim isolado não derruba a faixa: o resto chega antes, e só ele fica faltando
+      job.bad++;
+      if (++job.badInRow < 2 && job.have.length > 0) return;
       // o disco não respondeu: quem chamou cai para o áudio aberto na memória
       job.failed = true;
       this.finish(job, false);
       return;
     }
     if (job.done || !channels[0] || channels[0].length === 0) return;
+    job.badInRow = 0;
+    job.retries.delete(s);
     const left = channels[0];
     const right = channels[1] ?? left;
     const n = left.length;
@@ -622,6 +668,7 @@ export class DiskStreamer {
         this.finish(job, false);
         return;
       }
+      job.have.push([s + at, s + end]);
       at = end;
       if (at < n) {
         await this.yieldBetween();
@@ -637,6 +684,7 @@ export class DiskStreamer {
         this.finish(job, false);
         return;
       }
+      job.have.push([s + at, s + n]);
     }
     if (job.firstPending) { job.firstPending = false; job.firstResolve(true); }
   }

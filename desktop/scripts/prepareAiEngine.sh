@@ -14,6 +14,8 @@ DEMUCS_VERSION="4.0.1"
 # Leitura/gravação de áudio embutida (libsndfile incluso: WAV, MP3, FLAC...). Sem ela o
 # torchaudio não tem como gravar as faixas separadas e o Mac do usuário não tem ffmpeg.
 SOUNDFILE_VERSION="0.12.1"
+# só no Apple Silicon; a mesma versão medida contra o PyTorch
+MLX_VERSION="0.32.4"
 # Leitor de letra (faster-whisper). Entra SEM as dependências opcionais: o PyAV (abrir arquivo de
 # áudio) e o onnxruntime (detector de voz) não têm pacote para Mac Intel nem para macOS 11/12, e o
 # programa não usa nenhum dos dois (ver desktop/lyricsTranscriber.py).
@@ -84,6 +86,15 @@ fi
 echo "3. Instalando PyTorch $TORCH_VERSION, NumPy $NUMPY_VERSION, Demucs $DEMUCS_VERSION e soundfile $SOUNDFILE_VERSION..."
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet \
   "numpy==$NUMPY_VERSION" "torch==$TORCH_VERSION" "torchaudio==$TORCHAUDIO_VERSION" "demucs==$DEMUCS_VERSION" "soundfile==$SOUNDFILE_VERSION"
+# Motor da Apple (MLX) para o modo Avançado da separação: um terço do tempo nos chips M. Pacote do macOS 14,
+# que também serve nos mais novos; em macOS mais antigo ele não abre e a separação segue pelo PyTorch.
+if [ "$ARCH" = "arm64" ]; then
+  echo "3a. Instalando o motor da Apple (MLX $MLX_VERSION)..."
+  SITE="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+  "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps --only-binary=:all: --platform macosx_14_0_arm64 \
+    --python-version 3.11 --implementation cp --target "$SITE" "mlx==$MLX_VERSION" "mlx-metal==$MLX_VERSION"
+  "$PY_BIN" -c "import mlx.core as mx; import mlx.nn; mx.eval(mx.fast.rms_norm(mx.ones((4, 8)), mx.ones(8), 1e-5)); print('mlx', mx.__version__)"
+fi
 echo "3b. Instalando o leitor de letra: faster-whisper $FASTER_WHISPER_VERSION, CTranslate2 $CTRANSLATE2_VERSION..."
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "faster-whisper==$FASTER_WHISPER_VERSION"
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet \

@@ -8,7 +8,7 @@ type Req = { id: number; blob: Blob; targetRate: number; maxFrames: number; prob
 
 type Res =
   | { id: number; ok: true; sampleRate: number; sourceRate: number; totalFrames: number; channels: Int16Array[]; channelCount?: number; peaks?: Uint8Array }
-  | { id: number; ok: false };
+  | { id: number; ok: false; /** a leitura deu erro (não é que o arquivo seja de outro formato) */ failed?: true };
 
 interface WavInfo {
   rate: number;
@@ -310,6 +310,6 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
     }
     reply({ id, ok: true, sampleRate: targetRate, sourceRate: info.rate, totalFrames: total, channels }, channels.map((c) => c.buffer));
   } catch {
-    reply({ id, ok: false });
+    reply({ id, ok: false, failed: true });
   }
 };

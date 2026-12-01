@@ -1,3 +1,4 @@
+import { fitPeak } from '@/lib/stemLevel';
 import { detectBpm, detectMultiTempo, type MultiTempoResult } from '@/lib/beatDetector';
 import { gridClickBuffer, makeClickClip } from '@/lib/clickClip';
 import { hasTempoChanges, medleyEstimateNotice, readTempoMap } from '@/lib/medleyTempo';
@@ -63,17 +64,45 @@ export interface StemSeparationOptions {
   includeClick: boolean;
   beatsPerBar?: 4 | 3 | 6;
   songName?: string;
-  /** Separa também a bateria em bumbo, caixa, pratos e tons (como o Moises). */
-  splitDrums?: boolean;
+  /**
+   * 'avancado': muitos instrumentos, cada um na sua faixa (stemAdvanced.py), e a bateria em bumbo, caixa,
+   * pratos e tons. Padrão: as seis de sempre, com a bateria inteira (bem mais rápido).
+   */
+  quality?: 'padrao' | 'avancado';
 }
 
+/** Instrumentos do modo Avançado: arquivo x_<id> → pasta e nome da faixa. Na ordem em que entram. */
+export const ADVANCED_STEMS: ReadonlyArray<{ id: string; label: string; parent: string; mute?: boolean }> = [
+  { id: 'violao', label: 'Violões', parent: 'track-violoes' },
+  { id: 'guitarra', label: 'Guitarras', parent: 'track-guitarras' },
+  { id: 'sanfona', label: 'Sanfona', parent: 'track-sanfonas' },
+  { id: 'piano', label: 'Piano', parent: 'track-teclados' },
+  { id: 'orgao', label: 'Órgão', parent: 'track-teclados' },
+  { id: 'cordas', label: 'Cordas', parent: 'track-outros' },
+  { id: 'metais', label: 'Metais', parent: 'track-outros' },
+  { id: 'sax', label: 'Saxofone', parent: 'track-outros' },
+  { id: 'flauta', label: 'Flauta', parent: 'track-outros' },
+  { id: 'gaita', label: 'Gaita', parent: 'track-outros' },
+  { id: 'percussao', label: 'Percussão', parent: 'track-percussoes' },
+  { id: 'cavaco', label: 'Cavaquinho e Ukulele', parent: 'track-violoes' },
+  { id: 'bandolim', label: 'Bandolim', parent: 'track-violoes' },
+  { id: 'banjo', label: 'Banjo', parent: 'track-violoes' },
+  { id: 'harpa', label: 'Harpa', parent: 'track-outros' },
+  { id: 'backing', label: 'Backing Vocal', parent: 'track-outros' },
+  // gritos e palmas da gravação: entram mudos, para não tocar no show
+  { id: 'publico', label: 'Público', parent: 'track-outros', mute: true },
+];
+
+/** Música mais longa que isto sai no modo Padrão (a mesma trava do stemAdvanced.py). */
+export const ADVANCED_MAX_SEC = 15 * 60;
+
 /** O app sabe deixar as faixas separadas no disco e servir por vsstage://stems (Lote 6). */
-function stemFilesSupported(): boolean {
+export function stemFilesSupported(): boolean {
   const d = typeof window !== 'undefined' ? window.vsDesktop : undefined;
   return typeof d?.stemFileUrl === 'function' && typeof d?.stemFilesRelease === 'function';
 }
 
-function isStemFilesReply(x: unknown): x is StemFilesReply {
+export function isStemFilesReply(x: unknown): x is StemFilesReply {
   const f = (x as StemFilesReply | null)?.stemFiles;
   return !!f && typeof f.token === 'string' && Array.isArray(f.names);
 }
@@ -82,7 +111,7 @@ function isStemFilesReply(x: unknown): x is StemFilesReply {
  * Lê as faixas que a separação deixou no disco e solta a pasta. Os bytes são os mesmos que antes
  * vinham pelo IPC (o mesmo WAV do Demucs), então a decodificação e o alinhamento não mudam.
  */
-async function readStemFiles(reply: StemFilesReply): Promise<Record<string, Blob>> {
+export async function readStemFiles(reply: StemFilesReply): Promise<Record<string, Blob>> {
   const d = window.vsDesktop!;
   const { token, names } = reply.stemFiles;
   try {
@@ -182,6 +211,11 @@ export async function separateSongToVS(
   const bpm = detectRobustBpm(audioBuffer, null, rawBpmResult?.bpm);
   const downbeat = rawBpmResult?.downbeat || 0;
 
+  // O andamento é lido da música inteira, sem depender das faixas: roda junto com a separação (noutra
+  // thread) em vez de esperar por ela.
+  const mapBeats = options.beatsPerBar || 4;
+  const mapAhead = readTempoMap(audioBuffer, mapBeats, { keepSingle: true }).catch((err) => { console.warn('mapa de andamento:', err); return null; });
+
   // 2. SEPARAÇÃO DAS STEMS COM O MOTOR DE IA INTERNO DO VS STAGE (HTDemucs 6 Stems)
   let drumsBuffer!: AudioBuffer;
   let bassBuffer!: AudioBuffer;
@@ -189,6 +223,10 @@ export async function separateSongToVS(
   let otherBuffer!: AudioBuffer;
   let guitarBuffer: AudioBuffer | null = null;
   let pianoBuffer: AudioBuffer | null = null;
+  // Modo Avançado: os instrumentos a mais ficam guardados e só abrem um por vez, na hora de entrar.
+  const extraBlobs: Record<string, ArrayBuffer | Blob> = {};
+  let advancedNotice: string | null = null;
+  let advancedDone = false;
 
   if (typeof window !== 'undefined' && window.vsDesktop?.separateStemsLocal) {
     onProgress?.({
@@ -211,8 +249,11 @@ export async function separateSongToVS(
       // as faixas voltam pelo disco (vsstage://stems). Sem isso, os bytes de sempre.
       const filePath = (window.vsDesktop as { pathForFile?: (f: File) => string }).pathForFile?.(file) || '';
       const useFiles = stemFilesSupported();
+      const tooLong = duration > ADVANCED_MAX_SEC;
+      const advanced = options.quality === 'avancado' && useFiles && !tooLong;
+      if (options.quality === 'avancado' && !advanced) advancedNotice = tooLong ? 'a música passa de 15 minutos' : 'este programa ainda não tem o modo Avançado';
       const reply = await (useFiles
-        ? separate(file.name, filePath ? { path: filePath } : await file.arrayBuffer(), { files: true })
+        ? separate(file.name, filePath ? { path: filePath } : await file.arrayBuffer(), { files: true, ...(advanced ? { quality: 'avancado' as const } : {}) })
         : separate(file.name, await file.arrayBuffer())
       ).catch((err) => {
         // Cancelado no meio da IA: não é erro de verdade, só encerra sem criar o VS.
@@ -226,6 +267,12 @@ export async function separateSongToVS(
         : (reply as unknown as Record<string, ArrayBuffer | null | undefined>);
       if (!rawStems.vocals || !rawStems.bass || !rawStems.drums || !rawStems.other) {
         throw new Error('As faixas separadas não foram encontradas na pasta de saída.');
+      }
+      if (advanced) {
+        const how = (reply as { advanced?: unknown }).advanced;
+        advancedDone = how === 'ok';
+        if (advancedDone) for (const [name, raw] of Object.entries(rawStems)) { if (name.startsWith('x_') && raw) extraBlobs[name.slice(2)] = raw; }
+        else advancedNotice = typeof how === 'string' && how ? how : 'a separação avançada não terminou';
       }
       const asWav = (raw: ArrayBuffer | Blob) => (raw instanceof Blob ? raw : new Blob([raw], { type: 'audio/wav' }));
       onProgress?.({
@@ -257,9 +304,18 @@ export async function separateSongToVS(
 
   // 2.4 Isolamento Inteligente de Gritos e Ambiência de Show ao Vivo
   // Limpa a voz do cantor (Guia) e separa os gritos/assobios da plateia em uma trilha exclusiva (mutada por padrão)
-  const crowdResult = isolateLiveCrowdAmbience(vocalsBuffer);
-  vocalsBuffer = crowdResult.cleanedVocals;
-  const crowdAmbienceBuffer = crowdResult.crowdAmbience;
+  // (no Avançado a voz já sai sem a plateia, que vai para a faixa Público pelo modelo próprio)
+  const crowdResult = advancedDone ? null : isolateLiveCrowdAmbience(vocalsBuffer);
+  if (crowdResult) vocalsBuffer = crowdResult.cleanedVocals;
+  const crowdAmbienceBuffer = crowdResult?.crowdAmbience ?? null;
+
+  // Cada faixa no volume que tem na música: o que passa do pico desce e o ganho do clipe devolve.
+  const drumsGain = fitPeak(drumsBuffer);
+  const bassGain = fitPeak(bassBuffer);
+  const vocalsGain = fitPeak(vocalsBuffer);
+  const otherGain = fitPeak(otherBuffer);
+  const guitarGain = guitarBuffer ? fitPeak(guitarBuffer) : 1;
+  const pianoGain = pianoBuffer ? fitPeak(pianoBuffer) : 1;
 
   // 2.5 Refinamento do BPM e Alinhamento Musical Cirúrgico
   const beatsPerBar = options.beatsPerBar || 4;
@@ -267,8 +323,13 @@ export async function separateSongToVS(
   // 2.5.1 Mapa de andamento: um BPM para cada música da faixa, com a fase e o 1 medidos no áudio.
   // Se a leitura falhar, tenta de novo só na bateria separada, que costuma ter o pulso mais claro.
   onProgress?.({ step: 'analyzing', message: 'Conferindo o andamento de cada música da faixa...', percent: 91 });
+  // A bateria em peças (2.7) e o ouvido da guitarra (violão ou guitarra) já vão andando.
+  const piecesAhead = advancedDone
+    ? splitDrumPieces(drumsBuffer, songName, (p) => onProgress?.(p)).catch(() => null)
+    : Promise.resolve(null);
+  const guitarAhead = guitarBuffer ? classifyStem(guitarBuffer, `${songName}-${Date.now()}-guitar`).catch(() => null) : Promise.resolve(null);
   const mapStart = Date.now();
-  let reading = await readTempoMap(audioBuffer, beatsPerBar, { keepSingle: true });
+  let reading = await mapAhead;
   checkCancelled();
   // Computador lento que já gastou minutos na primeira leitura não espera outra
   if (!reading?.map && duration >= MIN_TEMPO_MAP_SEC && Date.now() - mapStart < MAP_RETRY_LIMIT_MS) {
@@ -308,11 +369,10 @@ export async function separateSongToVS(
     clickBuffer = await gridClickBuffer({ bpm: finalBpm, beatsPerBar, tempoSegments }, totalSongDuration);
   }
 
-  // 2.7 Bateria em peças (bumbo, caixa, pratos, tons), como o Moises faz. É um extra: sem o
+  // 2.7 Bateria em peças (bumbo, caixa, pratos, tons), só no modo Avançado. É um extra: sem o
   // modelo ou sem internet, a bateria segue inteira e o VS é criado do mesmo jeito.
-  const drumPieces = options.splitDrums
-    ? await splitDrumPieces(drumsBuffer, songName, (p) => onProgress?.(p))
-    : null;
+  if (advancedDone) onProgress?.({ step: 'drums', message: 'Separando a bateria em bumbo, caixa, pratos e tons...', percent: 96 });
+  const drumPieces = await piecesAhead;
   checkCancelled();
 
   // 3. MONTAGEM DO PROJETO E ROTEAMENTO OFICIAL
@@ -349,23 +409,24 @@ export async function separateSongToVS(
   interface StemEntry {
     name: string;
     childName: string;
-    buffer: AudioBuffer;
+    /** Áudio já aberto, ou como abrir na hora de entrar (modo Avançado: um por vez). */
+    buffer: AudioBuffer | (() => Promise<{ buffer: AudioBuffer; gain: number }>);
     parentTrackId: string;
     startTime: number;
     duration: number;
     mute?: boolean;
-    /** Volume do clipe (1 = como veio). As peças da bateria entram atenuadas. */
+    /** Volume do clipe (1 = como veio): devolve o que desceu para o pico caber (stemLevel.ts). */
     gain?: number;
   }
 
   const stemConfigs: StemEntry[] = [];
 
-  // Bateria: separada em peças, cada uma na sua faixa dentro da pasta Bateria (Bumbo, Caixa,
-  // Pratos, Tons), como o Moises. Sem a separação, uma faixa só com a bateria inteira.
+  // Bateria: no Avançado, em peças, cada uma na sua faixa dentro da pasta Bateria (Bumbo, Caixa,
+  // Pratos, Tons). No Padrão, uma faixa só com a bateria inteira.
   if (drumPieces) {
-    // As peças tocam juntas: sem atenuar, a soma delas no mixer fica mais alta que a bateria
-    // original. O ganho abaixo devolve o volume que a bateria tinha antes de ser separada.
-    const aux = 1 / Math.sqrt(Math.max(1, Object.keys(drumPieces).length));
+    // O separador já entrega as peças somando a bateria: elas entram no volume dela, sem atenuar.
+    // (Antes entravam a -6 dB, e a bateria do VS ficava mais baixa que a da música.)
+    const aux = drumsGain;
     const ordem = ['bumbo', 'caixa', 'pratos', 'tons'] as const;
     const labels: Record<typeof ordem[number], string> = { bumbo: 'Bumbo', caixa: 'Caixa', pratos: 'Pratos', tons: 'Tons' };
     for (const id of ordem) {
@@ -389,6 +450,7 @@ export async function separateSongToVS(
       parentTrackId: 'track-bateria',
       startTime: leadIn,
       duration,
+      gain: drumsGain,
     });
   }
 
@@ -400,13 +462,14 @@ export async function separateSongToVS(
       parentTrackId: 'track-contrabaixo',
       startTime: leadIn,
       duration,
+      gain: bassGain,
     });
 
   if (guitarBuffer) {
     // O modelo entrega violão e guitarra no mesmo stem: a IA de instrumentos ouve os trechos
     // mais fortes e decide a pasta (Violões ou Guitarras).
     checkCancelled();
-    const heard = await classifyStem(guitarBuffer, songId + '-guitar');
+    const heard = await guitarAhead;
     const acoustic = heard?.target === 'track-violoes';
     stemConfigs.push({
       name: songName + (acoustic ? ' - Violões' : ' - Guitarras'),
@@ -415,6 +478,7 @@ export async function separateSongToVS(
       parentTrackId: acoustic ? 'track-violoes' : 'track-guitarras',
       startTime: leadIn,
       duration,
+      gain: guitarGain,
     });
   }
 
@@ -426,6 +490,24 @@ export async function separateSongToVS(
       parentTrackId: 'track-teclados',
       startTime: leadIn,
       duration,
+      gain: pianoGain,
+    });
+  }
+
+  for (const extra of ADVANCED_STEMS) {
+    const raw = extraBlobs[extra.id];
+    if (!raw) continue;
+    stemConfigs.push({
+      name: `${songName} - ${extra.label}`,
+      childName: extra.label,
+      buffer: async () => {
+        const buffer = await decodeBlob(raw instanceof Blob ? raw : new Blob([raw], { type: 'audio/wav' }));
+        return { buffer, gain: fitPeak(buffer) };
+      },
+      parentTrackId: extra.parent,
+      startTime: leadIn,
+      duration,
+      mute: extra.mute,
     });
   }
 
@@ -436,6 +518,7 @@ export async function separateSongToVS(
     parentTrackId: 'track-guia',
     startTime: leadIn,
     duration,
+    gain: vocalsGain,
   });
 
   // O stem "outros" é uma mistura (sanfona, cordas, sintetizador, teclado...): fica em Outros.
@@ -447,12 +530,13 @@ export async function separateSongToVS(
     parentTrackId: 'track-outros',
     startTime: leadIn,
     duration,
+    gain: otherGain,
   });
 
   if (crowdAmbienceBuffer) {
     stemConfigs.push({
-      name: songName + ' - Ambiência e Gritos do Show',
-      childName: 'Ambiência Plateia',
+      name: songName + ' - Público',
+      childName: 'Público',
       buffer: crowdAmbienceBuffer,
       parentTrackId: 'track-outros',
       startTime: leadIn,
@@ -463,6 +547,11 @@ export async function separateSongToVS(
 
   for (let i = 0; i < stemConfigs.length; i++) {
     const config = stemConfigs[i];
+    const opened = typeof config.buffer === 'function'
+      ? await config.buffer().catch((err) => { console.warn(`${config.childName}:`, err); return null; })
+      : { buffer: config.buffer, gain: config.gain ?? 1 };
+    if (!opened) continue; // um instrumento que não abriu não derruba o VS
+    const buffer = opened.buffer;
     const parentId = config.parentTrackId;
 
     // Roteamento padrão oficial do VS Stage Pro (ver trackForStem): antes ia para a primeira
@@ -470,13 +559,13 @@ export async function separateSongToVS(
     const actualTrackId = trackForStem(parentId, config.childName);
 
     const clipId = 'clip-' + songId + '-' + i;
-    const clipAudio = await toClipAudioAsync(config.buffer);
+    const clipAudio = await toClipAudioAsync(buffer);
     // a IA entrega mais resolução que 16 bits: o arquivo do stem guarda em 24 bits. As contas de
     // cada stem saem em pedaços: de uma vez só seguravam a tela por quase 1 s em medley longo.
-    const wavAb = await encodeWavPcm24Async(config.buffer);
+    const wavAb = await encodeWavPcm24Async(buffer);
     const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
-    const peakResolution = Math.min(24000, Math.max(8000, Math.round(config.buffer.duration * 100)));
-    const peaks = await waveformPeaksAsync(config.buffer, peakResolution);
+    const peakResolution = Math.min(24000, Math.max(8000, Math.round(buffer.duration * 100)));
+    const peaks = await waveformPeaksAsync(buffer, peakResolution);
 
     const clip: AudioClip = {
       id: clipId,
@@ -488,13 +577,13 @@ export async function separateSongToVS(
       startTime: config.startTime,
       duration: config.duration,
       sampleRate,
-      channels: config.buffer.numberOfChannels,
+      channels: buffer.numberOfChannels,
       bpm: null,
       markers: generateMarkers(config.duration),
       routingMethod: 'ai',
       routingConfidence: 1,
       waveformPeaks: peaks,
-      gain: config.gain ?? 1,
+      gain: opened.gain,
       mute: config.mute ?? false,
       solo: false,
     };
@@ -508,6 +597,8 @@ export async function separateSongToVS(
   if (clickBuffer) store.addClip(await makeClickClip(song, clickBuffer, 0));
   if (tempoSegments && hasTempoChanges(tempoSegments)) store.setPlaybackError(medleyEstimateNotice(songName, tempoSegments));
   if (clickUnsafe) store.setPlaybackError(`"${songName}": não foi possível medir o andamento desta faixa. O click não foi criado para não tocar fora da batida. Confira o BPM na régua e use Recriar metrônomo.`);
+
+  if (advancedNotice) store.setPlaybackError(`"${songName}": o VS foi criado no modo Padrão, porque ${advancedNotice}.`);
 
   store.selectSong(songId);
 

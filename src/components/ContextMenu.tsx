@@ -6,7 +6,7 @@ import { masterAudioClip, masterRoleForClip } from '@/lib/clipMastering';
 import { MASTER_PROFILES, type MasterProfile } from '@/lib/mastering';
 import { reclassifyClipWithAi } from '@/lib/aiRouter';
 import { openRouteReviewForSong } from '@/lib/routeReviewActions';
-import { canSplitClipStems, isDrumClip, isSplittingStems, startClipStemSplit } from '@/lib/clipStemSplit';
+import { canSplitClipStems, isDrumClip, isGuideClip, isSplittingStems, startClipStemSplit } from '@/lib/clipStemSplit';
 import { glueSelectedClips } from '@/lib/clipGlue';
 import { copyClips, duplicateClips, hasCopiedClips, pasteClips } from '@/lib/clipClipboard';
 import { exportClipAudio } from '@/lib/clipExport';
@@ -448,6 +448,28 @@ export function ClipMenuItems({ clipId, onClose, audioTools = true, removeItem =
               >
                 <span>✂︎ Separar stems</span>
                 <span className="text-[10px] opacity-75 font-normal">{!available ? 'Só no Mac' : drum ? 'Peças da bateria' : 'IA'}</span>
+              </button>
+            );
+          })()}
+          {isGuideClip(clip) && (() => {
+            const available = canSplitClipStems();
+            const busy = isSplittingStems();
+            return (
+              <button
+                className="w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left hover:bg-logic-accent hover:text-white transition-colors duration-75 disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-inherit"
+                disabled={!available || busy || clip.songId === playingSongId}
+                title={!available
+                  ? 'Só no programa do VS Stage (a IA roda no próprio computador)'
+                  : busy ? 'Já há uma separação em andamento'
+                    : clip.songId === playingSongId ? 'Pare a música antes de separar as vozes'
+                      : 'Primeira e segunda voz, cada uma na sua faixa da Guia. Leva alguns minutos e, na primeira vez, baixa 78 MB. Desfazer volta ao áudio de antes'}
+                onClick={() => {
+                  void startClipStemSplit(clip.id, true);
+                  onClose();
+                }}
+              >
+                <span>✂︎ Separar vozes</span>
+                <span className="text-[10px] opacity-75 font-normal">{available ? 'Primeira e segunda' : 'Só no programa'}</span>
               </button>
             );
           })()}

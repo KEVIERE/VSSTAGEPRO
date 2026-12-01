@@ -19,6 +19,7 @@ import { friendlyError } from '@/lib/friendlyError';
 import { metaCompleteRegistration } from '@/lib/metaPixel';
 import VsLogo from '@/components/VsLogo';
 import Field from '@/components/auth/Field';
+import AccountAside from '@/components/auth/AccountAside';
 import GoogleButton, { OrDivider } from '@/components/auth/GoogleButton';
 import { TermsNotice } from '@/components/auth/TermsCheck';
 import { termsAcceptance } from '@/lib/legal';
@@ -203,9 +204,10 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
         label={<><VsLogo size={14} /> {TITLES[view]}</>}
         status={signup ? <AccessStatus tone="green">48 h grátis</AccessStatus> : undefined}
         width={440}
+        aside={withGoogle ? <AccountAside trial={signup} /> : undefined}
         className="apple-fade-in"
       >
-        <form onSubmit={submit} className="px-6 sm:px-8 pt-7 pb-7 space-y-3.5">
+        <form onSubmit={submit} className="px-6 sm:px-9 pt-7 pb-7 space-y-3.5">
           {justConfirmed && <AccessNotice tone="green"><p>Conta criada e ativada com sucesso.</p></AccessNotice>}
           <AccessTitle
             title={
@@ -256,7 +258,6 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
           {withGoogle && (
             <>
               <GoogleButton
-                label={signup ? 'Criar conta com o Google' : 'Continuar com o Google'}
                 loading={googleBusy}
                 disabled={busy || googleBusy}
                 onClick={startGoogle}
@@ -266,36 +267,36 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
             </>
           )}
 
-          {signup && (
-            <>
-              <Field icon={User} value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
-              <Field icon={Phone} type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="Seu telefone (WhatsApp)" autoComplete="tel" maxLength={20} required />
-            </>
-          )}
-          {(withGoogle || view === 'forgot') && (
-            <Field
-              icon={Mail} type="email" value={email} onChange={(e) => setEmail(e.target.value)}
-              placeholder={view === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} autoComplete="email" required autoFocus={view === 'forgot'}
-            />
-          )}
-          {(withGoogle || view === 'recovery') && (
-            <div className="relative">
+          <div className={`access-fields ${signup ? 'is-two' : ''}`}>
+            {signup && (
+              <>
+                <Field icon={User} label="Nome" value={name} onChange={(e) => setName(e.target.value)} placeholder="Seu nome" autoComplete="name" maxLength={60} />
+                <Field icon={Phone} label="Telefone (WhatsApp)" type="tel" value={phone} onChange={(e) => setPhone(maskPhone(e.target.value))} placeholder="(00) 00000-0000" autoComplete="tel" maxLength={20} required />
+              </>
+            )}
+            {(withGoogle || view === 'forgot') && (
               <Field
-                icon={Lock} type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
-                placeholder={view === 'signin' ? 'Senha' : 'Senha (mínimo 6 caracteres)'}
+                icon={Mail} label={view === 'forgot' ? 'E-mail cadastrado' : 'E-mail'} type="email" value={email} onChange={(e) => setEmail(e.target.value)}
+                placeholder="voce@exemplo.com" autoComplete="email" required autoFocus={view === 'forgot'}
+              />
+            )}
+            {(withGoogle || view === 'recovery') && (
+              <Field
+                icon={Lock} label={view === 'recovery' ? 'Nova senha' : 'Senha'} type={showPassword ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
+                placeholder={view === 'signin' ? 'Sua senha' : 'Mínimo 6 caracteres'}
                 autoComplete={view === 'signin' ? 'current-password' : 'new-password'} required minLength={6}
                 autoFocus={view === 'recovery'}
-                className="pr-10"
-              />
-              <button
-                type="button" onClick={() => setShowPassword((v) => !v)}
-                aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded text-logic-text-muted hover:text-logic-text transition"
               >
-                {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-              </button>
-            </div>
-          )}
+                <button
+                  type="button" onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded text-logic-text-muted hover:text-logic-text transition"
+                >
+                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </Field>
+            )}
+          </div>
 
           {view === 'signin' && (
             <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -321,16 +322,6 @@ export default function DownloadAccess({ children, hash = 'baixar', text = DOWNL
               {view === 'recovery' && 'Salvar nova senha'}
             </button>
           </div>
-
-          {signup && (
-            <ul className="grid grid-cols-3 gap-2 pt-2" aria-label="O que vem com a conta">
-              {['48 h grátis', 'Mac e Windows', 'Mesma conta do programa'].map((t) => (
-                <li key={t} className="console-legend text-[0.68rem] uppercase tracking-[0.08em] flex items-start gap-1.5 leading-tight">
-                  <span className="console-led is-on-green mt-[3px] shrink-0" /> {t}
-                </li>
-              ))}
-            </ul>
-          )}
 
           {(view === 'forgot' || view === 'recovery') && (
             <div className="text-center pt-1">

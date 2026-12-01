@@ -46,12 +46,28 @@ if [ -x "$MOTOR_LETRA" ] && [ -d "/Applications/VS Stage.app/Contents/Resources/
   export TORCH_HOME="/Applications/VS Stage.app/Contents/Resources/ai-engine/torch-cache"
 fi
 
+# Regiões automáticas no programa de teste: usa a IA de estrutura do VS Stage instalado, com o leitor
+# (structureReader.py) desta pasta.
+MOTOR_IA="/Applications/VS Stage.app/Contents/Resources/ai-engine"
+if [ -x "$MOTOR_IA/python/bin/python3" ] && [ -d "$MOTOR_IA/structure-model" ]; then
+  export VS_STRUCTURE_PYTHON="$MOTOR_IA/python/bin/python3"
+  export VS_STRUCTURE_WEIGHTS="$MOTOR_IA/structure-model"
+  export TORCH_HOME="${TORCH_HOME:-$MOTOR_IA/torch-cache}"
+fi
+
 # Vozes de digitar do Maestro (Feminina, Masculina e Henrique) no programa de teste: o programa de
 # voz de IA só vem no instalador (desktop/maestro-voice-engine fica vazio aqui). Sem ele, essas
 # vozes não falavam no teste. Usa o do VS Stage instalado; o modelo baixado é o mesmo dos dois.
 MOTOR_VOZ="/Applications/VS Stage.app/Contents/Resources/maestro-voice-engine"
 if [ -x "$MOTOR_VOZ/vs-maestro-voz" ] && [ -d "$MOTOR_VOZ/voices" ]; then
   export VS_MAESTRO_ENGINE_DIR="$MOTOR_VOZ"
+fi
+
+# Motor da Apple (MLX) para o modo Avançado no programa de teste: no instalador ele vem junto; aqui usa
+# o que o Homebrew já tem, se tiver.
+MOTOR_MLX="/opt/homebrew/bin/python3.15"
+if [ -x "$MOTOR_MLX" ] && "$MOTOR_MLX" -c "import mlx.core" >/dev/null 2>&1; then
+  export VS_MLX_PYTHON="$MOTOR_MLX"
 fi
 
 echo "Abrindo o VS Stage de teste..."

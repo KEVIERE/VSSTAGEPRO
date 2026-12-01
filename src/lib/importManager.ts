@@ -786,7 +786,7 @@ const BAND_SLICE = 1 << 17;
  */
 async function bandRulerMono(
   songId: string, duration: number, stop: () => boolean,
-  only?: (clip: AudioClip) => boolean, rate = BAND_RATE, withGuide = false,
+  only?: (clip: AudioClip) => boolean, rate = BAND_RATE, withGuide = false, level = true,
 ): Promise<Float32Array | 'interrupted' | 'no-audio' | null> {
   const BAND_RATE = rate;
   const all = bandClips(songId, withGuide);
@@ -826,6 +826,8 @@ async function bandRulerMono(
   let peak = 0;
   for (let i = 0; i < out.length; i++) { const v = Math.abs(out[i]); if (v > peak) peak = v; }
   if (peak <= 1e-6) return null;
+  // sem nivelar: quem chamou precisa do volume de uma faixa em relação às outras
+  if (!level) return out;
   const scale = 0.95 / peak;
   for (let i = 0; i < out.length; i++) out[i] *= scale;
   return out;
@@ -851,6 +853,49 @@ function isSoloClip(clip: AudioClip): boolean {
   return target === 'track-solos' || [clip.name, clip.fileName, track?.name].some((t) => SOLO_WORD.test(plainWords(t)));
 }
 
+export interface StructureStems { bass: Float32Array; drums: Float32Array; other: Float32Array; vocals: Float32Array }
+
+/**
+ * As quatro faixas da IA de estrutura, quando o VS foi criado pela separação daqui: a música já está
+ * separada e separar de novo era quase todo o tempo das regiões. Num multitrack comprado a Guia traz
+ * outras coisas junto com a voz e o acerto cai (medido), então lá a separação continua. Null: não serve.
+ */
+async function structureStems(songId: string, duration: number, stop: () => boolean): Promise<StructureStems | 'interrupted' | null> {
+  const { clips, tracks } = useStore.getState();
+  const mine = clips.filter((c) => c.songId === songId && !c.mute);
+  // depois de Separar vozes a Guia é pasta (Guia 1 e Guia 2)
+  const target = (c: AudioClip) => tracks.find((tr) => tr.id === c.trackId)?.parentId ?? c.trackId;
+  const isVoice = (c: AudioClip) => target(c) === 'track-guia' || isVoiceClip(c);
+  const separated = songId.startsWith('song-ai-') && mine.some((c) => target(c) === 'track-guia' && c.routingMethod === 'ai' && / - (Guia \(Voz\)|Primeira Voz)$/.test(c.name));
+  // outra voz (gravação do usuário) misturada: melhor separar de novo
+  // (o backing e a segunda voz saíram da mesma voz: contam junto com ela)
+  const isAiBacking = (c: AudioClip) => c.routingMethod === 'ai' && / - (Backing Vocal|Segunda Voz)$/.test(c.name);
+  if (!separated || mine.filter((c) => isVoice(c) && !isAiBacking(c)).length !== 1) return null;
+  const group = (c: AudioClip): keyof StructureStems => (isVoice(c) || isAiBacking(c) ? 'vocals'
+    : /^track-(bateria|percuss)/.test(target(c)) ? 'drums'
+      : target(c) === 'track-contrabaixo' ? 'bass' : 'other');
+  const out = {} as StructureStems;
+  let peak = 0, length = 0;
+  for (const id of ['bass', 'drums', 'other', 'vocals'] as const) {
+    const v = await bandRulerMono(songId, duration, stop, (c) => group(c) === id, STRUCTURE_MODEL_RATE, true, false);
+    if (v === 'interrupted') return v;
+    if (v === 'no-audio') return null;
+    out[id] = v ?? new Float32Array(0);
+    length = Math.max(length, out[id].length);
+    for (let i = 0; i < out[id].length; i++) { const x = Math.abs(out[id][i]); if (x > peak) peak = x; }
+  }
+  if (!out.vocals.length || (!out.other.length && !out.drums.length)) return null;
+  // o mesmo volume para todas: a relação entre elas é a da música
+  const k = peak > 0.95 ? 0.95 / peak : 1;
+  for (const id of ['bass', 'drums', 'other', 'vocals'] as const) {
+    const full = out[id].length === length ? out[id] : new Float32Array(length);
+    if (full !== out[id]) full.set(out[id]);
+    if (k !== 1) for (let i = 0; i < length; i++) full[i] *= k;
+    out[id] = full;
+  }
+  return out;
+}
+
 /** Taxa da música inteira que vai para a IA de estrutura (a mesma do treino dela). */
 export const STRUCTURE_MODEL_RATE = 44100;
 
@@ -859,8 +904,9 @@ export const STRUCTURE_MODEL_RATE = 44100;
  * vozes e só o grupo Solos, quando existem. `forModel`: também a música inteira a 44,1 kHz, com a voz
  * guia junto, para a IA de estrutura ouvir. Fica tudo neste computador.
  */
-export async function structureAudio(songId: string, duration: number, stop: () => boolean, forModel = false): Promise<{
+export async function structureAudio(songId: string, duration: number, stop: () => boolean, forModel = false, stemsAllowed = false): Promise<{
   mix: Float32Array; voice: Float32Array | null; solos: Float32Array | null; sampleRate: number; modelMix: Float32Array | null;
+  stems: StructureStems | null;
 } | 'interrupted' | 'no-audio' | null> {
   const mix = await bandRulerMono(songId, duration, stop);
   if (mix === 'interrupted' || mix === 'no-audio' || mix === null) return mix;
@@ -882,12 +928,14 @@ export async function structureAudio(songId: string, duration: number, stop: () 
     if (v instanceof Float32Array) solos = sameLength(v);
   }
   let modelMix: Float32Array | null = null;
-  if (forModel) {
+  const stems = forModel && stemsAllowed ? await structureStems(songId, duration, stop) : null;
+  if (stems === 'interrupted') return 'interrupted';
+  if (forModel && !stems) {
     const v = await bandRulerMono(songId, duration, stop, undefined, STRUCTURE_MODEL_RATE, true);
     if (v === 'interrupted') return v;
     if (v instanceof Float32Array) modelMix = v;
   }
-  return { mix, voice, solos, sampleRate: BAND_RATE, modelMix };
+  return { mix, voice, solos, sampleRate: BAND_RATE, modelMix, stems };
 }
 
 /**

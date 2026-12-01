@@ -19,17 +19,25 @@ export function AccessStage({ children }: { children: ReactNode }) {
   );
 }
 
-type CardProps = { label: ReactNode; status?: ReactNode; width?: number; children: ReactNode } & Omit<HTMLAttributes<HTMLDivElement>, 'children'>;
+type CardProps = { label: ReactNode; status?: ReactNode; width?: number; aside?: ReactNode; children: ReactNode } & Omit<HTMLAttributes<HTMLDivElement>, 'children'>;
 
-/** Módulo da mesa: trilho escuro com o rótulo impresso e o painel de aço embaixo. */
-export function AccessCard({ label, status, width = 420, children, className = '', style, ...rest }: CardProps) {
+/**
+ * Módulo da mesa: trilho escuro com o rótulo impresso e o painel de aço embaixo. `aside`: painel
+ * escuro à esquerda (AccountAside), só em tela larga; no celular fica só o formulário.
+ */
+export function AccessCard({ label, status, width = 420, aside, children, className = '', style, ...rest }: CardProps) {
   return (
-    <div {...rest} className={`access-card console-face ${className}`} style={{ width, ...style }}>
+    <div {...rest} className={`access-card console-face ${aside ? 'has-aside' : ''} ${className}`} style={{ width: aside ? undefined : width, ...style }}>
       <div className="console-rail flex items-center justify-between gap-3 px-4 h-9">
         <span className="console-legend uppercase tracking-[0.14em] flex items-center gap-2 min-w-0">{label}</span>
         {status ?? <span className="console-led is-on-green" title="Ligado" />}
       </div>
-      {children}
+      {aside ? (
+        <div className="access-split">
+          <aside className="access-aside">{aside}</aside>
+          <div className="access-main">{children}</div>
+        </div>
+      ) : children}
     </div>
   );
 }
@@ -48,8 +56,8 @@ export function AccessStatus({ tone, children }: { tone: 'green' | 'amber' | 're
 /** Logo, título na fonte do programa e uma linha de apoio. `brand`: o título é o nome do programa (fonte SF Pro, a da Apple). */
 export function AccessTitle({ title, subtitle, id, brand = false }: { title: ReactNode; subtitle?: ReactNode; id?: string; brand?: boolean }) {
   return (
-    <div className="text-center mb-6">
-      <div className="mx-auto w-[72px] h-[72px] mb-3 flex items-center justify-center">
+    <div className="access-title text-center mb-6">
+      <div className="access-title-logo mx-auto w-[72px] h-[72px] mb-3 flex items-center justify-center">
         <VsLogo size={72} />
       </div>
       <h1 id={id} className={`${brand ? 'vs-brand' : 'font-stage font-bold tracking-[-0.01em]'} text-[2rem] leading-[0.95] text-logic-text`}>{title}</h1>

@@ -73,7 +73,7 @@ test('Delete separa as falas (saem pela fala, com a marcação) dos outros áudi
 test('a timeline liga tudo: retângulo, Shift, clique nas falas e o apagar', () => {
   const panel = read('components', 'TimelinePanel.tsx');
   assert.match(panel, /startMarquee\(e, !plain, onClick\);/, 'arrastar na grade vazia');
-  assert.match(panel, /if \(active\) lastSelectedClipIdRef\.current = null;\s*else onClick\?\.\(\);/, 'o cursor só anda num clique sem arrastar');
+  assert.match(panel, /if \(active\) lastSelectedClipIdRef\.current = null;\s*else if \(ev\.type !== 'pointercancel'\) onClick\?\.\(\);/, 'o cursor só anda num clique sem arrastar');
   assert.match(panel, /content\.querySelectorAll<HTMLElement>\('\[data-lane-track-id\], \[data-narration-lane\]'\)/, 'as linhas e a régua das falas');
   assert.match(panel, /\{marquee && \(/, 'desenha o retângulo');
   assert.match(panel, /const range = rangeSelection\(songClips, rows, prevClip, clip, clipPlayLength, MAESTRO_IA_TRACK_ID, collapsedRows\);/);

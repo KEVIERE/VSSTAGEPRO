@@ -194,14 +194,15 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
       }
       setDragging({ id: n.id, ...latest });
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
       try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
       setDragging(null);
       if (!moved) {
-        seekToPosition(song.id, n.start);
+        // arraste interrompido não é clique: não pula a música
+        if (ev.type !== 'pointercancel') seekToPosition(song.id, n.start);
         return;
       }
       if (latest.start === n.start && latest.end === n.end) return;
@@ -243,7 +244,7 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
       latest = { start: Math.min(anchor, t), end: Math.max(anchor, t) };
       setDraft(latest);
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
@@ -252,7 +253,7 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
       if (moved && latest && free) {
         const end = Math.min(free.hi, Math.max(latest.end, latest.start + NARRATION_MIN_LENGTH));
         if (end - latest.start >= NARRATION_MIN_LENGTH - 1e-6) onCreate(latest.start, end);
-      } else {
+      } else if (ev.type !== 'pointercancel') {
         seekToPosition(song.id, timeAt(e.clientX));
       }
     };

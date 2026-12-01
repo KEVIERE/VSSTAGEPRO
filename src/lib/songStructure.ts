@@ -5,6 +5,7 @@
 import { spectralFeatures } from './tempoMap.ts';
 import { beatSpans, type GridTempo } from './grid.ts';
 import { presetColor } from './regions.ts';
+import { findParts } from './songParts.ts';
 
 export interface StructureSection {
   /** Primeiro compasso (índice em `edges`). */
@@ -37,6 +38,10 @@ export interface StructureModel {
   function: number[][];
   /** Volume médio da voz por quadro (a voz separada pela IA ou a faixa de voz do VS). */
   vocals?: number[];
+  /** O som da voz quadro a quadro (coeficientes, vezes 10) e o volume dela (dB), para achar a letra que volta. */
+  voiceFps?: number;
+  voiceFeat?: number[][];
+  voiceDb?: number[];
 }
 
 /**
@@ -488,6 +493,34 @@ function analyzeWithModel(input: StructureInput): StructureSection[] {
   // Sem nenhum pico claro (música sem voz, a IA se perde), valem só as contas daqui.
   const novelty = boundaryStrength(S, energy, voiced);
   const modelHears = Math.max(...m.section) > 0.3;
+  // música cantada: as partes saem da letra que volta, das pausas da voz e da harmonia
+  if (m.voiceFeat?.length && m.voiceDb?.length && m.voiceFps && voiced && meanOf(voiced, 0, n) > 0.2) {
+    const own = edges.slice(first, last + 2);
+    const chorusAt = m.labels.indexOf('chorus');
+    const perBar = (f: (a: number, b: number) => number) => own.slice(0, -1).map((e, i) => f(e, own[i + 1]));
+    const parts = findParts({
+      edges: own,
+      voice: { fps: m.voiceFps, feat: m.voiceFeat, db: m.voiceDb },
+      energyDb: energy,
+      novelty,
+      chords: C,
+      modelEdge: perBar((a, b) => {
+        const half = (b - a) / 2;
+        const [fa, fb] = frames(m, Math.max(0, a - half), a + half);
+        let p = 0;
+        for (let f = fa; f < fb; f++) p = Math.max(p, m.section[f] ?? 0);
+        return p;
+      }),
+      modelChorus: chorusAt < 0 ? null : perBar((a, b) => {
+        const [fa, fb] = frames(m, a, b);
+        let sum = 0;
+        for (let f = fa; f < fb; f++) sum += m.function[f]?.[chorusAt] ?? 0;
+        return sum / Math.max(1, fb - fa);
+      }),
+    });
+    let verse = 0;
+    return parts.map((p) => ({ startBar: p.start + first, endBar: p.end + first, name: p.name === VERSE ? `${VERSE} ${++verse}` : p.name }));
+  }
   const strength = new Array(n + 1).fill(0);
   for (let i = 1; i < n; i++) {
     const at = first + i;

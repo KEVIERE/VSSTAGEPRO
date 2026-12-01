@@ -50,6 +50,22 @@ function rememberBase(source: Blob, name: string, generation: number, base: Base
   return entry.base;
 }
 
+// Cópia pronta que não respondeu: por enquanto a faixa é lida do arquivo original, se ele abrir em
+// trechos. Se a resposta chegar depois (disco lento, não travado), a cópia volta a valer.
+const stuckCopies = new Set<string>();
+const COPY_READ_TIMEOUT_MS = 4000;
+
+function copyRead(name: string, reading: Promise<Int16Array[]>): Promise<Int16Array[]> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      stuckCopies.add(name);
+      console.warn('[disco] a cópia pronta não respondeu; lendo do arquivo original', name);
+      reject(new Error('cópia sem resposta'));
+    }, COPY_READ_TIMEOUT_MS);
+    reading.then((v) => { clearTimeout(timer); stuckCopies.delete(name); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
 /** Mesmo trecho que getClipPlayAudio devolve para um arquivo de `fileFrames` quadros. */
 export function playWindow(fileFrames: number, sampleRate: number, clip: { duration: number; trimStart?: number; trimEnd?: number }): { start: number; length: number } {
   const startSec = Math.max(0, clip.trimStart ?? 0);
@@ -64,7 +80,11 @@ export function playWindow(fileFrames: number, sampleRate: number, clip: { durat
   return { start: startSample, length: Math.max(1, endSample - startSample) };
 }
 
-function windowed(base: BaseReader, clip: AudioClip): RangeReader {
+// Leitura que falha reabre o arquivo e tenta uma vez antes de desistir. O leitor aberto é um retrato
+// do arquivo: se a cópia pronta é gravada de novo ou o projeto é salvo por cima, o retrato antigo
+// para de ler para sempre, embora o áudio continue no disco.
+function windowed(opened: BaseReader, clip: AudioClip): RangeReader {
+  let base = opened;
   const win = playWindow(base.frames, base.sampleRate, clip);
   return {
     sampleRate: base.sampleRate,
@@ -73,33 +93,53 @@ function windowed(base: BaseReader, clip: AudioClip): RangeReader {
     read: (start, frames) => {
       const s = Math.max(0, Math.min(win.length, start));
       const n = Math.max(0, Math.min(frames, win.length - s));
-      return base.read(win.start + s, n);
+      const used = base;
+      return used.read(win.start + s, n).catch(async (err) => {
+        if (base === used) {
+          const again = await openBase(clip);
+          if (!again || again === used || again.frames !== used.frames || again.sampleRate !== used.sampleRate
+            || again.channelCount !== used.channelCount) throw err;
+          if (base === used) base = again;
+        }
+        return base.read(win.start + s, n);
+      });
     },
   };
 }
 
 /** Leitor de trechos para o clipe, ou null se o arquivo só abre inteiro (sem cópia pronta ainda). */
 export async function openRangeReader(clip: AudioClip): Promise<RangeReader | null> {
+  const base = await openBase(clip);
+  return base && windowed(base, clip);
+}
+
+async function openBase(clip: AudioClip): Promise<BaseReader | null> {
   const source = getClipSource(clip.id);
   if (!source) return null;
   const rate = deviceSampleRate();
   const name = fullCopyName(clip.songId, clip.id, source, rate);
   const hit = cachedBase(source, name);
-  if (hit) return windowed(hit, clip);
+  if (hit) return hit;
   // lido antes de abrir: se a cópia for gravada ou apagada no meio, o leitor guardado já nasce velho
   const generation = entryGeneration(name);
   const dir = await readyDir();
   // as duas consultas vão juntas: a cópia pronta (se houver) vence, senão o próprio WAV
-  const [copy, layoutProbe] = await Promise.all([
-    dir ? openEntryRange(dir, name) : Promise.resolve(null),
+  const stuck = stuckCopies.has(name);
+  const [first, layoutProbe] = await Promise.all([
+    dir && !stuck ? openEntryRange(dir, name) : Promise.resolve(null),
     wavLayoutAtRate(source, rate).catch(() => null),
   ]);
+  // MP3/M4A só abre em trechos pela cópia: continua nela, com o arquivo aberto de novo
+  const copy = first ?? (dir && stuck && !layoutProbe ? await openEntryRange(dir, name) : null);
   if (copy && copy.sampleRate === rate && copy.frames === copy.fullFrames) {
-    return windowed(rememberBase(source, name, generation, { sampleRate: rate, channelCount: copy.channelCount, frames: copy.frames, read: copy.read }), clip);
+    return rememberBase(source, name, generation, {
+      sampleRate: rate, channelCount: copy.channelCount, frames: copy.frames,
+      read: (s, n) => copyRead(name, copy.read(s, n)),
+    });
   }
   const layout = layoutProbe;
   if (!layout) return null;
-  return windowed(rememberBase(source, name, generation, {
+  return rememberBase(source, name, generation, {
     sampleRate: rate,
     channelCount: layout.channels,
     frames: layout.frames,
@@ -109,7 +149,7 @@ export async function openRangeReader(clip: AudioClip): Promise<RangeReader | nu
       if (!r) throw new Error('leitura do WAV falhou');
       return r;
     },
-  }), clip);
+  });
 }
 
 /** Leitores para todas as faixas, ou null se alguma ainda não puder ser lida em trechos. */

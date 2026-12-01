@@ -48,7 +48,7 @@ function extractFunction(src, name) {
 // ---------- VS por IA: fase e 1 medidos, BPM conferido ----------
 
 test('VS por IA usa a fase e o 1 medidos em música de andamento único', () => {
-  assert.match(separator, /readTempoMap\(audioBuffer, beatsPerBar, \{ keepSingle: true \}\)/);
+  assert.match(separator, /readTempoMap\(audioBuffer, mapBeats, \{ keepSingle: true \}\)/);
   assert.match(separator, /readTempoMap\(drumsBuffer, beatsPerBar, \{ keepSingle: true \}\)/);
   // batida a 105 BPM, primeiro 1 em 1,143 s: o mapa guarda essa fase
   const beat = 60 / 105;
@@ -274,8 +274,8 @@ test('wav e picos em pedaços saem iguais aos de uma vez', async () => {
 });
 
 test('VS por IA não segura a tela na montagem dos clipes', () => {
-  assert.match(separator, /await encodeWavPcm24Async\(config\.buffer\)/);
-  assert.match(separator, /await waveformPeaksAsync\(config\.buffer, peakResolution\)/);
+  assert.match(separator, /await encodeWavPcm24Async\(buffer\)/);
+  assert.match(separator, /await waveformPeaksAsync\(buffer, peakResolution\)/);
 });
 
 // ---------- Play e cursor ----------

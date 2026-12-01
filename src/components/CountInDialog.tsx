@@ -24,6 +24,8 @@ interface CountInDialogProps {
   song: Song;
   target: CountInTarget;
   onClose: () => void;
+  /** Contagem nova: volta para as falas do Maestro (as duas abrem pelo mesmo botão +). */
+  onSpeech?: () => void;
 }
 
 const TOTALS = [2, 3, 4, 5, 6, 7, 8, 12, 16];
@@ -52,7 +54,7 @@ function savedPace(voice: string): number {
  * vêm do pacote preparado em segundo plano: a contagem entra na hora, sem chamar o modelo. Trocar a
  * voz aqui só toca o exemplo: a contagem só é criada (ou regravada) no Criar contagem / Salvar.
  */
-export default function CountInDialog({ song, target, onClose }: CountInDialogProps) {
+export default function CountInDialog({ song, target, onClose, onSpeech }: CountInDialogProps) {
   const editing = target.kind === 'edit' ? countGroupItems(song, target.group) : [];
   const first = editing[0];
   const grid = songGrid(song);
@@ -244,6 +246,13 @@ export default function CountInDialog({ song, target, onClose }: CountInDialogPr
           <X size={12} />
         </button>
       </div>
+
+      {target.kind === 'new' && onSpeech && (
+        <div className="flex items-center gap-1" role="tablist" aria-label="Falas">
+          <button role="tab" aria-selected={false} className={btn} onClick={() => { onClose(); onSpeech(); }}>Falas</button>
+          <button role="tab" aria-selected className={`${btn} is-lit-blue flex items-center gap-1`}><ListOrdered size={10} /> Contagem no click</button>
+        </div>
+      )}
 
       {!grid ? (
         <div className="px-2 py-1.5 rounded bg-logic-lcd-amber/15 border border-logic-lcd-amber/40 text-logic-lcd-amber text-2xs">

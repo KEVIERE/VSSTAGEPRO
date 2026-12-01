@@ -5,10 +5,12 @@ export interface WavRead extends ClipAudio {
   totalFrames: number;
 }
 
-type Reply = { id: number; ok: boolean; sampleRate?: number; sourceRate?: number; totalFrames?: number; channels?: Int16Array[]; channelCount?: number; peaks?: Uint8Array };
+type Reply = { id: number; ok: boolean; failed?: boolean; sampleRate?: number; sourceRate?: number; totalFrames?: number; channels?: Int16Array[]; channelCount?: number; peaks?: Uint8Array };
 
 const POOL_SIZE = Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 const IDLE_TERMINATE_MS = 30_000;
+/** Menos que a espera do leitor antecipado (audioStreamer): a nova tentativa já vai para outro worker. */
+const RANGE_TIMEOUT_MS = 6000;
 
 let workers: Worker[] = [];
 // Leituras de trechos da música no ar têm workers só delas: nunca esperam atrás de um arquivo
@@ -35,6 +37,8 @@ const pending = new Map<number, { resolve: (r: Reply) => void; worker: Worker }>
 const probes = new WeakMap<Blob, Map<number, Promise<Reply>>>();
 // Pedidos sem resposta em cada worker de trecho (para mandar o próximo ao mais livre)
 const rangeLoad = new Map<Worker, number>();
+// Hora da última resposta de cada worker (um que respondeu há pouco não está travado)
+const lastReply = new WeakMap<Worker, number>();
 // Chave estável de cada arquivo: o worker guarda o cabeçalho por ela (o Blob chega copiado)
 const blobKeys = new WeakMap<Blob, string>();
 let nextBlobKey = 0;
@@ -61,6 +65,7 @@ function scheduleIdle() {
 function makeWorker(): Worker {
   const w = new Worker(new URL('@/workers/wavReader.worker.ts', import.meta.url), { type: 'module' });
   w.onmessage = (ev: MessageEvent<Reply>) => {
+    lastReply.set(w, performance.now());
     const p = pending.get(ev.data.id);
     if (!p) return;
     pending.delete(ev.data.id);
@@ -68,16 +73,36 @@ function makeWorker(): Worker {
     p.resolve(ev.data);
     scheduleIdle();
   };
-  w.onerror = () => {
-    for (const [id, p] of pending) {
-      if (p.worker !== w) continue;
-      pending.delete(id);
-      settled(w);
-      p.resolve({ id, ok: false });
-    }
-    scheduleIdle();
-  };
+  w.onerror = () => retire(w);
+  w.onmessageerror = () => retire(w);
   return w;
+}
+
+/**
+ * Worker que deu erro ou parou de responder sai de uso e dá lugar a outro. Antes ele ficava na
+ * lista: as leituras seguintes iam para ele e nunca voltavam, e o projeto inteiro tocava mudo até
+ * fechar o programa.
+ */
+function retire(w: Worker) {
+  try { w.terminate(); } catch { /* já parou */ }
+  const r = rangeWorkers.indexOf(w);
+  if (r >= 0) {
+    rangeLoad.delete(w);
+    // quem nunca respondeu pode nem conseguir abrir: o próximo pedido cria outro, sem repetir sem fim
+    if (lastReply.has(w)) {
+      const fresh = makeWorker();
+      rangeWorkers[r] = fresh;
+      rangeLoad.set(fresh, 0);
+    } else rangeWorkers.splice(r, 1);
+  }
+  workers = workers.filter((x) => x !== w);
+  if (peaksWorker === w) peaksWorker = null;
+  for (const [id, p] of pending) {
+    if (p.worker !== w) continue;
+    pending.delete(id);
+    p.resolve({ id, ok: false, failed: true });
+  }
+  scheduleIdle();
 }
 
 function settled(w: Worker) {
@@ -89,13 +114,11 @@ function settled(w: Worker) {
 // vez). Assim cada faixa tem o seu trecho convertido logo, sem ficar atrás de outra num worker
 // cheio enquanto outro está livre.
 function rangeWorker(): Worker {
-  if (rangeWorkers.length === 0) {
-    const size = rangePoolSize(navigator.hardwareConcurrency);
-    for (let i = 0; i < size; i++) {
-      const w = makeWorker();
-      rangeWorkers.push(w);
-      rangeLoad.set(w, 0);
-    }
+  const size = rangePoolSize(navigator.hardwareConcurrency);
+  while (rangeWorkers.length < size) {
+    const w = makeWorker();
+    rangeWorkers.push(w);
+    rangeLoad.set(w, 0);
   }
   const n = rangeWorkers.length;
   const startAt = rangeTurn++ % n;
@@ -126,6 +149,18 @@ function ask(blob: Blob, targetRate: number, maxFrames: number, probeOnly: boole
   const id = ++nextId;
   return new Promise((resolve) => {
     pending.set(id, { resolve, worker });
+    // trecho da música: pedaço pequeno, que só demora tanto assim se o worker travou
+    if (rangeLoad.has(worker)) {
+      const asked = performance.now();
+      const check = () => {
+        if (!pending.has(id) || !rangeLoad.has(worker)) return;
+        // respondeu outro pedido há pouco: está vivo, só com fila (Mac lento com a IA rodando)
+        const quiet = performance.now() - Math.max(asked, lastReply.get(worker) ?? 0);
+        if (quiet >= RANGE_TIMEOUT_MS) retire(worker);
+        else setTimeout(check, RANGE_TIMEOUT_MS - quiet);
+      };
+      setTimeout(check, RANGE_TIMEOUT_MS);
+    }
     worker.postMessage({ id, blob, targetRate, maxFrames, probeOnly, startFrame, peaksPer, key: keyOf(blob) });
   });
 }
@@ -137,6 +172,9 @@ function probe(blob: Blob, targetRate: number): Promise<Reply> {
   if (!p) {
     p = ask(blob, targetRate, 0, true);
     byRate.set(targetRate, p);
+    // erro de leitura não fica guardado: a próxima consulta tenta de novo
+    const asked = p;
+    void asked.then((r) => { if (r.failed && byRate.get(targetRate) === asked) byRate.delete(targetRate); });
   }
   return p;
 }

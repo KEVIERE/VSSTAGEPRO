@@ -374,6 +374,8 @@ function panKnobProps(trackId: string, pan: number, setPan: (id: string, v: numb
       const startX = e.clientX;
       beginHistoryGesture();
       const onMove = (ev: MouseEvent) => {
+        // botão já solto e o aviso se perdeu: acaba aqui
+        if (!(ev.buttons & 1)) { onUp(); return; }
         const delta = (ev.clientX - startX) / 50;
         setPan(trackId, Math.max(-1, Math.min(1, pan + delta)));
         historyGestureStep();

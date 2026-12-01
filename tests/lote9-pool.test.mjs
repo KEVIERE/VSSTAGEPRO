@@ -83,9 +83,11 @@ test('leitura para desenhar não usa os workers de trecho; falha de um worker li
   foiPara.onerror();
   assert.equal(await espera, null, 'pedido do worker que caiu volta como falha');
   if (foiPara !== caido) caido.onerror();
-  // os dois sem nada esperando recebem os próximos
+  // os dois que caíram saem de uso e dão lugar a dois novos, que recebem os próximos
   readWavRange(new Blob([new Uint8Array(4)]), 48000, 99, 1);
   readWavRange(new Blob([new Uint8Array(4)]), 48000, 98, 1);
-  const receberam = rangeWs.filter((w) => w.msgs.some((m) => m.startFrame === 99 || m.startFrame === 98));
-  assert.deepEqual(new Set(receberam), new Set(foiPara === caido ? [caido] : [caido, foiPara]));
+  const receberam = criados.filter((w) => w.msgs.some((m) => m.startFrame === 99 || m.startFrame === 98));
+  assert.ok(foiPara.terminated && caido.terminated, 'worker que caiu é encerrado');
+  for (const w of receberam) assert.ok(!rangeWs.includes(w), 'quem recebe é worker novo, não o que morreu');
+  assert.equal(new Set(receberam).size, foiPara === caido ? 1 : 2);
 });

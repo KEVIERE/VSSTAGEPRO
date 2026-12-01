@@ -300,7 +300,7 @@ declare global {
          * faixas ficam no disco: lidas por stemFileUrl e soltas com stemFilesRelease. Quem separa
          * ainda sem esse modo devolve os bytes, como na forma de cima.
          */
-        (filename: string, audioData: ArrayBuffer | { path: string }, opts: { files?: boolean }): Promise<LocalStemsBytes | StemFilesReply>;
+        (filename: string, audioData: ArrayBuffer | { path: string }, opts: { files?: boolean; quality?: 'padrao' | 'avancado' | 'vozes' }): Promise<LocalStemsBytes | StemFilesReply>;
       };
       /** Para a separação por IA em andamento (botão Cancelar do diálogo). */
       cancelStemSeparation?: () => Promise<boolean>;
@@ -314,6 +314,8 @@ declare global {
       stemFileUrl?: (token: string, name: string) => string;
       /** A tela terminou de ler as faixas do código: a pasta temporária sai. */
       stemFilesRelease?: (token: string) => Promise<boolean>;
+      /** Modo Avançado da separação: se o modelo já está no computador e quanto pesa (bytes). */
+      advancedSeparationStatus?: () => Promise<{ available: boolean; ready: boolean; bytes: number; voicesReady?: boolean; voicesBytes?: number }>;
       /** Se a separação da bateria está pronta (modelo baixado e runtime instalado). */
       drumPiecesStatus?: () => Promise<{ ready: boolean; state: string; progress: number; error?: string | null }>;
       /** Abre o painel do macOS para baixar as vozes premium (Luciana Premium). */

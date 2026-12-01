@@ -93,7 +93,7 @@ export const RegionLane = memo(function RegionLane({ song, zoomH, editingId, onE
       }
       onDragChange({ id: region.id, ...latest });
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
       el.removeEventListener('pointercancel', up);
@@ -105,7 +105,8 @@ export const RegionLane = memo(function RegionLane({ song, zoomH, editingId, onE
         } else if (latest.start !== region.start || latest.end !== region.end) {
           updateSongRegion(song.id, region.id, latest);
         }
-      } else {
+      } else if (ev.type !== 'pointercancel') {
+        // arraste interrompido não é clique: não pula a música
         seekToPosition(song.id, region.start);
       }
     };

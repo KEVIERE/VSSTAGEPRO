@@ -203,7 +203,8 @@ test('a tela usa PKCE, troca o código no programa e passa a sessão ao cliente 
 test('botão do Google espera com Cancelar e mostra os erros em português', () => {
   const da = read('src', 'components', 'DirectorAccess.tsx');
   assert.match(da, /googleWaiting \?/);
-  assert.match(da, /onClick=\{cancelGoogleSignIn\}/);
+  assert.match(da, /<GoogleWaiting onCancel=\{cancelGoogleSignIn\} \/>/);
+  assert.match(read('src', 'components', 'auth', 'GoogleButton.tsx'), /onClick=\{onCancel\}[^>]*>Cancelar</);
   assert.match(da, /if \(code !== 'google_cancelled'\) setError\(friendlyError\(code\)\)/);
   const fe = read('src', 'lib', 'friendlyError.ts');
   for (const c of ['google_cancelled', 'google_timeout', 'google_denied', 'google_email_conflict', 'google_no_email', 'google_port_busy', 'google_failed']) {

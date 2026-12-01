@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "version": "2026-12-01",
+  "baseUrl": "https://download.vsstagepro.com.br/ia/separador-avancado/2026-12-01",
+  "model": "MVSep Mega 53 (ZFTurbo), licença MIT dos pesos",
+  "source": "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.21",
+  "files": [
+    {
+      "name": "corpo.pt",
+      "size": 52762703,
+      "sha256": "54fd8fc80e044992eff273e14b9ca15954e519717c6b3e9d7e68a3e3279307db"
+    },
+    {
+      "name": "vocal.pt",
+      "size": 24787410,
+      "sha256": "6e90c132bd249cec2e475c1cde338f4347118cc6b164aa45d4a2991af6891c95"
+    },
+    {
+      "name": "drums.pt",
+      "size": 24787410,
+      "sha256": "c0510c99d6006fd034befc3759ad3a3b8a0aa8bd314caaf44235531ac079ec69"
+    },
+    {
+      "name": "bass.pt",
+      "size": 24787410,
+      "sha256": "7dcbed7a2806560bf0582f617049dfff38a15c9d17219f7d0d54deef6355aa82"
+    },
+    {
+      "name": "acoustic-guitar.pt",
+      "size": 24787410,
+      "sha256": "646050b4b575ae923043589b561426703c8fe42d9fad88885630a9fd15274311"
+    },
+    {
+      "name": "electric-guitar.pt",
+      "size": 24787410,
+      "sha256": "484dd5a8a500577cce199c4a67c60833b52b0975c8593f72598f2fc946dfd7fe"
+    },
+    {
+      "name": "accordion.pt",
+      "size": 24787410,
+      "sha256": "8e1b83a34b00c55924ba2ed39dd4c535e8dfa3595478489f730d39a8829491af"
+    },
+    {
+      "name": "piano.pt",
+      "size": 24787410,
+      "sha256": "643c5bccc479a16de08d5b4349dffe2986de632461066b23dd98969c76853786"
+    },
+    {
+      "name": "organ.pt",
+      "size": 24787410,
+      "sha256": "d7566a2b8a3c1d46e2e8ef51e59acfad64a9902d4512d95f7a8762790d259fda"
+    },
+    {
+      "name": "bowed_strings.pt",
+      "size": 24787410,
+      "sha256": "8224def311db73fabb7cdbd833494a9fe872cbb2870f1d39448849a824918d52"
+    },
+    {
+      "name": "brass.pt",
+      "size": 24787410,
+      "sha256": "9b03680083b0bca431eedd97861a1c1513fa75713249a68e42939fd50081db31"
+    },
+    {
+      "name": "saxophone.pt",
+      "size": 24787410,
+      "sha256": "ffde9a08ed73fb9b8dbe1befce2e35875b158339064614ec91c504bdea724c9c"
+    },
+    {
+      "name": "flute.pt",
+      "size": 24787410,
+      "sha256": "50d9149023db0eb66df5616d6ac06bbdce91721ee993c5a2d7de518f13f10fab"
+    },
+    {
+      "name": "harmonica.pt",
+      "size": 24787410,
+      "sha256": "97fb4b20ff16dc35f8e7082e1d461d3c62f9b8bd6be1848e67219d577c29689a"
+    },
+    {
+      "name": "percussion.pt",
+      "size": 24787410,
+      "sha256": "cb602363ab7596b9faa062a1d3905778893f84f147fe94b79928232b3c3e6519"
+    },
+    {
+      "name": "ukulele.pt",
+      "size": 24787410,
+      "sha256": "73b4477bb986d1c8d99bb406142f7b863009be2dac531b06343eac162e6974bc"
+    },
+    {
+      "name": "mandolin.pt",
+      "size": 24787410,
+      "sha256": "346ee08c4843bab4dabc458f0f1dd6b1f917ed72a1604a55d108431ecdd2bbdd"
+    },
+    {
+      "name": "banjo.pt",
+      "size": 24787410,
+      "sha256": "314bae994cbed78ebd87afde9371912f511efa3cf87a14b7c75dca9782a12bdc"
+    },
+    {
+      "name": "harp.pt",
+      "size": 24787410,
+      "sha256": "be5194b64ac442362b18a1e9e3e33dac22042ccb297e57b1cec0c257f0de2172"
+    },
+    {
+      "name": "back-vocal.pt",
+      "size": 24787410,
+      "sha256": "5e48b0534c888963cc1ebc9de7df0c83cdeec6076b9c957331dda568f5593f92"
+    },
+    {
+      "name": "publico.pt",
+      "size": 29613498,
+      "sha256": "81723764b1850c9f4096ed4296b58559537c3637dadab23fc7c4dc0cb7475987"
+    }
+  ],
+  "crowdModel": "UVR-MDX-NET Crowd HQ 1 (Aufr33, Ultimate Vocal Remover)"
+}

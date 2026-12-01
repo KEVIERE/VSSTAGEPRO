@@ -1763,8 +1763,11 @@ export const useStore = create<Store>()(
         const moved = shiftSong(song, s.clips, shift);
         const gone = new Set(removeClipIds);
         const kept = moved.clips.filter((c) => !gone.has(c.id));
-        const fixed = placeOffFolders(s.tracks, kept, addClips);
-        const clips = [...kept, ...fixed.clips];
+        const placed = placeOffFolders(s.tracks, kept, addClips);
+        // só quem põe voz na Guia (Separar vozes) pode fazer ela virar pasta; o click não mexe nela
+        const all = [...kept, ...placed.clips];
+        const fixed = placed.clips.some((c) => c.trackId === 'track-guia') ? groupGuides(placed.tracks, all) : { tracks: placed.tracks, clips: all };
+        const clips = fixed.clips;
         const songClips = clips.filter((c) => c.songId === songId);
         const duration = songClips.length > 0 ? Math.max(0.1, ...songClips.map((c) => c.startTime + clipPlayLength(c))) : 0;
         const nextSong: Song = { ...moved.song, ...songPatch, duration };

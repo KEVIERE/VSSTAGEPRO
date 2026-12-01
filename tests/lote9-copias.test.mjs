@@ -244,12 +244,12 @@ test('cópia pronta gravada depois, cópia apagada e arquivo de origem novo faze
   assert.equal(globalThis.__lib.layoutCalls, probes + 1);
 });
 
-test('leitura que falha tira o leitor guardado; clipe sem fonte continua null', async () => {
+test('leitura que falha reabre o arquivo e entrega o trecho; clipe sem fonte continua null', async () => {
   const first = await openRangeReader(clip());
   const probes = globalThis.__lib.layoutCalls;
   globalThis.__lib.failNext = true;
-  await assert.rejects(first.read(0, 10));
+  assert.equal((await first.read(0, 10))[0].length, 10, 'a falha não chega a quem pediu o trecho');
   await openRangeReader(clip());
-  assert.equal(globalThis.__lib.layoutCalls, probes + 1, 'abriu de novo depois da falha');
+  assert.equal(globalThis.__lib.layoutCalls, probes + 1, 'abriu de novo uma vez depois da falha');
   assert.equal(await openRangeReader(clip({ id: 'sem-fonte' })), null);
 });

@@ -31,6 +31,9 @@ import sys
 # 10 kHz (foi para as saídas 1 e 2): NÃO reordenar.
 PIECES = ("bumbo", "caixa", "pratos", "tons")
 
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 SAMPLE_RATE = 44100
 SEGMENTO = SAMPLE_RATE * 10   # 10 s: o segmento de treino do modelo
 SOBREPOSICAO = 0.25           # 25%: sem isso a emenda entre segmentos fica audível
@@ -74,7 +77,7 @@ def carregar_modelo(model_dir):
     return modelo
 
 
-def separar(modelo, audio):
+def separar(modelo, audio, device="cpu"):
     """Roda o modelo em segmentos de 10 s com sobreposição e fades nas emendas."""
     import numpy as np
     import torch
@@ -92,8 +95,16 @@ def separar(modelo, audio):
         if valido < SEGMENTO:
             pedaco = np.pad(pedaco, ((0, 0), (0, SEGMENTO - valido)))
 
+        # trecho sem bateria: não há o que separar
+        if float(np.abs(pedaco).max()) < 1e-4:
+            peso[pos:fim] += 1.0
+            if fim >= total:
+                break
+            pos += passo
+            continue
+
         with torch.no_grad():
-            pecas = modelo(torch.from_numpy(pedaco).unsqueeze(0))[0].numpy()
+            pecas = modelo(torch.from_numpy(pedaco).unsqueeze(0).to(device))[0].cpu().numpy()
 
         # fade nas pontas para a emenda entre segmentos não estalar
         fade = np.ones(valido, dtype="float32")
@@ -149,7 +160,17 @@ def main():
         if audio.shape[1] < 1024:
             fail("O trecho de bateria está vazio.")
 
-        saida = separar(modelo, audio)
+        import aiDevice
+
+        aiDevice.tune_cpu()
+        device = aiDevice.pick(probe=False)
+        try:
+            saida = separar(modelo.to(device), audio, device)
+        except (RuntimeError, NotImplementedError):
+            if device == "cpu":
+                raise
+            # placa sem memória ou sem alguma operação: o processador faz
+            saida = separar(modelo.to("cpu"), audio)
         saida = calibrar(saida, audio)
 
         os.makedirs(args.out, exist_ok=True)

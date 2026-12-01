@@ -18,7 +18,7 @@ import '@/components/sales/sales.css';
 const GATE_TEXT = {
   heading: 'Stage Download',
   signin: 'Entre com a mesma conta do VS Stage Pro. O Stage Download é um bônus para assinantes.',
-  signup: 'Crie sua conta. O Stage Download fica liberado para quem é assinante.',
+  signup: 'O Stage Download fica liberado para quem é assinante.',
   button: 'Entrar',
 };
 

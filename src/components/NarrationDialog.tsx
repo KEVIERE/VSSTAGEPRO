@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Check, Loader2, Play, Plus, Sparkles, Square, Trash2, X } from 'lucide-react';
+import { Check, Loader2, Play, Plus, Sparkles, Square, Trash2, X, ListOrdered } from 'lucide-react';
 import { useStore } from '@/store';
 import type { MaestroNarration, Song } from '@/types';
 import {
@@ -26,6 +26,8 @@ interface NarrationDialogProps {
   song: Song;
   narration: MaestroNarration;
   onClose: () => void;
+  /** Marcação nova: troca a fala pela contagem no click, a partir do mesmo ponto. */
+  onCount?: (start: number) => void;
 }
 
 type PhraseTab = 'maestro' | 'minhas';
@@ -45,7 +47,7 @@ const PREVIEW_WAIT_MS = 180_000;
  * Texto, voz, tom e tamanho ficam só na janela: fechar (X, Esc, clique fora) não altera a timeline,
  * e marcação nova sem áudio some. No Maestro IA, clicar numa fala toca na hora, do áudio gravado.
  */
-export default function NarrationDialog({ song, narration, onClose }: NarrationDialogProps) {
+export default function NarrationDialog({ song, narration, onClose, onCount }: NarrationDialogProps) {
   const updateNarration = useStore((s) => s.updateNarration);
   const removeNarration = useStore((s) => s.removeNarration);
   // com a música no ar nada abre a placa nem pré-carrega; ao parar, os dois voltam sozinhos
@@ -586,6 +588,17 @@ export default function NarrationDialog({ song, narration, onClose }: NarrationD
             {label}
           </button>
         ))}
+        {searchFirst && onCount && (
+          <button
+            role="tab"
+            aria-selected={false}
+            className="console-key h-6 px-2 text-[10px] flex items-center gap-1"
+            onClick={() => { const at = narration.start; close(); onCount(at); }}
+            title="Contagem no click: 1, 2, 3, 4... um número em cada click da grade, a partir daqui"
+          >
+            <ListOrdered size={10} /> Contagem no click
+          </button>
+        )}
       </div>
       {tabNow === 'maestro' ? (
         <ReadyCuePicker text={text} onPick={pickCue} onPrime={ready ? primeCue : undefined} onFreeText={ready ? undefined : takeTypedText} onVisible={setVisibleCues} autoFocus={searchFirst || ready} voice={voice} playsOnPick={ready} />

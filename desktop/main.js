@@ -67,6 +67,7 @@ const packs = lazyModule(PACKS, (m) => {
 const lyricsReader = lazyModule(LYRICS, (m) => { if (showPlaying) m.setPlaying(true); });
 const structureReader = lazyModule(STRUCTURE);
 const stems = lazyModule(STEMS);
+const advancedModel = lazyModule('./advancedModel');
 const drums = lazyModule(DRUMS);
 
 /** Número da placa pronto antes de abrir a conferência guardada (a chave dela sai dele). */
@@ -681,7 +682,7 @@ handle('separateStemsLocal', async (filename, audioData, opts) => {
     const input = await separationInput(mod, audioData, 'raw');
     if (separationCancels !== cancelsAtStart) throw cancelledError();
     const result = wantFiles
-      ? await mod.separateStemsLocal(win, filename, input, undefined, { files: true })
+      ? await mod.separateStemsLocal(win, filename, input, undefined, { files: true, ...(opts.quality === 'avancado' || opts.quality === 'vozes' ? { quality: opts.quality } : {}) })
       : await mod.separateStemsLocal(win, filename, input);
     return await separationReply(result, wantFiles, true);
   } finally { musicSeparations--; }
@@ -704,6 +705,8 @@ handle('separateDrumPieces', async (drumsWav, opts) => {
     : await mod.separateDrumPieces(input, onProgress);
   return separationReply(result, wantFiles, false);
 });
+// Modo Avançado da separação: se o modelo já está neste computador e quanto ele pesa
+handle('advancedSeparationStatus', () => advancedModel().status());
 handle('stemFilesRelease', (token) => releaseStemShare(String(token)));
 handle('drumPiecesStatus', () => drums().status());
 // abre o painel do macOS onde se baixam as vozes premium (Luciana Premium) — grátis e local

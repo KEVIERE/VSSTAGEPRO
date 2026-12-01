@@ -437,15 +437,16 @@ test('clipe: o WAV em pedaços sai com os mesmos bytes, byte a byte', async () =
   await assert.rejects(encodeWavPcm24Async(bad));
 });
 
-test('clipe: as três codificações da separação são em pedaços e cancelar antes da IA não a começa', () => {
+test('clipe: as quatro codificações da separação são em pedaços e cancelar antes da IA não a começa', () => {
   const src = read(path.join(SRC, 'lib', 'clipStemSplit.ts'));
   assert.match(src, /import \{ encodeWavPcm24Async as encodeWavPcm24 \} from '@\/lib\/wavEncoder'/);
   assert.doesNotMatch(src, /import \{ encodeWavPcm24 \}/, 'a versão de uma vez só não é mais usada aqui');
   const uses = src.match(/encodeWavPcm24\(/g) ?? [];
   const awaited = src.match(/await encodeWavPcm24\(/g) ?? [];
-  assert.equal(uses.length, 3);
-  assert.equal(awaited.length, 3, 'toda codificação é esperada');
+  assert.equal(uses.length, 4);
+  assert.equal(awaited.length, 4, 'toda codificação é esperada');
   // o WAV é montado antes; se cancelou nesse meio tempo, a IA nem começa
   assert.match(src, /const drumsWav = await encodeWavPcm24\(drums\);\s*\/\/[^\n]*\n\s*if \(cancelled\) throw new Error\(CANCELLED\);\s*const result = await bridge\(drumsWav\)/);
   assert.match(src, /const wav = await encodeWavPcm24\(await toStereo44k\(input\)\);[\s\S]{0,300}if \(cancelled\) throw new Error\(CANCELLED\);\s*raw = await bridge\(/);
+  assert.match(src, /voiceWithBand\(clip, await toStereo44k\(input\), onProgress\)\);\s*if \(cancelled\) throw new Error\(CANCELLED\);\s*const reply = await bridge\(/);
 });

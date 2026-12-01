@@ -127,10 +127,12 @@ export default function MusicianWorkspace({
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
       localStorage.setItem(SPLIT_LS, String(last));
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
   };
 
   const live = state.show?.live ?? null;

@@ -17,6 +17,9 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
+/** Onde o aiDevice.py guarda se a placa de vídeo serve (o mesmo arquivo da separação). */
+const AI_DEVICE_STATE = path.join(os.homedir(), 'Library/Application Support/VS Stage', 'ia-dispositivo.json');
+
 /**
  * O modelo de separação da bateria: DrumSep (HDemucs afinado em bateria acústica), da ZFTurbo.
  *
@@ -327,7 +330,7 @@ async function separateDrumPieces(drumsWav, onProgress, opts) {
         windowsHide: true,
         env: process.platform === 'win32'
           ? { ...process.env, TMP: os.tmpdir(), TEMP: os.tmpdir() }
-          : { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: os.tmpdir() },
+          : { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: os.tmpdir(), VS_AI_DEVICE_STATE: AI_DEVICE_STATE },
       })));
       // O MDX23C leva de 1 a 12 minutos, dependendo da memória livre do Mac. 30 min é teto de
       // segurança: melhor esperar do que pendurar a tela sem explicação.

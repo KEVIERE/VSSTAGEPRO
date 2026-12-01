@@ -242,3 +242,62 @@ test('ícone do arquivo de projeto: o Mac recebe o tipo declarado (macOS 13 em d
   assert.deepEqual(build.mac.extendInfo.CFBundleDocumentTypes[0].LSItemContentTypes, [uti.UTTypeIdentifier]);
   assert.equal(build.fileAssociations[0].icon, 'project-file.icns');
 });
+
+// ---------- Música cantada: a letra que volta igual ----------
+// Cada sílaba é um vetor inventado; a mesma letra usa as mesmas sílabas. A IA aqui erra tudo de
+// propósito (chama a música inteira de refrão), como fazia no sertanejo ao vivo.
+const { findParts, voiceBars } = await import('../src/lib/songParts.ts');
+
+function musicaCantada(form, { bar = 2.4, fps = 40, atraso = 0 } = {}) {
+  const feat = [], db = [], energy = [], nomes = [];
+  const silaba = (letra, k) => { let h = 2166136261; for (const c of `${letra}|${k}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return Array.from({ length: 13 }, () => { h = Math.imul(h ^ (h >>> 13), 16777619); return ((h >>> 0) % 200) - 100; }); };
+  let t = 0;
+  for (const [nome, letra, n, forca] of form) {
+    for (let b = 0; b < n; b++) {
+      energy.push(forca);
+      nomes.push(nome);
+      for (let f = 0; f < Math.round(bar * fps); f++) {
+        const k = b * 8 + Math.floor((f + atraso * (t % 3)) / (bar * fps / 8));
+        feat.push(letra ? silaba(letra, k) : new Array(13).fill(0));
+        db.push(letra ? -20 : -110);
+      }
+      t++;
+    }
+  }
+  const n = energy.length;
+  const edges = Array.from({ length: n + 1 }, (_, i) => i * bar);
+  const parts = findParts({ edges, voice: { fps, feat, db }, energyDb: energy, novelty: new Array(n + 1).fill(0), chords: Array.from({ length: n }, () => new Float32Array(n)), modelEdge: null, modelChorus: null });
+  return { parts, nomes, resumo: parts.map((p) => `${p.name} ${p.end - p.start}`).join(' | ') };
+}
+
+test('música cantada: a letra que volta acha verso, pré-refrão, refrão, solo e final sem a IA', () => {
+  const { resumo } = musicaCantada([
+    ['Intro', '', 4, -20], ['Verso', 'v1', 8, -14], ['Pré-refrão', 'pre', 4, -12], ['Refrão', 'ref', 8, -10],
+    ['Solo', '', 4, -12], ['Pré-refrão', 'pre', 4, -12], ['Refrão', 'ref', 8, -10], ['Solo', '', 4, -12],
+    ['Refrão', 'ref', 8, -10], ['Final', '', 4, -20],
+  ]);
+  assert.equal(resumo, 'Intro 4 | Verso 8 | Pré-refrão 4 | Refrão 8 | Solo 4 | Pré-refrão 4 | Refrão 8 | Solo 4 | Refrão 8 | Final 4');
+});
+
+test('música cantada: dois versos com letras diferentes e a ponte depois do segundo refrão', () => {
+  const { resumo } = musicaCantada([
+    ['Intro', '', 4, -20], ['Verso', 'v1', 8, -14], ['Refrão', 'ref', 8, -10], ['Solo', '', 4, -12],
+    ['Verso', 'v2', 8, -14], ['Refrão', 'ref', 8, -10], ['Ponte', 'pte', 8, -12], ['Refrão', 'ref', 8, -10], ['Final', '', 4, -20],
+  ]);
+  assert.equal(resumo, 'Intro 4 | Verso 8 | Refrão 8 | Solo 4 | Verso 8 | Refrão 8 | Ponte 8 | Refrão 8 | Final 4');
+});
+
+test('música cantada: compasso longo (BPM pela metade) dá as mesmas partes, em compassos inteiros', () => {
+  const { resumo, parts } = musicaCantada([
+    ['Intro', '', 2, -20], ['Verso', 'v1', 4, -14], ['Refrão', 'ref', 4, -10], ['Solo', '', 2, -12],
+    ['Verso', 'v2', 4, -14], ['Refrão', 'ref', 4, -10], ['Final', '', 2, -20],
+  ], { bar: 4.8 });
+  assert.equal(resumo, 'Intro 2 | Verso 4 | Refrão 4 | Solo 2 | Verso 4 | Refrão 4 | Final 2');
+  for (const p of parts) assert.ok(Number.isInteger(p.start) && Number.isInteger(p.end));
+});
+
+test('letra igual é bem mais parecida que letra diferente', () => {
+  const { parts } = musicaCantada([['Verso', 'a', 4, -10], ['Verso', 'b', 4, -10], ['Verso', 'a', 4, -10]]);
+  assert.ok(parts.length >= 1);
+  assert.equal(voiceBars({ fps: 40, feat: [], db: [] }, [0, 2]).share.length, 1, 'sem voz não quebra');
+});

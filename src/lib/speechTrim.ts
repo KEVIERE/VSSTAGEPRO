@@ -40,6 +40,15 @@ const MIN_LEAD_VOICED_S = 0.025;
 /** No fim: o que ainda conta como som (3% do máximo) e o respiro que fica depois dele. */
 const TAIL_LEVEL = 0.03;
 const TAIL_KEEP_S = 0.06;
+/**
+ * Resto no fim: o gerador de voz às vezes começa a repetir a palavra ("Um. U..."), e o corte do arquivo
+ * deixa um pedacinho do segundo começo depois de um silêncio. Ele contava como duração da fala, e o
+ * número da contagem saía acelerado para caber no tempo. Uma sílaba de verdade ("oi-to") dura mais que
+ * isso e a pausa dela é mais curta.
+ */
+const LEFTOVER_MAX_S = 0.07;
+const LEFTOVER_GAP_S = 0.15;
+const LEFTOVER_GAP_WORD_S = 0.1;
 
 export interface SpeechTrimOptions {
   /**
@@ -163,7 +172,24 @@ export function speechBounds(samples: Float32Array, rate: number, opts: SpeechTr
   if (start >= stop) start = frames[first].pos;
 
   let last = frames.length - 1;
-  while (last > first && r(last) < TAIL_LEVEL && !hiss(last)) last--;
+  const sound = (i: number) => r(i) >= TAIL_LEVEL || hiss(i);
+  while (last > first && !sound(last)) last--;
+  const gapMin = Math.round((opts.singleWord ? LEFTOVER_GAP_WORD_S : LEFTOVER_GAP_S) / hopS);
+  for (;;) {
+    let a = last;
+    // buraco de até 20 ms não separa o pedacinho
+    let hole = 0;
+    let j = last;
+    while (j > strong && hole * hopS <= MAX_INNER_GAP_S) {
+      if (sound(j)) { a = j; hole = 0; } else hole++;
+      j--;
+    }
+    if ((last - a) * hopS > LEFTOVER_MAX_S) break;
+    let before = a - 1;
+    while (before > strong && !sound(before)) before--;
+    if (before <= strong || a - before < gapMin) break;
+    last = before;
+  }
   const end = Math.min(n, frames[last].pos + winLen + Math.round(rate * TAIL_KEEP_S));
   return { start, end: Math.max(start + 1, end) };
 }

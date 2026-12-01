@@ -1,5 +1,6 @@
-// Botão "Continuar com o Google" no padrão da marca do Google: fundo claro, "G" colorido
-// oficial e texto escuro. Fica em destaque no topo do formulário, acima do e-mail.
+// Botão "Continuar com o Google" no padrão da marca do Google: fundo branco liso, "G" colorido
+// oficial à esquerda e texto escuro no meio. O mesmo botão entra e cria conta, por isso o texto é
+// um só nas duas telas. Fica no topo do formulário, acima do e-mail.
 // Estilos em index.css (access-google, access-divider).
 import { Loader2 } from 'lucide-react';
 
@@ -19,10 +20,25 @@ export default function GoogleButton({ label = 'Continuar com o Google', loading
   loading?: boolean;
 } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
-    <button type="button" {...rest} className={`access-google ${className}`}>
-      {loading ? <Loader2 size={18} className="animate-spin text-[#5f6368]" /> : <GoogleMark />}
-      <span>{label}</span>
+    <button type="button" aria-busy={loading || undefined} {...rest} className={`access-google ${className}`}>
+      <span className="access-google-mark">
+        {loading ? <Loader2 size={20} className="animate-spin text-[#5f6368]" /> : <GoogleMark size={20} />}
+      </span>
+      <span className="access-google-label">{loading ? 'Abrindo o Google...' : label}</span>
     </button>
+  );
+}
+
+/** Esperando a pessoa terminar no navegador (programa de computador). */
+export function GoogleWaiting({ onCancel }: { onCancel: () => void }) {
+  return (
+    <div className="access-google-wait" role="status">
+      <span className="flex items-center gap-3 text-left min-w-0">
+        <Loader2 size={18} className="animate-spin text-logic-lcd-amber shrink-0" />
+        Termine no navegador. O VS Stage volta sozinho.
+      </span>
+      <button type="button" onClick={onCancel} className="access-link shrink-0 underline underline-offset-2">Cancelar</button>
+    </div>
   );
 }
 

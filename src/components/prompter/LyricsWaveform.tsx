@@ -197,10 +197,12 @@ export default function LyricsWaveform({ peaks, duration, t, pages, activeIdx, s
     e.preventDefault();
     const x0 = e.clientX;
     let moved = false;
+    let last = 0;
     const move = (ev: PointerEvent) => {
       if (!moved && Math.abs(ev.clientX - x0) < DRAG_SLOP) return;
       moved = true;
-      setDrag({ id, time: clamp(id, timeAt(ev.clientX)) });
+      last = clamp(id, timeAt(ev.clientX));
+      setDrag({ id, time: last });
     };
     const finish = (ev: PointerEvent) => {
       window.removeEventListener('pointermove', move);
@@ -208,7 +210,8 @@ export default function LyricsWaveform({ peaks, duration, t, pages, activeIdx, s
       window.removeEventListener('pointercancel', finish);
       setDrag(null);
       onSelect?.(id);
-      if (moved && ev.type === 'pointerup') onMoveMarker(id, Math.round(clamp(id, timeAt(ev.clientX)) * 10) / 10);
+      // fim avisado pela guarda do arraste preso (não é do sistema): vale o último ponto arrastado
+      if (moved && (ev.type === 'pointerup' || !ev.isTrusted)) onMoveMarker(id, Math.round((ev.type === 'pointerup' ? clamp(id, timeAt(ev.clientX)) : last) * 10) / 10);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', finish);
@@ -290,9 +293,10 @@ export default function LyricsWaveform({ peaks, duration, t, pages, activeIdx, s
             const go = (cx: number) => setViewStart(Math.max(0, Math.min(maxStart, ((cx - bar.left) / bar.width) * duration - viewDur / 2)));
             go(e.clientX);
             const move = (ev: PointerEvent) => go(ev.clientX);
-            const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+            const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up); };
             window.addEventListener('pointermove', move);
             window.addEventListener('pointerup', up);
+            window.addEventListener('pointercancel', up);
           }}
           title="Arraste para andar pela música"
         >

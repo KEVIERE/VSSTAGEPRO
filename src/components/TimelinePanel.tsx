@@ -2,7 +2,7 @@ import TrackContextMenu from '@/components/TrackContextMenu';
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
 import { useStore, routableTrackIds } from '@/store';
 import type { Track, AudioClip, ImportProgress, FadeCurve } from '@/types';
-import { Check, ChevronRight, ChevronDown, ZoomIn, ZoomOut, Plus, GripVertical, Loader2, FoldVertical, UnfoldVertical, Scissors, Link2, Mic, ArrowLeftRight, Sparkles, X, ListOrdered, Combine, FolderPlus } from 'lucide-react';
+import { Check, ChevronRight, ChevronDown, ZoomIn, ZoomOut, Plus, GripVertical, Loader2, FoldVertical, UnfoldVertical, Scissors, Link2, Mic, ArrowLeftRight, Sparkles, X, Combine, FolderPlus } from 'lucide-react';
 import { runConsolidateMaestroIa } from '@/lib/maestroConsolidate';
 import SaveCancelButton from '@/components/SaveCancelButton';
 import AiRouteSuggestion from '@/components/AiRouteSuggestion';
@@ -306,7 +306,7 @@ function TrackHeightHandle({ trackId, edge }: { trackId: string; edge: 'top' | '
  * alinhado). Tem o mudo das falas e o botão de criar uma fala no beat do cursor.
  */
 // memo: com as funções estáveis do painel, só redesenha pelo que ele mesmo lê
-const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd, onCount }: { songId: string; onAdd: () => void; onCount: () => void }) {
+const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd }: { songId: string; onAdd: () => void }) {
   const count = useStore((s) => s.songs.find((sg) => sg.id === songId)?.narrations?.length ?? 0);
   const iaTrack = useStore((s) => s.tracks.find((t) => t.id === MAESTRO_IA_TRACK_ID));
   const toggleMute = useStore((s) => s.toggleMute);
@@ -335,17 +335,9 @@ const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd, onCount }
       <div className="flex-1" />
       <button
         className="h-5 w-5 rounded border border-sky-400/50 text-sky-200 hover:bg-sky-500/20 shrink-0 flex items-center justify-center"
-        onClick={(e) => { e.stopPropagation(); onCount(); }}
-        title="Contagem no click: 1, 2, 3, 4... a partir do tempo do cursor, um número em cada click da grade"
-        aria-label="Contagem no click a partir do cursor"
-      >
-        <ListOrdered size={11} />
-      </button>
-      <button
-        className="h-5 w-5 rounded border border-sky-400/50 text-sky-200 hover:bg-sky-500/20 shrink-0 flex items-center justify-center"
         onClick={(e) => { e.stopPropagation(); onAdd(); }}
-        title="Nova fala começando no beat do cursor"
-        aria-label="Nova fala no beat do cursor"
+        title="Nova fala ou contagem no click, começando no beat do cursor"
+        aria-label="Nova fala ou contagem no beat do cursor"
       >
         <Plus size={11} />
       </button>
@@ -2172,11 +2164,12 @@ function TimelinePanel() {
   }, [song, addNarration]);
   // "+ Fala": nasce no começo do beat em que o cursor está (ou no espaço livre mais perto)
   const addNarrationAtCursor = useCallback(() => {
-    if (!song) return;
+    if (!song) return false;
     const at = beatStartAt(song, cursorTime(song.id) ?? 0);
     const length = Math.min(2, Math.max(NARRATION_MIN_LENGTH, song.duration - at));
     const start = placeNarration(song, '', at, length);
     if (start !== null) createNarration(start, start + length);
+    return start !== null;
   }, [song, createNarration]);
   // Só se ESTA música está carregando: a próxima sendo preparada no fundo não redesenha a timeline.
   const songIdNow = song?.id ?? null;
@@ -2499,14 +2492,14 @@ function TimelinePanel() {
       picked = next;
       selectClips(next);
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
       scroller?.removeEventListener('scroll', onScroll);
       marqueeView.set(null);
       if (active) lastSelectedClipIdRef.current = null;
-      else onClick?.();
+      else if (ev.type !== 'pointercancel') onClick?.();
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -3308,6 +3301,9 @@ function TimelinePanel() {
   const openCountAtCursor = useCallback(() => {
     if (songIdNow) setCountTarget({ kind: 'new', start: cursorTime(songIdNow) ?? 0 });
   }, [songIdNow]);
+  // "+" do Maestro IA: falas e contagem no mesmo lugar. Sem espaço para uma fala nova, abre a contagem.
+  const addSpeechOrCount = useCallback(() => { if (!addNarrationAtCursor()) openCountAtCursor(); }, [addNarrationAtCursor, openCountAtCursor]);
+  const countFrom = useCallback((start: number) => setCountTarget({ kind: 'new', start }), []);
   const splitKey = useShortcutLabel('edit.split');
   // Botões da timeline que também ganham atalho (sem tecla padrão: o usuário escolhe)
   useCommand('timeline.cutMedley', () => { if (!song || timelineLocked) return false; handleCutMedleyAtCursor(); });
@@ -3512,7 +3508,7 @@ function TimelinePanel() {
                   return (
                     <div key={track.id} data-top-row={track.id}>
                       <TrackRow track={track} depth={0} onContextMenu={handleOpenTrackMenu} onReorderStart={startTopReorder} dragging={dragging} />
-                      <MaestroIaHeader songId={song.id} onAdd={addNarrationAtCursor} onCount={openCountAtCursor} />
+                      <MaestroIaHeader songId={song.id} onAdd={addSpeechOrCount} />
                     </div>
                   );
                 }
@@ -3724,11 +3720,11 @@ function TimelinePanel() {
 
       {/* Editor da fala do Maestro por IA */}
       {song && countTarget && (
-        <CountInDialog song={song} target={countTarget} onClose={() => setCountTarget(null)} />
+        <CountInDialog song={song} target={countTarget} onClose={() => setCountTarget(null)} onSpeech={addNarrationAtCursor} />
       )}
       {song && readingNarrationId && (() => {
         const n = (song.narrations ?? []).find((x) => x.id === readingNarrationId);
-        return n ? <NarrationDialog song={song} narration={n} onClose={() => setReadingNarrationId(null)} /> : null;
+        return n ? <NarrationDialog song={song} narration={n} onClose={() => setReadingNarrationId(null)} onCount={countFrom} /> : null;
       })()}
 
       {/* por último: confere o caminho da coluna dos nomes depois dos desenhos de cada janela nova */}

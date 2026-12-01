@@ -51,6 +51,11 @@ const START_WINDOW_SECONDS = 4;
 // Espera máxima pelo resto da janela: além disso o Play sairia perceptivelmente mais lento, e o
 // leitor antecipado (prioridade da música no ar) busca o que faltar logo depois.
 const START_EXTRA_WAIT_MS = 50;
+/** Leitura do trecho da largada sem resposta: a música larga assim mesmo e a faixa entra quando o áudio chegar. */
+const START_READ_TIMEOUT_MS = 2500;
+/** Com nenhuma faixa lida ainda, quanto mais esperar (cobre a troca de cópia e de worker travados). */
+const START_EMPTY_WAIT_MS = 10_000;
+const START_TOGETHER_MS = 400;
 // Primeira leitura (todas as faixas) mais lenta que isso: o leitor é lento (conversão de taxa) e o
 // extra não chegaria a tempo; só atrasaria o leitor antecipado.
 const START_FAST_FIRST_MS = 80;
@@ -562,12 +567,110 @@ class AudioEngine {
   private diskSongs = new Set<string>();
   private onAirDiskDone: { songId: string; done: Promise<void> } | null = null;
 
-  private feedDisk(node: AudioWorkletNode, reader: RangeReader, fromFrame: number, priority: number, initial?: InitialWindow[]): DiskHandle {
+  private feedDisk(node: AudioWorkletNode, reader: RangeReader, fromFrame: number, priority: number, initial?: InitialWindow[], have?: Array<[number, number]>): DiskHandle {
     this.feeds.get(node)?.cancel();
-    const handle = diskStreamer.start(node.port, reader, { from: fromFrame, priority, initial });
+    const handle = diskStreamer.start(node.port, reader, { from: fromFrame, priority, initial, have });
     this.feeds.set(node, handle);
-    void handle.done.then(() => { if (this.feeds.get(node) === handle) this.feeds.delete(node); });
+    this.failedFeeds.delete(node);
+    void handle.done.then(() => {
+      if (this.feeds.get(node) !== handle) return;
+      this.feeds.delete(node);
+      if (handle.failed) this.handleFailedFeed(node, reader, handle.delivered());
+    });
     return handle;
+  }
+
+  // Reprodutores cujo áudio parou de chegar do disco no meio. Nunca são guardados nem reaproveitados:
+  // um preparo com eles tocava mudo em todo Play, com a barra andando e os medidores parados.
+  private failedFeeds = new WeakSet<AudioWorkletNode>();
+  // O que cada um já tinha recebido: o reparo completa o que falta sem apagar o que está soando.
+  private feedHave = new WeakMap<AudioWorkletNode, { length: number; stereo: boolean; ranges: Array<[number, number]> }>();
+  private feedRepairs = new Map<string, number>();
+  private feedRepairsGen = -1;
+  private prepareRetries = new Map<string, number>();
+
+  private handleFailedFeed(node: AudioWorkletNode, reader: RangeReader, ranges: Array<[number, number]>) {
+    this.failedFeeds.add(node);
+    this.feedHave.set(node, { length: reader.length, stereo: reader.channelCount > 1, ranges });
+    console.warn('[audioEngine] o áudio de um reprodutor parou de chegar do disco');
+    for (const [songId, b] of Array.from(this.prepared.entries())) {
+      if (!b.pending.some((p) => p.node === node)) continue;
+      this.invalidatePrepared(songId);
+      this.retryPrepare(songId);
+    }
+    for (const [clipId, a] of this.activeClips) if (a.node === node) this.repairFeed(clipId);
+  }
+
+  /** Prepara de novo, com espera crescente, a música cujo preparo perdeu o áudio. */
+  private retryPrepare(songId: string) {
+    const n = (this.prepareRetries.get(songId) ?? 0) + 1;
+    if (n > 3) return;
+    this.prepareRetries.set(songId, n);
+    window.setTimeout(() => {
+      if (!this.isWanted(songId) || this.prepared.has(songId) || this.isPlayingSong(songId)) return;
+      this.prepareSong(songId).catch(() => { /* o Play abre por conta própria */ });
+    }, n * n * 1000);
+  }
+
+  /** Volta a entregar o áudio de uma faixa no ar: reabre a leitura e, se falhar de novo, abre a faixa inteira. */
+  private repairFeed(clipId: string) {
+    if (this.feedRepairsGen !== this.playGeneration) {
+      this.feedRepairsGen = this.playGeneration;
+      this.feedRepairs.clear();
+    }
+    const gen = this.playGeneration;
+    const songId = this.currentSongId;
+    const node = this.activeClips.get(clipId)?.node;
+    if (!songId || !node) return;
+    const n = (this.feedRepairs.get(clipId) ?? 0) + 1;
+    if (n > 4) {
+      const clip = useStore.getState().clips.find((c) => c.id === clipId);
+      console.warn('[audioEngine] a faixa não voltou', clip?.name);
+      useStore.getState().setPlaybackError(`Não consegui ler o áudio de "${clip?.name ?? 'uma faixa'}". Confira se o arquivo do projeto continua no lugar.`);
+      return;
+    }
+    this.feedRepairs.set(clipId, n);
+    const still = () => gen === this.playGeneration && this.activeClips.get(clipId)?.node === node;
+    window.setTimeout(async () => {
+      const clip = useStore.getState().clips.find((c) => c.id === clipId);
+      if (!still() || !clip) return;
+      const at = (rate: number) => Math.max(0, Math.floor((this.getCurrentTime() - clip.startTime) * rate));
+      try {
+        const reader = n === 1 ? await openRangeReader(clip) : null;
+        if (!still()) return;
+        const have = this.feedHave.get(node);
+        const same = (length: number, stereo: boolean) => !!have && have.length === length && have.stereo === stereo;
+        if (reader) {
+          if (same(reader.length, reader.channelCount > 1)) {
+            this.feedDisk(node, reader, at(reader.sampleRate), PRIORITY_ON_AIR, undefined, have!.ranges);
+            return;
+          }
+          // outro tamanho de áudio: a troca só acontece com o trecho de agora já na mão
+          const from = at(reader.sampleRate);
+          const channels = await reader.read(from, Math.min(DISK_CHUNK_FRAMES, Math.max(0, reader.length - from)));
+          if (!still()) return;
+          this.feedDisk(node, reader, from, PRIORITY_ON_AIR, [{ start: from, channels }]);
+          return;
+        }
+        const source = getClipSource(clipId);
+        if (!getClipAudio(clipId) && source) {
+          const audio = await openClipAudio(songId, clipId, source);
+          if (!still()) return;
+          putClipAudio(clipId, songId, audio);
+        }
+        const audio = getClipPlayAudio(clip);
+        if (!audio) throw new Error('sem áudio');
+        this.failedFeeds.delete(node);
+        if (same(audio.length, audio.channels.length > 1)) {
+          this.feeds.get(node)?.cancel();
+          const handle = audioStreamer.resume(node.port, audio, have!.ranges, { from: at(audio.sampleRate), priority: PRIORITY_ON_AIR });
+          this.feeds.set(node, handle);
+          void handle.done.then(() => { if (this.feeds.get(node) === handle) this.feeds.delete(node); });
+        } else this.feed(node, audio, at(audio.sampleRate), PRIORITY_ON_AIR);
+      } catch {
+        if (still()) this.repairFeed(clipId);
+      }
+    }, [0, 400, 1500, 4000][n - 1]);
   }
 
   /** Assinatura de um preparo lido do disco: só o que está na timeline, sem precisar do áudio aberto. */
@@ -589,7 +692,8 @@ class AudioEngine {
     const out = new Map<string, InitialWindow>();
     const firstLen = new Map<string, number>();
     const t0 = performance.now();
-    await Promise.all(clips.map(async (clip) => {
+    let windowClosed = false;
+    const reads = clips.map(async (clip) => {
       const r = readers.get(clip.id);
       if (!r) return;
       // clipe que só entra bem depois do ponto de Play (falas do Maestro lá na frente): o leitor
@@ -599,10 +703,23 @@ class AudioEngine {
       if (from >= r.length) return;
       const want = Math.max(1, Math.round(START_FIRST_SECONDS * r.sampleRate));
       try {
-        out.set(clip.id, { start: from, channels: await r.read(from, want) });
+        const channels = await r.read(from, want);
+        if (windowClosed) return;
+        out.set(clip.id, { start: from, channels });
         firstLen.set(clip.id, want);
       } catch { /* o leitor antecipado tenta de novo */ }
-    }));
+    });
+    // Uma faixa presa não segura a largada das outras. Com o disco inteiro parado (HD externo
+    // acordando), largar seria começar mudo: espera o primeiro áudio chegar, com a música anterior
+    // ainda tocando, e dá um instante para as outras faixas entrarem juntas.
+    const all = Promise.all(reads).then(() => true);
+    const after = (ms: number) => new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms));
+    if (!(await Promise.race([all, after(START_READ_TIMEOUT_MS)])) && out.size === 0) {
+      const until = performance.now() + START_EMPTY_WAIT_MS;
+      while (out.size === 0 && performance.now() < until && !(await Promise.race([all, after(100)]))) { /* espera */ }
+      if (out.size > 0) await Promise.race([all, after(START_TOGETHER_MS)]);
+    }
+    windowClosed = true;
     const firstMs = performance.now() - t0;
     const extra = new Map<string, Int16Array[]>();
     // Leitura lenta (WAV em outra taxa, convertido nos 2 workers do wavReader, ou disco ocupado):
@@ -1071,7 +1188,7 @@ class AudioEngine {
   }
 
   private hasDeadNode(bundle: PreparedBundle | null | undefined): boolean {
-    return !!bundle && bundle.pending.some((p) => this.deadNodes.has(p.node));
+    return !!bundle && bundle.pending.some((p) => this.deadNodes.has(p.node) || this.failedFeeds.has(p.node));
   }
 
   private preparedSnapshots(songId: string) {
@@ -1422,6 +1539,11 @@ class AudioEngine {
         this.disposePreparedBundle(bundle);
         return;
       }
+      if (this.hasDeadNode(bundle)) {
+        this.disposePreparedBundle(bundle);
+        this.retryPrepare(songId);
+        return;
+      }
       this.prepared.set(songId, bundle);
       this.diskSongs.add(songId);
       void this.ensureClickRemounts(songId);
@@ -1749,6 +1871,9 @@ class AudioEngine {
     } finally {
       this.startsInFlight--;
       this.lastStartAt = performance.now();
+      // faixa cujo áudio falhou entre a criação do reprodutor e a largada
+      for (const [clipId, a] of this.activeClips) if (this.failedFeeds.has(a.node)) this.repairFeed(clipId);
+      if (this.isPlaying) this.prepareRetries.delete(songId);
       // clipe que entrou na música enquanto ela largava (a largada leu a lista antes dele)
       if (this.startsInFlight === 0 && this.isPlaying) this.scheduleLiveAttach();
     }
@@ -2143,24 +2268,13 @@ class AudioEngine {
     this.onAirDiskDone = { songId, done };
     await done;
     if (gen !== this.playGeneration || !this.isPlayingSong(songId)) return;
-    const failed = Array.from(this.activeClips.entries()).filter(([, a]) => {
-      const h = handles.find((x) => this.feeds.get(a.node) === x);
-      return !!h && 'failed' in h && (h as DiskHandle).failed;
-    });
+    // leitura que falhou é refeita na hora, faixa por faixa (handleFailedFeed)
     // reprodutores guardados de um Play anterior já podem estar com o áudio ajustado
     const wantsRender = this.needsRender(songId);
-    if (failed.length === 0 && !wantsRender) return;
+    if (!wantsRender) return;
     await ensureSongLoaded(songId).catch(() => { /* avisado pelo carregamento */ });
     if (gen !== this.playGeneration || !this.isPlayingSong(songId)) return;
-    const store = useStore.getState();
-    for (const [clipId, active] of failed) {
-      const clip = store.clips.find((c) => c.id === clipId);
-      const audio = clip ? getClipPlayAudio(clip) : null;
-      if (!audio || !this.ctx) continue;
-      const pos = (this.ctx.currentTime - this.playbackStartTime) / (this.playbackAlpha || 1);
-      this.feed(active.node, audio, Math.max(0, Math.floor((pos - active.clipStartTime) * audio.sampleRate)), PRIORITY_ON_AIR);
-    }
-    if (wantsRender) this.scheduleRender(songId, 0);
+    this.scheduleRender(songId, 0);
   }
 
   /** BPM/tom alterados e algum reprodutor ainda sem o áudio ajustado em segundo plano. */
@@ -2901,6 +3015,7 @@ class AudioEngine {
     const fromDisk = !memorySig && this.diskSongs.has(songId);
     const sig = memorySig ?? (fromDisk ? this.diskSignature(songId) : null);
     if (!sig || this.activeClips.size === 0 || !this.coversAllClips(songId, this.activeClips.keys())) return false;
+    if (Array.from(this.activeClips.values()).some((x) => this.failedFeeds.has(x.node))) return false;
     const old = this.prepared.get(songId);
     if (old) this.disposePreparedBundle(old);
     const fadeEnd = (this.ctx?.currentTime ?? 0) + 0.015;
