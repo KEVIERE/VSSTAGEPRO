@@ -93,7 +93,10 @@ if [ "$ARCH" = "arm64" ]; then
   SITE="$("$PY_BIN" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
   "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps --only-binary=:all: --platform macosx_14_0_arm64 \
     --python-version 3.11 --implementation cp --target "$SITE" "mlx==$MLX_VERSION" "mlx-metal==$MLX_VERSION"
-  "$PY_BIN" -c "import mlx.core as mx; import mlx.nn; mx.eval(mx.fast.rms_norm(mx.ones((4, 8)), mx.ones(8), 1e-5)); print('mlx', mx.__version__)"
+  find "$SITE/mlx" -name mlx.metallib | grep -q . || { echo "::error::o motor da Apple (MLX) não ficou inteiro"; exit 1; }
+  # a máquina de montagem pode não ter placa: aqui só o processador
+  "$PY_BIN" -c "import mlx.core as mx; import mlx.nn; mx.set_default_device(mx.cpu); mx.eval(mx.ones(4) * 2); print('mlx', mx.__version__)" \
+    || echo "::warning::o MLX não abriu nesta máquina; no Mac do cliente, sem ele a separação segue pelo PyTorch"
 fi
 echo "3b. Instalando o leitor de letra: faster-whisper $FASTER_WHISPER_VERSION, CTranslate2 $CTRANSLATE2_VERSION..."
 ${RUN[@]+"${RUN[@]}"} "$PY_BIN" -m pip install --no-cache-dir --quiet --no-deps "faster-whisper==$FASTER_WHISPER_VERSION"
