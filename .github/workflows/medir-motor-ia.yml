@@ -1,0 +1,69 @@
+# Medição: quanto o motor de separação (Demucs htdemucs_6s) leva em Windows e Mac Intel, no PyTorch de
+# hoje e no ONNX Runtime. Só mede e mostra o resultado no resumo; não monta instalador nem publica nada.
+name: Medir motor de IA
+
+on:
+  push:
+    branches: [medir-motor-ia]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  medir:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Áudio de teste (60 s)
+        run: |
+          python -m pip install --quiet numpy==1.26.4 soundfile==0.12.1
+          python scripts/medir-motor-ia.py gerar teste
+      - name: PyTorch 2.2.2 (o de hoje)
+        run: |
+          python -m venv v222 && V=$( [ -d v222/Scripts ] && echo v222/Scripts/python || echo v222/bin/python )
+          $V -m pip install --quiet numpy==1.26.4 torch==2.2.2 torchaudio==2.2.2 demucs==4.0.1 soundfile==0.12.1 psutil
+          $V scripts/medir-motor-ia.py torch teste/teste.wav > /dev/null 2>&1 || true
+          $V scripts/medir-motor-ia.py torch teste/teste.wav 2>/dev/null | grep MEDIDA | tee -a medidas.txt
+      - name: PyTorch 2.4.1
+        run: |
+          python -m venv v241 && V=$( [ -d v241/Scripts ] && echo v241/Scripts/python || echo v241/bin/python )
+          $V -m pip install --quiet numpy==1.26.4 torch==2.4.1 torchaudio==2.4.1 demucs==4.0.1 soundfile==0.12.1 psutil
+          $V scripts/medir-motor-ia.py torch teste/teste.wav 2>/dev/null | grep MEDIDA | tee -a medidas.txt
+      - name: ONNX Runtime (processador)
+        run: |
+          python -m venv vort && V=$( [ -d vort/Scripts ] && echo vort/Scripts/python || echo vort/bin/python )
+          $V -m pip install --quiet demucs-onnx==0.3.4 psutil
+          $V scripts/medir-motor-ia.py onnx teste/teste.wav cpu 2>/dev/null | grep MEDIDA | tee -a medidas.txt
+      - name: ONNX Runtime + OpenVINO
+        run: |
+          python -m venv vov && V=$( [ -d vov/Scripts ] && echo vov/Scripts/python || echo vov/bin/python )
+          $V -m pip install --quiet demucs-onnx==0.3.4 psutil
+          $V -m pip uninstall --quiet -y onnxruntime
+          $V -m pip install --quiet onnxruntime-openvino openvino
+          $V scripts/medir-motor-ia.py onnx teste/teste.wav openvino 2>&1 | grep MEDIDA | tee -a medidas.txt || true
+      - name: ONNX Runtime + DirectML (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m venv vdml && V=vdml/Scripts/python
+          $V -m pip install --quiet demucs-onnx==0.3.4 psutil
+          $V -m pip uninstall --quiet -y onnxruntime
+          $V -m pip install --quiet onnxruntime-directml
+          $V scripts/medir-motor-ia.py onnx teste/teste.wav dml 2>&1 | grep MEDIDA | tee -a medidas.txt || true
+      - name: Resumo
+        if: always()
+        run: |
+          echo "## ${{ matrix.os }}" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^MEDIDA /- /' medidas.txt >> "$GITHUB_STEP_SUMMARY" || true
