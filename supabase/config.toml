@@ -87,3 +87,6 @@ verify_jwt = false
 # Chamada pelo agendamento do banco (pg_cron), sem login: confere a senha do Vault.
 [functions.pix-renewal-reminder]
 verify_jwt = false
+
+[functions.app-error]
+verify_jwt = true

@@ -1,5 +1,6 @@
+import MetronomeIcon from '@/components/MetronomeIcon';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { ListOrdered, Trash2, X } from 'lucide-react';
+import { Trash2, X } from 'lucide-react';
 import type { Song } from '@/types';
 import {
   COUNT_PACE_DEFAULT, COUNT_PACE_MAX, COUNT_PACE_MIN, PITCH_PRESETS, beatStartAt, countWords, isCountPackWord,
@@ -240,7 +241,7 @@ export default function CountInDialog({ song, target, onClose, onSpeech }: Count
     >
       <div className="flex items-center justify-between">
         <span className="console-legend flex items-center gap-1.5 uppercase text-logic-lcd-amber">
-          <ListOrdered size={11} /> {target.kind === 'new' ? 'Contagem no click' : 'Editar contagem'}
+          <MetronomeIcon size={12} /> {target.kind === 'new' ? 'Contagem no click' : 'Editar contagem'}
         </span>
         <button className="console-key h-6 w-6 flex items-center justify-center" onClick={onClose} title="Fechar (Esc)" aria-label="Fechar">
           <X size={12} />
@@ -250,7 +251,7 @@ export default function CountInDialog({ song, target, onClose, onSpeech }: Count
       {target.kind === 'new' && onSpeech && (
         <div className="flex items-center gap-1" role="tablist" aria-label="Falas">
           <button role="tab" aria-selected={false} className={btn} onClick={() => { onClose(); onSpeech(); }}>Falas</button>
-          <button role="tab" aria-selected className={`${btn} is-lit-blue flex items-center gap-1`}><ListOrdered size={10} /> Contagem no click</button>
+          <button role="tab" aria-selected className={`${btn} is-lit-blue flex items-center gap-1`}><MetronomeIcon size={11} /> Contagem no click</button>
         </div>
       )}
 

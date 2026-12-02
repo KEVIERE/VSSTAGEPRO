@@ -65,6 +65,20 @@ def _begin_test(key, known):
     return True
 
 
+def undecided():
+    """Mac Intel com placa que ainda não passou pelos testes (pick e pick_advanced decidem na primeira separação)."""
+    try:
+        import torch
+
+        mps = getattr(torch.backends, "mps", None)
+        if sys.platform != "darwin" or platform.machine() == "arm64" or not mps or not mps.is_available():
+            return False
+        ver = f"{platform.mac_ver()[0]}|{torch.__version__}"
+        return _read_state(f"mps-intel2|{ver}") not in ("mps", "cpu") or _read_state(f"avancado-intel|{ver}") not in ("mps16", "mps32", "cpu")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def pick(probe=True):
     """'mps', 'cuda' ou 'cpu'."""
     forced = os.environ.get(FORCE_ENV)

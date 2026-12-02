@@ -323,6 +323,8 @@ declare global {
       /** Antes de criar o VS: disco livre e memória para o modo escolhido (separationCheck.js). */
       separationCheck?: (mode: string, durationSec: number) => Promise<import('./appErrorReport').SeparationCheck>;
       /** Dados do computador que vão junto no relatório de erro. */
+      pendingProblems?: () => Promise<Array<{ kind: string; message: string; detail?: Record<string, unknown> }>>;
+      clearPendingProblems?: (count: number) => Promise<void>;
       machineInfo?: () => Promise<import('./appErrorReport').MachineInfo>;
       /** Se a separação da bateria está pronta (modelo baixado e runtime instalado). */
       drumPiecesStatus?: () => Promise<{ ready: boolean; state: string; progress: number; error?: string | null }>;

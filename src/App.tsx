@@ -1,3 +1,4 @@
+import { watchAppProblems } from '@/lib/appErrorReport';
 import AiStemSeparatorDialog from '@/components/AiStemSeparatorDialog';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { Radio } from 'lucide-react';
@@ -406,6 +407,8 @@ function toggleShowMode() {
 }
 
 export function DirectorApp({ license }: { license: License }) {
+  // todo problema do programa vai ao painel do dono e ao Telegram dele (appErrorReport.ts)
+  useEffect(() => { watchAppProblems(); }, []);
   const [showManagerOpen, setShowManagerOpen] = useState(false);
   const [prompterOpen, setPrompterOpen] = useState(false);
   const [localOpen, setLocalOpen] = useState(false);

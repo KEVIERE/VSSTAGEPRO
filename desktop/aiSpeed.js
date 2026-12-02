@@ -89,7 +89,8 @@ async function speed(canMeasure) {
   if (!canMeasure()) return { computer: computer() };
   if (!running) {
     running = measure().then((s) => {
-      if (s) { try { fs.writeFileSync(cacheFile(), JSON.stringify({ key: key(), speed: s })); } catch { /* mede de novo na próxima */ } }
+      // medida provisória (placa do Mac Intel ainda sem teste): vale agora, mas mede de novo depois da primeira separação
+      if (s && !s.provisional) { try { fs.writeFileSync(cacheFile(), JSON.stringify({ key: key(), speed: s })); } catch { /* mede de novo na próxima */ } }
       return s;
     }).finally(() => { running = null; });
   }

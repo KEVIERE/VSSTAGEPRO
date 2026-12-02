@@ -8,7 +8,7 @@
 // 'largada-atrasada': a ordem de largada chegou depois da hora (duracaoMs = atraso); o reprodutor
 // entrou adiantado por esse tanto, no tempo das outras faixas.
 // 'som-travado': o relógio do som parou com a música tocando e o serviço de som foi reiniciado.
-export type AudioDiagTipo = 'underrun' | 'recovered' | 'longtask' | 'largada' | 'largada-atrasada' | 'som-travado';
+export type AudioDiagTipo = 'underrun' | 'recovered' | 'longtask' | 'largada' | 'largada-atrasada' | 'som-travado' | 'som-mudo';
 
 export interface AudioDiagEvento {
   /** performance.now() do momento do evento. */

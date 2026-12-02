@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { decodeFile } from '@/lib/audioDecoder';
+import { reportAppError } from '@/lib/appErrorReport';
 import {
   ADVANCED_MAX_SEC,
   SEPARATION_CANCELLED,
@@ -23,7 +24,7 @@ import {
 } from '@/lib/stemSeparator';
 
 import type { SeparationCheck } from '@/lib/appErrorReport';
-import { computerLabel, estimateSeconds, heavyWarning, modeLabel, readHistory, recommendMode, rememberSeparation, slowAdvice, timeLabel, type ComputerSpeed } from '@/lib/separationTime';
+import { computerLabel, estimateSeconds, runningTimeLine, heavyWarning, modeLabel, readHistory, recommendMode, rememberSeparation, slowAdvice, timeLabel, type ComputerSpeed } from '@/lib/separationTime';
 
 type Quality = 'playback' | 'padrao' | 'avancado';
 const QUALITY_KEY = 'vs-separacao-modo';
@@ -102,6 +103,17 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
 
 
   const [busy, setBusy] = useState(false);
+  // última etapa da criação (vai no aviso de VS que não terminou)
+  const lastStepRef = useRef<string | null>(null);
+  // Criando: quando começou e o tempo que a tela prometia para o modo escolhido
+  const [run, setRun] = useState<{ startedAt: number; estimate: number | null } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!busy || !run) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [busy, run]);
+  const runLine = busy && run ? runningTimeLine(run.estimate, (nowMs - run.startedAt) / 1000) : null;
   const [progress, setProgress] = useState<StemSeparationProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Cancelado pela pessoa: o resultado da separação que estava rodando é descartado.
@@ -171,6 +183,10 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
     if (now) setCheck(now);
     if (now?.block) { setError(now.block); return; }
     setBusy(true);
+    // a estimativa continua na tela enquanto cria: guardada agora, com o relógio andando
+    setRun({ startedAt: Date.now(), estimate: secondsFor(mode) });
+    setNowMs(Date.now());
+    lastStepRef.current = 'Lendo o arquivo de áudio';
 
     const startedAt = performance.now();
     try {
@@ -194,7 +210,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
           songName: songName.trim() || undefined,
           quality: mode,
         },
-        (p) => { if (!cancelRef.current) setProgress(p); },
+        (p) => { lastStepRef.current = p.message; if (!cancelRef.current) setProgress(p); },
         () => cancelRef.current
       );
       if (cancelRef.current) { onClose(); return; }
@@ -218,6 +234,11 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
         return;
       }
       console.error('[AiStemSeparator] erro', err);
+      // VS que não terminou de criar: em qualquer etapa (a da IA já avisou com a mesma mensagem e não repete)
+      {
+        const msg = err instanceof Error ? err.message : String(err);
+        reportAppError('separacao', msg, { modo: mode, etapa: lastStepRef.current, duracaoS: Math.round(durationSec), pilha: err instanceof Error ? String(err.stack ?? '').slice(0, 1200) : null }, msg);
+      }
       const why = err instanceof Error ? err.message : 'Falha ao processar o áudio.';
       // separateSongToVS já mandou o erro do motor de IA para o painel de administração
       setError(window.vsDesktop?.separateStemsLocal ? `${why}\n\nO erro foi enviado para o suporte do VS Stage, junto com os dados deste computador.` : why);
@@ -499,6 +520,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                       style={{ width: `${progress.percent}%` }}
                     />
                   </div>
+                  {runLine && <p className="text-[10px] tabular-nums text-logic-text-dim">{runLine}</p>}
                 </>
               )}
             </div>

@@ -1,5 +1,6 @@
+import MetronomeIcon from '@/components/MetronomeIcon';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Check, Loader2, Play, Plus, Sparkles, Square, Trash2, X, ListOrdered } from 'lucide-react';
+import { Check, Loader2, Play, Plus, Sparkles, Square, Trash2, X } from 'lucide-react';
 import { useStore } from '@/store';
 import type { MaestroNarration, Song } from '@/types';
 import {
@@ -596,7 +597,7 @@ export default function NarrationDialog({ song, narration, onClose, onCount }: N
             onClick={() => { const at = narration.start; close(); onCount(at); }}
             title="Contagem no click: 1, 2, 3, 4... um número em cada click da grade, a partir daqui"
           >
-            <ListOrdered size={10} /> Contagem no click
+            <MetronomeIcon size={11} /> Contagem no click
           </button>
         )}
       </div>

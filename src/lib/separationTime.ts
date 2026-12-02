@@ -50,6 +50,25 @@ export function timeLabel(seconds: number): string {
   return `cerca de ${h} h${m ? ` ${m} min` : ''}`;
 }
 
+/** "1:05" */
+function clock(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+/** Linha da criação em andamento: o tempo estimado, o que passou e quanto falta. */
+export function runningTimeLine(estimate: number | null, elapsed: number): string {
+  const passed = `Passaram ${clock(elapsed)}`;
+  if (estimate === null) return `${passed}.`;
+  const head = `Tempo estimado: ${timeLabel(estimate)}. ${passed}`;
+  const left = estimate - elapsed;
+  if (left >= 50) return `${head}, faltam ${timeLabel(left)}.`;
+  if (elapsed < estimate * 0.7) return `${head}, falta menos de 1 min.`;
+  if (elapsed <= estimate * 1.15) return `${head}. Está quase no fim.`;
+  return `${head}. Está levando mais que o previsto neste computador.`;
+}
+
 /** Conselho quando o modo escolhido é pesado para este computador; null quando está bom. */
 export function slowAdvice(mode: SeparationMode, seconds: number | null): string | null {
   if (seconds === null || seconds < 10 * 60) return null;

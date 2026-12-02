@@ -97,8 +97,11 @@ def main():
     import torch
 
     aiDevice.tune_cpu()
-    device = aiDevice.pick()
-    out = {"device": device, "threads": torch.get_num_threads()}
+    # sem os testes da placa (até 7 min num Mac Intel): vale o que a última separação já decidiu, senão o processador
+    device = aiDevice.pick(probe=False)
+    # Mac Intel com placa ainda não testada: a medida é do processador e vale só até a primeira separação decidir
+    provisional = aiDevice.undecided()
+    out = {"device": device, "threads": torch.get_num_threads(), "provisional": provisional}
     begin = time.time()
     from demucs.pretrained import get_model
 
@@ -108,7 +111,8 @@ def main():
     n = int(7.8 * SR)
     x = torch.randn(1, 2, n).to(device) * 0.1
     with torch.inference_mode():
-        t = best(lambda: model(x), device, 2 if device == "cpu" else 3)
+        # no processador a primeira passada já vale (aquece junto): a segunda dobrava o tempo num Intel
+        t = best(lambda: model(x), device, 1 if device == "cpu" else 3)
         # o passo entre trechos é o do stemRunner.py
         out["demucs"] = round(t / (7.8 * (0.9 if device == "cpu" else 0.75)), 4)
         del model, x
@@ -123,11 +127,11 @@ def main():
             out["mlx"] = True
             out["advanced"] = round(fast / step, 4)
         else:
-            spot, bits = aiDevice.pick_advanced()
+            spot, bits = aiDevice.pick_advanced(probe=False)
             out["advancedDevice"] = spot
             net = Roformer(random_body(), spot, torch.float16 if bits == 16 else torch.float32, slab=8)
             z = net.spec(torch.randn(2, CHUNK) * 0.1)
-            t = best(lambda: net.features(z), spot, 2)
+            t = best(lambda: net.features(z), spot, 1 if spot == "cpu" else 2)
             # as 12 camadas e mais um quarto para as saídas dos instrumentos (medido)
             out["advanced"] = round(t * LAYERS * 1.25 / step, 4)
     print("VS_VELOCIDADE " + json.dumps(out), flush=True)

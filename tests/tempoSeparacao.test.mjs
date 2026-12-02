@@ -82,3 +82,31 @@ test('cancelar sai à força se o motor não sair por bem, e nunca deixa a janel
   assert.match(ler('desktop/stemSeparatorLocal.js'), /send\('SIGKILL'\)/);
   assert.match(ler('src/components/AiStemSeparatorDialog.tsx'), /decodeFile\(file\);\s*if \(cancelRef\.current\) throw/);
 });
+
+test('tocando sem som: faixa que não responde ou não roda religa o motor; mesa calada ou música em silêncio não', async () => {
+  const { PlayerCheck, BAD_ROUNDS, QUIET_ROUNDS } = await import('../src/lib/playerCheck.ts');
+  const ok = { asked: 4, answered: 4, running: 4, playersPeak: 0.2, silenceExplained: false };
+  const run = (r, n) => { const c = new PlayerCheck(); let v = 'ok'; for (let i = 0; i < n; i++) v = c.judge(r); return v; };
+  assert.equal(run(ok, 20), 'ok');
+  assert.equal(run({ ...ok, answered: 0, running: 0, playersPeak: 0 }, BAD_ROUNDS), 'players-dead');
+  assert.equal(run({ ...ok, answered: 0, running: 0 }, BAD_ROUNDS - 1), 'ok', 'uma rodada só não basta');
+  assert.equal(run({ ...ok, running: 0, playersPeak: 0 }, BAD_ROUNDS), 'players-stalled');
+  assert.equal(run({ ...ok, playersPeak: 0, silenceExplained: true }, 20), 'ok', 'faixas mudas é escolha da pessoa');
+  assert.equal(run({ ...ok, playersPeak: 0 }, QUIET_ROUNDS), 'quiet', 'música em silêncio: só avisa');
+  assert.equal(run({ ...ok, asked: 0, answered: 0 }, 20), 'ok');
+  const eng = ler('src/lib/audioEngine.ts');
+  assert.match(eng, /if \(type === 'pong'\) this\.notePong/);
+  assert.match(eng, /private async rebuildContext\(\)/);
+  assert.match(eng, /if \(epoch !== this\.transportEpoch \|\| this\.isPlaying/, 'Stop ou outra música durante o religar vencem');
+  assert.match(eng, /const clockMoved = ctx\.currentTime > this\.checkClock \+ 1/, 'relógio parado fica com o vigia do relógio');
+  assert.match(ler('src/lib/clipPlayerProcessor.js'), /type: 'pong', round: d\.round, peak: this\.peakOut, runs: this\.runs/);
+});
+
+test('criando o VS, a tela segue com o tempo estimado, o que passou e quanto falta', async () => {
+  const { runningTimeLine } = await import('../src/lib/separationTime.ts');
+  assert.equal(runningTimeLine(600, 125), 'Tempo estimado: cerca de 10 min. Passaram 2:05, faltam cerca de 8 min.');
+  assert.match(runningTimeLine(600, 590), /quase no fim/);
+  assert.match(runningTimeLine(600, 900), /mais que o previsto/);
+  assert.equal(runningTimeLine(null, 61), 'Passaram 1:01.');
+  assert.match(ler('src/components/AiStemSeparatorDialog.tsx'), /setRun\(\{ startedAt: Date\.now\(\), estimate: secondsFor\(mode\) \}\)/);
+});

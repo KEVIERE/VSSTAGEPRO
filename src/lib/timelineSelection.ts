@@ -1,6 +1,6 @@
 // Seleção de áudios na timeline, como numa DAW:
 // - arrastar na grade vazia desenha um retângulo e seleciona tudo que ele pega;
-// - Cmd+clique soma ou tira um áudio da seleção;
+// - Cmd+clique soma ou tira um áudio da seleção; Cmd+arrastar faz o mesmo com o que o retângulo pega;
 // - Shift+clique seleciona do áudio clicado antes até o clicado agora (as linhas entre os dois,
 //   no trecho de tempo entre eles).
 // As falas do Maestro IA entram junto: a régua delas é uma linha logo abaixo da faixa Maestro.
@@ -93,9 +93,18 @@ export function rangeSelection<T extends SelectableClip>(
   return clipsInBox(clips, between, t0, t1, length, narrationTrackId, { minOverlap: 0.05, extraRows });
 }
 
-/** Seleção do retângulo: soma com a de antes (Cmd ou Shift no começo) ou fica só com a nova. */
-export function marqueeSelection(before: string[], picked: string[], additive: boolean): string[] {
-  return additive ? [...new Set([...before, ...picked])] : picked;
+/**
+ * Seleção do retângulo. 'replace': fica só com a nova. 'add' (Shift): soma com a de antes. 'toggle' (Cmd): troca o
+ * que o retângulo pega, como o Cmd+clique: o que estava selecionado sai, o que não estava entra.
+ * `true`/`false` valem 'add'/'replace' (chamadas antigas).
+ */
+export function marqueeSelection(before: string[], picked: string[], mode: 'replace' | 'add' | 'toggle' | boolean): string[] {
+  const how = mode === true ? 'add' : mode === false ? 'replace' : mode;
+  if (how === 'replace') return picked;
+  if (how === 'add') return [...new Set([...before, ...picked])];
+  const hit = new Set(picked);
+  const had = new Set(before);
+  return [...before.filter((id) => !hit.has(id)), ...picked.filter((id) => !had.has(id))];
 }
 
 /** Separa a seleção em áudios comuns e falas do Maestro IA (que se apagam pela fala). */

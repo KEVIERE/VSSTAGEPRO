@@ -148,6 +148,8 @@ contextBridge.exposeInMainWorld('vsDesktop', {
   separationSpeed: call('separationSpeed'),
   separationCheck: call('separationCheck'),
   machineInfo: call('machineInfo'),
+  pendingProblems: call('pendingProblems'),
+  clearPendingProblems: call('clearPendingProblems'),
   drumPiecesStatus: call('drumPiecesStatus'),
   openVoiceSettings: call('openVoiceSettings'),
   licenseCacheLoad: call('licenseCacheLoad'),

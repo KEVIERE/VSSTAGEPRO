@@ -522,11 +522,28 @@ class ClipPlayerProcessor extends AudioWorkletProcessor {
     this.quantumVoice = null;
     this.quantumPos = 0;
 
+    // maior pico entregue desde a última pergunta do motor (conferência do Play, playerCheck.ts)
+    this.peakOut = 0;
+    this.runs = 0;
     this.port.onmessage = (ev) => this.handleMessage(ev.data || {});
   }
 
   handleMessage(d) {
     if (this.stopped) return;
+    if (d.type === 'ping') {
+      const v = this.voice;
+      try {
+        this.port.postMessage({
+          type: 'pong', round: d.round, peak: this.peakOut, runs: this.runs, now: currentTime,
+          startIn: Number.isFinite(this.startTime) ? this.startTime - currentTime : null,
+          primed: !!(v && v.primed), drained: !!(v && v.drained), underrun: this.underrun,
+          total: this.data ? this.data.total : 0, filled: v ? this.filledFrom(v, this.readPos(v)) : 0,
+        });
+      } catch (e) {}
+      this.peakOut = 0;
+      this.runs = 0;
+      return;
+    }
     if (d.dropPartial && this.rendered && this.rendered.partial) this.rendered = null;
     // O áudio inteiro chegou de uma vez: o começo carregado antes é o início dele, então a leitura segue sem corte.
     // Vira a tabela de pedaços por subarray, sem copiar.
@@ -909,6 +926,14 @@ class ClipPlayerProcessor extends AudioWorkletProcessor {
       this.endedPosted = false;
       this.renderFadeOut(outL, R, swapAt, frames);
       this.renderMain(outL, R, swapAt, frames, frames);
+    }
+
+    this.runs++;
+    for (let i = 0; i < frames; i++) {
+      const a = outL[i] < 0 ? -outL[i] : outL[i];
+      const b = R[i] < 0 ? -R[i] : R[i];
+      if (a > this.peakOut) this.peakOut = a;
+      if (b > this.peakOut) this.peakOut = b;
     }
 
     // Faltou dado no ar: avisa uma vez (a faixa segue no tempo certo, em silêncio, até o dado chegar).

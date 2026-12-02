@@ -5,13 +5,25 @@ import { adminApi, num } from '@/components/admin/adminApi';
 import type { AppErrorRow } from '@/components/admin/adminApi';
 import { btnGhost, Empty, ErrorBox, Kpi, Loading, Panel, PeriodPicker } from '@/components/admin/ui';
 
-// Erros que o programa mandou do computador dos clientes: hoje, a criação do VS com IA que falhou ou o
-// Avançado que voltou ao Padrão. Cada linha traz o computador (sistema, processador, memória, disco livre).
+// Problemas que o programa mandou do computador dos clientes: criação do VS que falhou, som mudo, engasgo,
+// Play lento, volume sem efeito, quedas e o programa que fechou sozinho. Cada linha traz o computador (sistema, processador, memória, disco livre).
 
 const KIND_LABELS: Record<string, string> = {
   separacao: 'Criar VS com IA falhou',
   separacao_avancado: 'Avançado voltou ao Padrão',
   som_travado: 'Som travou e voltou sozinho',
+  som_mudo: 'Tocou sem som',
+  play_lento: 'Play demorou para sair som',
+  engasgo: 'Som engasgou',
+  disco_atrasado: 'Faixas esperando o disco',
+  aviso_tocando: 'Aviso na tela tocando',
+  reprodutor_caiu: 'Reprodutor de faixa caiu',
+  volume_sem_efeito: 'Volume não mudou o som',
+  erro_saida_som: 'Saída de som deu erro',
+  erro_tela: 'Erro na tela',
+  queda_processo: 'Parte do programa caiu',
+  fechou_sozinho: 'Programa fechou sozinho',
+  erro_principal: 'Erro no processo principal',
 };
 const QUALITY_LABELS: Record<string, string> = { padrao: 'Padrão', avancado: 'Avançado', playback: 'Playback' };
 const SYSTEM_LABELS: Record<string, string> = { win32: 'Windows', darwin: 'Mac', linux: 'Linux' };
@@ -125,6 +137,9 @@ export default function ErrorsTab() {
                             {r.detail.playing ? 'Estava tocando. ' : 'Estava parado. '}
                             {typeof r.detail.secondsSinceAi === 'number' ? `Criou um VS com IA ${Math.round(r.detail.secondsSinceAi / 60)} min antes.` : 'Não criou VS com IA desde que abriu o programa.'}
                           </p>
+                        )}
+                        {r.kind !== 'separacao' && r.kind !== 'separacao_avancado' && r.kind !== 'som_travado' && (
+                          <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-2xs text-logic-text-muted">{JSON.stringify({ ...r.detail, machine: undefined }, null, 1)}</pre>
                         )}
                       </td>
                     </tr>

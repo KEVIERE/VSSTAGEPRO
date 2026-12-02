@@ -2447,9 +2447,10 @@ function TimelinePanel() {
   /**
    * Arrastar na grade vazia: retângulo de seleção, como numa DAW. Pega os áudios das linhas que ele
    * cobre (falas do Maestro IA e trilhas de pasta recolhida inclusive) no trecho de tempo dele.
-   * Com Cmd ou Shift no começo, soma com a seleção de antes.
+   * Com Shift no começo, soma com a seleção de antes; com Cmd, troca o que pegar (selecionado sai, o resto entra).
    */
-  const startMarquee = (e: React.PointerEvent<HTMLDivElement>, additive: boolean, onClick?: () => void) => {
+  const startMarquee = (e: React.PointerEvent<HTMLDivElement>, mode: 'replace' | 'add' | 'toggle', onClick?: () => void) => {
+    const additive = mode !== 'replace';
     const content = e.currentTarget;
     const r0 = content.getBoundingClientRect();
     const sx = e.clientX - r0.left;
@@ -2490,7 +2491,7 @@ function TimelinePanel() {
       marqueeView.set({ left, top, width, height });
       const rows = laneRows.filter((b) => b.bottom > top && b.top < top + height).map((b) => b.id);
       const inBox = clipsInBox(clipsNow, rows, left / zoomH, (left + width) / zoomH, clipPlayLength, MAESTRO_IA_TRACK_ID, { extraRows: collapsedRows });
-      const next = marqueeSelection(before, inBox, additive);
+      const next = marqueeSelection(before, inBox, mode);
       if (picked && sameIdList(picked, next)) return;
       picked = next;
       selectClips(next);
@@ -3630,8 +3631,8 @@ function TimelinePanel() {
                         if (useStore.getState().transport.isPlaying && song) audioEngine.seekTo(clickTime);
                       };
                     }
-                    // arrastar na grade vazia desenha o retângulo de seleção (Cmd ou Shift: soma)
-                    startMarquee(e, !plain, onClick);
+                    // arrastar na grade vazia desenha o retângulo de seleção (Shift: soma; Cmd: troca, e assim desmarca)
+                    startMarquee(e, plain ? 'replace' : e.metaKey || e.ctrlKey ? 'toggle' : 'add', onClick);
                   }
                 }}
               >

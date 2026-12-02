@@ -72,7 +72,7 @@ test('Delete separa as falas (saem pela fala, com a marcação) dos outros áudi
 
 test('a timeline liga tudo: retângulo, Shift, clique nas falas e o apagar', () => {
   const panel = read('components', 'TimelinePanel.tsx');
-  assert.match(panel, /startMarquee\(e, !plain, onClick\);/, 'arrastar na grade vazia');
+  assert.match(panel, /startMarquee\(e, plain \? 'replace' : e\.metaKey \|\| e\.ctrlKey \? 'toggle' : 'add', onClick\);/, 'arrastar na grade vazia');
   assert.match(panel, /if \(active\) lastSelectedClipIdRef\.current = null;\s*else if \(ev\.type !== 'pointercancel'\) onClick\?\.\(\);/, 'o cursor só anda num clique sem arrastar');
   assert.match(panel, /content\.querySelectorAll<HTMLElement>\('\[data-lane-track-id\], \[data-narration-lane\]'\)/, 'as linhas e a régua das falas');
   assert.match(panel, /\{marquee && \(/, 'desenha o retângulo');
@@ -93,4 +93,12 @@ test('arrastar uma fala que está numa seleção move o grupo todo (falas e clip
   assert.match(panel, /onGroupDrag=\{\(ev, clipId\) => \{\s*const c = songClips\.find\(\(x\) => x\.id === clipId\);\s*if \(c\) handleMoveStart\(ev, c\);/, 'usa o mesmo arraste dos clipes');
   // a store leva a marcação da fala junto com o áudio dela
   assert.match(read('store.ts'), /return d === undefined \? n : \{ \.\.\.n, start: Math\.max\(0, n\.start \+ d\), end: Math\.max\(0, n\.end \+ d\) \};/);
+});
+
+test('Cmd + arrastar troca o que o retângulo pega: desmarca o selecionado e marca o resto', () => {
+  assert.deepEqual(marqueeSelection(['a', 'b', 'c'], ['b', 'c'], 'toggle'), ['a']);
+  assert.deepEqual(marqueeSelection(['a', 'b'], ['b', 'x'], 'toggle'), ['a', 'x']);
+  assert.deepEqual(marqueeSelection([], ['a', 'b'], 'toggle'), ['a', 'b']);
+  assert.deepEqual(marqueeSelection(['a'], ['b'], 'add'), ['a', 'b']);
+  assert.deepEqual(marqueeSelection(['a'], ['b'], 'replace'), ['b']);
 });

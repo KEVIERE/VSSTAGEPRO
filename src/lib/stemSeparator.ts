@@ -266,7 +266,7 @@ export async function separateSongToVS(
       ).catch((err) => {
         // Cancelado no meio da IA: não é erro de verdade, só encerra sem criar o VS.
         if (stopped() || /separation_cancelled/.test(String((err as Error)?.message ?? err))) throw new Error(SEPARATION_CANCELLED);
-        reportAppError('separacao', String((err as Error)?.message ?? err), { ...errorDetail(), quality: quality ?? 'padrao' });
+        reportAppError('separacao', String((err as Error)?.message ?? err), { ...errorDetail(), quality: quality ?? 'padrao' }, String((err as Error)?.message ?? err));
         throw err;
       });
       if (stopped() && isStemFilesReply(reply)) void window.vsDesktop.stemFilesRelease?.(reply.stemFiles.token).catch(() => false);

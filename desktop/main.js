@@ -68,6 +68,7 @@ const lyricsReader = lazyModule(LYRICS, (m) => { if (showPlaying) m.setPlaying(t
 const structureReader = lazyModule(STRUCTURE);
 const stems = lazyModule(STEMS);
 const advancedModel = lazyModule('./advancedModel');
+const problemLog = require('./problemLog');
 const SPEED = './aiSpeed';
 const aiSpeed = lazyModule(SPEED);
 const drums = lazyModule(DRUMS);
@@ -389,6 +390,7 @@ function createWindow() {
   // tela recarregada ou travada: o que ela avisou antes não vale mais
   win.webContents.on('did-navigate', () => { projectUnsaved = false; });
   win.webContents.on('render-process-gone', () => { projectUnsaved = false; });
+  win.on('session-end', () => problemLog.cleanExit());
   win.on('close', (event) => {
     if (!needsSaveQuestion()) return;
     event.preventDefault();
@@ -424,6 +426,17 @@ ipcMain.on('app:ready', (event) => {
   finishSplash(false);
   deliverPendingProject();
 });
+// A medida do computador para o tempo de cada modo do Criar VS com IA: feita uma vez, em segundo plano, pouco depois
+// de abrir, para a janela já mostrar o tempo na hora. Não mede com música tocando nem com outra IA rodando.
+let speedWarmTimer = null;
+ipcMain.on('app:ready', (event) => {
+  if (!fromDirector(event) || speedWarmTimer) return;
+  speedWarmTimer = setTimeout(() => {
+    if (heavyJobs === 0 && !showPlaying) aiSpeed().speed(() => heavyJobs === 0 && !showPlaying).catch(() => {});
+  }, 90_000);
+  speedWarmTimer.unref?.();
+});
+
 
 handle('getInfo', () => server.info());
 handle('start', async () => { await server.start(); return server.info(); });
@@ -547,6 +560,7 @@ handle('maestroPackFile', (payload) => packs().file(payload));
 let showSleepBlock = null;
 handle('maestroVoicePlaying', (playing) => {
   showPlaying = !!playing;
+  problemLog.setState({ playing: showPlaying });
   if (playing) ifLoaded(SPEED)?.stop();
   ifLoaded(DOWNLOAD)?.setPaused(!!playing);
   ifLoaded(PACKS)?.setPaused(!!playing);
@@ -684,6 +698,7 @@ const cancelledError = () => new Error('separation_cancelled');
 
 handle('separateStemsLocal', async (filename, audioData, opts) => {
   musicSeparations++;
+  problemLog.setState({ creatingVs: true });
   try {
     const cancelsAtStart = separationCancels;
     freeVoiceForSeparation();
@@ -695,7 +710,7 @@ handle('separateStemsLocal', async (filename, audioData, opts) => {
       ? await mod.separateStemsLocal(win, filename, input, undefined, { files: true, ...(['avancado', 'vozes', 'playback'].includes(opts.quality) ? { quality: opts.quality } : {}) })
       : await mod.separateStemsLocal(win, filename, input);
     return await separationReply(result, wantFiles, true);
-  } finally { musicSeparations--; }
+  } finally { musicSeparations--; problemLog.setState({ creatingVs: musicSeparations > 0 }); }
 });
 handle('cancelStemSeparation', () => {
   separationCancels++;
@@ -720,6 +735,7 @@ handle('separateDrumPieces', async (drumsWav, opts) => {
 handle('restartAudioService', () => {
   const service = app.getAppMetrics().find((m) => /^audio\.mojom/i.test(m.serviceName || ''));
   if (!service) return false;
+  audioRestartAt = Date.now();
   try { process.kill(service.pid, 'SIGKILL'); return true; } catch { return false; }
 });
 // Modo Avançado da separação: se o modelo já está neste computador e quanto ele pesa
@@ -735,6 +751,8 @@ handle('separationCheck', (mode, durationSec) => {
   });
 });
 // Dados do computador para o relatório de erro da separação
+handle('pendingProblems', () => problemLog.takePending());
+handle('clearPendingProblems', (count) => problemLog.clearPending(Number(count)));
 handle('machineInfo', () => require('./separationCheck').machine(app.getVersion()));
 handle('stemFilesRelease', (token) => releaseStemShare(String(token)));
 handle('drumPiecesStatus', () => drums().status());
@@ -752,6 +770,8 @@ handle('installUpdate', async (info) => {
     const appPath = await selfUpdate.downloadAndInstall(info, (pct) => {
       if (win && !win.isDestroyed()) win.webContents.send('update:progress', pct);
     });
+    // a atualização fecha com app.exit (sem will-quit): saída normal, não é fechamento inesperado
+    problemLog.cleanExit();
     selfUpdate.relaunchFromPath(appPath);
   } finally {
     updating = false;
@@ -878,6 +898,7 @@ function buildMenu() {
 }
 
 if (hasSingleInstance) app.whenReady().then(() => {
+  problemLog.start(app.getPath('userData'), app.getVersion());
   buildMenu();
   server = new LocalServer({
     webRoot,
@@ -963,6 +984,29 @@ if (initialProject) pendingProjectPath = initialProject;
 if (!hasSingleInstance) app.quit();
 
 app.on('window-all-closed', () => { app.quit(); });
+// Toda queda de uma parte do programa vai ao painel do dono. A do serviço de som derrubado de propósito (som
+// travado, restartAudioService) não conta: aquela já tem aviso próprio.
+let audioRestartAt = 0;
+app.on('child-process-gone', (_event, d) => {
+  if (d.reason === 'clean-exit') return;
+  if (/audio/i.test(d.serviceName || d.name || '') && Date.now() - audioRestartAt < 5000) return;
+  problemLog.record('queda_processo', `Caiu: ${d.name || d.type}${d.serviceName ? ` (${d.serviceName})` : ''}, motivo ${d.reason}.`, { tipo: d.type, motivo: d.reason, codigo: d.exitCode, servico: d.serviceName || null });
+});
+app.on('render-process-gone', (_event, _wc, d) => {
+  problemLog.record('queda_processo', `A tela do programa caiu, motivo ${d.reason}.`, { tipo: 'tela', motivo: d.reason, codigo: d.exitCode });
+});
+process.on('uncaughtException', (err) => {
+  problemLog.record('erro_principal', `Erro no processo principal: ${err?.message || err}`, { pilha: String(err?.stack || '').slice(0, 1500) });
+  console.error(err);
+});
+process.on('unhandledRejection', (err) => {
+  problemLog.record('erro_principal', `Erro no processo principal: ${err?.message || err}`, { pilha: String(err?.stack || '').slice(0, 1500) });
+});
+app.on('will-quit', () => problemLog.cleanExit());
+// Windows desligando ou saindo da conta não manda will-quit: não é o programa que fechou sozinho
+app.whenReady().then(() => {
+  try { require('electron').powerMonitor.on('shutdown', () => problemLog.cleanExit()); } catch { /* sem o monitor */ }
+});
 app.on('before-quit', (event) => {
   // Cmd+Q com alteração não salva: pergunta antes; os serviços só param quando sair de verdade
   if (needsSaveQuestion()) {
