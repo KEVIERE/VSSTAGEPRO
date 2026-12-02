@@ -45,6 +45,13 @@ export function configuredPixelId(raw: unknown): string {
 /** Pixel "VS Stage Pro - site" (Gerenciador de Eventos da Meta). */
 export const DEFAULT_PIXEL_ID = '1074429838967668';
 
+/**
+ * Pixel "VS STAGE PRO" da conta de anúncios 1442049314679743. A campanha roda nessa conta
+ * e só enxerga esse Pixel; o do site é de outro portfólio e a Meta ainda não deixa
+ * compartilhar. Todo evento do site vai para os dois (fbq manda para cada Pixel iniciado).
+ */
+export const ADS_ACCOUNT_PIXEL_ID = '2021834145149783';
+
 const PIXEL_ID = configuredPixelId(
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_META_PIXEL_ID,
 ) || DEFAULT_PIXEL_ID;
@@ -115,8 +122,10 @@ function load(): boolean {
     document.head.appendChild(s);
   }
   // Sem os eventos automáticos (cliques em botão, dados de formulário): só os nossos.
-  window.fbq('set', 'autoConfig', false, PIXEL_ID);
-  window.fbq('init', PIXEL_ID);
+  for (const id of new Set([PIXEL_ID, ADS_ACCOUNT_PIXEL_ID])) {
+    window.fbq('set', 'autoConfig', false, id);
+    window.fbq('init', id);
+  }
   loaded = true;
   return true;
 }
