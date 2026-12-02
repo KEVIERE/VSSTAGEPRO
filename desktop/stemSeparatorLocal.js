@@ -302,7 +302,10 @@ function killTree(proc) {
     try { spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true }); } catch { try { proc.kill(); } catch {} }
     return;
   }
-  try { process.kill(-proc.pid, 'SIGTERM'); } catch { try { proc.kill('SIGTERM'); } catch {} }
+  const send = (sig) => { try { process.kill(-proc.pid, sig); } catch { try { proc.kill(sig); } catch {} } };
+  send('SIGTERM');
+  // quem não saiu por bem (preso na placa de vídeo) sai à força: senão segue gastando o computador depois do Cancelar
+  setTimeout(() => { if (proc.exitCode === null && proc.signalCode === null) send('SIGKILL'); }, 3000).unref?.();
 }
 function cancelStemSeparation() {
   cancelRequested = true;
@@ -634,6 +637,7 @@ async function separateStemsLocal(win, filename, audioData, onProgress, opts) {
 }
 
 module.exports = {
+  _killTree: killTree,
   separateStemsLocal,
   // o principal pode mandar `{ path }` no lugar dos bytes (main.js, separationInput)
   acceptsInputPath: true,
@@ -643,4 +647,5 @@ module.exports = {
   _run: run,
   _wholeArrayBuffer: wholeArrayBuffer,
   _findDemucsRunner: findDemucsRunner,
+  AI_DEVICE_STATE,
 };

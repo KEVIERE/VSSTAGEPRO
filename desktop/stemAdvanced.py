@@ -45,16 +45,18 @@ BAND_SCALE = 0.25  # clipStemSplit.ts: volume da banda no arquivo do Separar voz
 TWIN = 0.6  # acima disto, dois instrumentos são o mesmo som ouvido duas vezes
 
 
-def free_gpu(device):
-    """A placa divide a memória com o computador: devolve o que ela guardou para depois."""
+def free_gpu():
+    """A placa divide a memória com o computador: devolve o que ela guardou para depois (a separação base pode ter
+    usado a placa mesmo quando esta parte vai pelo processador)."""
     import gc
 
     import torch
 
     gc.collect()
-    if device == "mps":
+    mps = getattr(torch.backends, "mps", None)
+    if mps and mps.is_available():
         torch.mps.empty_cache()
-    elif device == "cuda":
+    if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
 
@@ -271,13 +273,13 @@ def listen_mlx(python, pieces, heads, model_dir, joiners, report):
             proc.kill()
 
 
-def listen_torch(pieces, count, heads, model_dir, device, tmp, joiners, report):
+def listen_torch(pieces, count, heads, model_dir, device, bits, tmp, joiners, report):
     """O corpo ouve tudo (fica no disco) e depois cada saída é calculada: cabe em pouca memória."""
     import numpy as np
     import torch
     from roformer import Roformer
 
-    dtype = torch.float16 if device != "cpu" else torch.float32
+    dtype = torch.float16 if bits == 16 else torch.float32
     load = lambda name: torch.load(os.path.join(model_dir, name + ".pt"), map_location="cpu", weights_only=True)  # noqa: E731
     net = Roformer(load("corpo"), device, dtype, slab=8)
     for k, p in pieces():
@@ -286,7 +288,7 @@ def listen_torch(pieces, count, heads, model_dir, device, tmp, joiners, report):
             raise RuntimeError("conta inválida na placa de vídeo")
         np.save(os.path.join(tmp, f"{k}.npy"), f.to("cpu", torch.float16).numpy())
         report((k + 1) * 0.8)
-        free_gpu(device)
+        free_gpu()
     for j, (name, head) in enumerate(heads):
         net.use_head(load(head))
         for k, p in pieces():
@@ -298,17 +300,18 @@ def listen_torch(pieces, count, heads, model_dir, device, tmp, joiners, report):
             if y is not None and not bool(torch.isfinite(y).all()):
                 raise RuntimeError("conta inválida na placa de vídeo")
             joiners[name].add(k, y)
-        free_gpu(device)
+        free_gpu()
         report(count * (0.8 + 0.2 * (j + 1) / len(heads)))
     for k in range(count):
         os.remove(os.path.join(tmp, f"{k}.npy"))
 
 
-def listen(x, heads, model_dir, device, tmp, pct, span, text):
+def listen(x, heads, model_dir, where, tmp, pct, span, text):
     """O modelo ouve o áudio em pedaços e calcula as saídas `heads`: [(nome, saída do modelo)].
     Devolve a função que lê uma saída pelo nome."""
     import torch
 
+    device, bits = where
     n = x.shape[1]
     pad = CHUNK - STEP
     wave = torch.nn.functional.pad(x[None], (pad, pad), mode="reflect" if n > pad else "constant")[0]
@@ -341,7 +344,7 @@ def listen(x, heads, model_dir, device, tmp, pct, span, text):
             joiners.clear()
             joiners.update(fresh())
             clock[0] = time.time()
-    listen_torch(pieces, len(starts), heads, model_dir, device, tmp, joiners, report)
+    listen_torch(pieces, len(starts), heads, model_dir, device, bits, tmp, joiners, report)
     return lambda name: joiners[name].read()
 
 
@@ -367,19 +370,47 @@ def swap_folder(new, current):
     shutil.rmtree(old, ignore_errors=True)
 
 
-def find_crowd(rest, model_dir, device):
-    """A plateia que está em "Outros"; None sem o modelo (o VS sai do mesmo jeito)."""
+def crowd_windows(rest, size):
+    """Trechos onde a plateia apareceria: o começo, o fim e os mais abertos e fortes do que sobrou."""
+    import torch.nn.functional as F
+
+    n = rest.shape[1]
+    if n <= 12 * size:
+        return None  # curto: ouve tudo
+    side = F.avg_pool1d((rest[0] - rest[1]).pow(2)[None, None], size)[0, 0]
+    top = side.topk(min(4, side.shape[0])).indices.tolist()
+    return sorted({0, n - size, *(int(i) * size for i in top)})
+
+
+def find_crowd(rest, mix_rms, model_dir, device):
+    """A plateia que está em "Outros"; None sem ela ou sem o modelo (o VS sai do mesmo jeito)."""
     path = os.path.join(model_dir, "publico.pt")
     if not os.path.exists(path):
         return None
     try:
-        from crowdNet import CrowdNet
+        import platform
+
+        import torch
+        from crowdNet import FRAMES, HOP, N_FFT, CrowdNet
 
         gain = 0.1 / max(1e-4, float(rest.pow(2).mean().sqrt()))  # alto demais, o modelo erra
-        free_gpu(device)
+        free_gpu()
         net = CrowdNet(path, device)
+        size = HOP * (FRAMES - 1) - N_FFT
+        if device == "mps" and platform.machine() != "arm64":
+            # placa de Mac Intel: só vale se der o mesmo que o processador
+            probe = rest[:, :size] * gain
+            ref, got = CrowdNet(path, "cpu").music(probe), net.music(probe)
+            if not float((ref - got).norm()) < 1e-2 * float(ref.norm() + 1e-9):
+                net = CrowdNet(path, "cpu")
+        spots = crowd_windows(rest, size)
+        if spots is not None:
+            # ouve antes só os trechos suspeitos: música de estúdio não paga a conta inteira
+            heard = [rest[:, i:i + size] - net.music(rest[:, i:i + size] * gain) / gain for i in spots]
+            if not any(loud_enough(mix_rms, 0.0, peak_window(p)) or loud_enough(mix_rms, float(p.pow(2).mean().sqrt()) * 1.4, 0.0) for p in heard):
+                return None
         y = net.music(rest * gain, lambda k, n: say(95 + 3 * k / n, "Procurando o público")) / gain
-        return rest - y if bool(y.isfinite().all()) else None
+        return rest - y if bool(torch.isfinite(y).all()) else None
     except Exception as err:  # noqa: BLE001 — sem a plateia separada, ela fica em Outros
         print(f"publico: {err}", file=sys.stderr, flush=True)
         return None
@@ -393,7 +424,7 @@ def check_room(x, folder):
         raise RuntimeError("falta espaço no disco")
 
 
-def split_voices(track, stems_dir, model_dir, device):
+def split_voices(track, stems_dir, model_dir, where):
     """Separar vozes: um áudio só de voz vira primeira voz, segunda voz e, se tiver, o coro."""
     import soundfile as sf
     import torch
@@ -410,7 +441,7 @@ def split_voices(track, stems_dir, model_dir, device):
     gain = 0.1 / max(1e-4, float(heard.pow(2).mean().sqrt()))  # o modelo espera o volume de uma música
     tmp = tempfile.mkdtemp(prefix="vs_avancado_", dir=os.path.dirname(stems_dir))
     try:
-        read = listen(heard * gain, [("backing", "back-vocal")], model_dir, device, tmp, 5, 87, "Ouvindo as vozes")
+        read = listen(heard * gain, [("backing", "back-vocal")], model_dir, where, tmp, 5, 87, "Ouvindo as vozes")
         say(93, "Separando as vozes")
         back = read("backing") / gain
         rms = float(x.pow(2).mean().sqrt())
@@ -434,7 +465,7 @@ def split_voices(track, stems_dir, model_dir, device):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def advanced(track, stems_dir, model_dir, device):
+def advanced(track, stems_dir, model_dir, where):
     import soundfile as sf
     import torch
     from demucs.separate import load_track
@@ -446,7 +477,7 @@ def advanced(track, stems_dir, model_dir, device):
     tmp = tempfile.mkdtemp(prefix="vs_avancado_", dir=os.path.dirname(stems_dir))
     try:
         jobs = BASE + EXTRAS
-        get = listen(x, jobs, model_dir, device, tmp, 20, 74, "Ouvindo cada instrumento da música")
+        get = listen(x, jobs, model_dir, where, tmp, 20, 74, "Ouvindo cada instrumento da música")
         out = lambda name: os.path.join(stems_dir, name + ".wav")  # noqa: E731
         stats = {}
         small = {}  # versão leve (mono, 1/8) só para ver se dois instrumentos são o mesmo som
@@ -499,7 +530,7 @@ def advanced(track, stems_dir, model_dir, device):
             rest -= y
             write("x_" + name, y)
         # gritos e palmas do ao vivo: caem quase todos no que sobrou dos instrumentos
-        crowd = find_crowd(rest, model_dir, device)
+        crowd = find_crowd(rest, mix_rms, model_dir, where[0])
         if crowd is not None:
             level, peak = float(crowd.pow(2).mean().sqrt()), peak_window(crowd)
             if loud_enough(mix_rms, level, peak):
@@ -532,12 +563,13 @@ def main():
         stemRunner.main()
     print("VS_FASE instrumentos", flush=True)
     stems_dir = os.path.join(out, "htdemucs_6s", os.path.splitext(os.path.basename(track))[0])
-    device = aiDevice.pick()
-    for dev in ([device, "cpu"] if device != "cpu" else ["cpu"]):
+    where = aiDevice.pick_advanced()
+    for spot in ([where, ("cpu", 32)] if where[0] != "cpu" else [where]):
+        dev = spot[0]
         try:
-            free_gpu(device)
+            free_gpu()
             with torch.inference_mode():
-                (split_voices if voices else advanced)(track, stems_dir, model_dir, dev)
+                (split_voices if voices else advanced)(track, stems_dir, model_dir, spot)
             return
         except Exception as err:  # noqa: BLE001 — o modo Padrão já está pronto
             print(f"{dev}: {err}", file=sys.stderr, flush=True)

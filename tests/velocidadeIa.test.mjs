@@ -40,7 +40,7 @@ test('os scripts da IA vão desempacotados no instalador', () => {
 test('a placa de vídeo que falha volta para o processador, e Mac Intel testa antes', () => {
   const dev = ler('desktop/aiDevice.py');
   assert.match(dev, /platform\.machine\(\) == "arm64"/);
-  assert.match(dev, /_write_state\(key, "cpu"\)\n    result = "cpu"/, 'marca o processador antes do teste');
+  assert.match(dev, /_write_state\(key, f"testando\{tries \+ 1\}"\)/, 'marca antes do teste, com limite de tentativas');
   assert.match(ler('desktop/stemRunner.py'), /seguindo no processador/);
   assert.match(ler('desktop/stemSeparatorLocal.js'), /attempt\(\{ VS_AI_DEVICE: 'cpu' \}\)/);
 });

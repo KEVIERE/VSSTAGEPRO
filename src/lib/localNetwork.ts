@@ -315,7 +315,15 @@ declare global {
       /** A tela terminou de ler as faixas do código: a pasta temporária sai. */
       stemFilesRelease?: (token: string) => Promise<boolean>;
       /** Modo Avançado da separação: se o modelo já está no computador e quanto pesa (bytes). */
+      /** Reinicia o serviço de som do programa (travado, o Play fica mudo). */
+      restartAudioService?: () => Promise<boolean>;
       advancedSeparationStatus?: () => Promise<{ available: boolean; ready: boolean; bytes: number; voicesReady?: boolean; voicesBytes?: number }>;
+      /** Velocidade deste computador na separação (aiSpeed.js): mede na primeira vez, uns 10 a 60 s. */
+      separationSpeed?: () => Promise<import('./separationTime').ComputerSpeed>;
+      /** Antes de criar o VS: disco livre e memória para o modo escolhido (separationCheck.js). */
+      separationCheck?: (mode: string, durationSec: number) => Promise<import('./appErrorReport').SeparationCheck>;
+      /** Dados do computador que vão junto no relatório de erro. */
+      machineInfo?: () => Promise<import('./appErrorReport').MachineInfo>;
       /** Se a separação da bateria está pronta (modelo baixado e runtime instalado). */
       drumPiecesStatus?: () => Promise<{ ready: boolean; state: string; progress: number; error?: string | null }>;
       /** Abre o painel do macOS para baixar as vozes premium (Luciana Premium). */

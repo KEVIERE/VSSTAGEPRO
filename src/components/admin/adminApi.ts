@@ -113,6 +113,24 @@ export type UserPayment = {
 };
 
 export type FeatureUse = { feature: string; uses: number; users: number };
+
+/** Erro que o programa mandou do computador de um cliente (aba "Erros do programa"). */
+export type AppErrorRow = {
+  id: number;
+  created_at: string;
+  kind: string;
+  message: string;
+  detail: {
+    machine?: { platform?: string; arch?: string; os?: string; appVersion?: string; cpu?: string; threads?: number; ramGb?: number; freeRamGb?: number; freeDiskGb?: number | null };
+    quality?: string;
+    durationSec?: number;
+    fileType?: string;
+    fileMb?: number;
+    fellBackTo?: string;
+    [k: string]: unknown;
+  };
+  email: string | null;
+};
 export type SubscriberInsight = {
   userId: string;
   email: string;
@@ -584,6 +602,7 @@ export const adminApi = {
   promoSetActive: (code: string, active: boolean) => call<void>('admin_promo_set_active', { p_code: code, p_active: active }),
   promoDelete: (code: string) => call<void>('admin_promo_delete', { p_code: code }),
   featureUsage: (days: number) => call<FeatureUse[]>('admin_feature_usage', { p_days: days }),
+  appErrors: (days: number) => call<AppErrorRow[]>('admin_app_errors', { p_days: days }),
   audit: (limit = 150) => call<AuditEntry[]>('admin_audit_list', { p_limit: limit }),
   releases: (limit = 50) => call<AppRelease[]>('admin_releases_list', { p_limit: limit }),
   rollbackRelease: async (version: string, build: number, required: boolean) => {

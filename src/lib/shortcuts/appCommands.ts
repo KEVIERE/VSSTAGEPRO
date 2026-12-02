@@ -20,7 +20,9 @@ export function registerAppCommands(opts: {
   /** Música que a tecla mexe: a que toca, senão a selecionada, senão a do transporte. */
   const songNow = () => {
     const s = st();
-    const id = s.transport.isPlaying ? s.transport.currentSongId : (s.selectedSongId ?? s.transport.currentSongId);
+    // parado: a música que a timeline mostra (a selecionada, senão a primeira da lista). Antes caía na última que
+    // tocou, e o W e o Home mexiam no cursor de uma música que não estava na tela até dar Play e pausar.
+    const id = s.transport.isPlaying ? s.transport.currentSongId : (s.selectedSongId ?? s.playlist[0]?.songId ?? s.transport.currentSongId);
     return id ? s.songs.find((sg) => sg.id === id) : undefined;
   };
   const openSongId = () => { const s = st(); return s.selectedSongId ?? s.playlist[0]?.songId ?? null; };

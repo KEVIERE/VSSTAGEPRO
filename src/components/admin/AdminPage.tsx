@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, BarChart3, TrendingUp, FlaskConical, HandCoins, History, Loader2, Lock, LogOut, Mail, ShieldAlert, Tag, Users, GitBranch, MessageSquare, BookUser } from 'lucide-react';
+import { Activity, AlertTriangle, BarChart3, TrendingUp, FlaskConical, HandCoins, History, Loader2, Lock, LogOut, Mail, ShieldAlert, Tag, Users, GitBranch, MessageSquare, BookUser } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { clearLocalSession, supabase } from '@/lib/supabaseClient';
 import { friendlyError } from '@/lib/friendlyError';
@@ -10,6 +10,7 @@ import UsersTab from '@/components/admin/UsersTab';
 import ContactsTab from '@/components/admin/ContactsTab';
 import PromoTab from '@/components/admin/PromoTab';
 import UsageTab from '@/components/admin/UsageTab';
+import ErrorsTab from '@/components/admin/ErrorsTab';
 import AuditTab from '@/components/admin/AuditTab';
 import VersionsTab from '@/components/admin/VersionsTab';
 import StagingTab from '@/components/admin/StagingTab';
@@ -30,6 +31,7 @@ const TABS = [
   { id: 'promo', label: 'Códigos promocionais', icon: Tag },
   { id: 'affiliates', label: 'Afiliados', icon: HandCoins },
   { id: 'usage', label: 'Funções mais usadas', icon: Activity },
+  { id: 'errors', label: 'Erros do programa', icon: AlertTriangle },
   { id: 'versions', label: 'Versões', icon: GitBranch },
   { id: 'staging', label: 'Teste interno', icon: FlaskConical },
   { id: 'audit', label: 'Histórico', icon: History },
@@ -209,6 +211,7 @@ export default function AdminPage() {
           {tab === 'promo' && <PromoTab onOpenAffiliates={() => go('affiliates')} />}
           {tab === 'affiliates' && <AffiliatesTab onOpenPayouts={onOpenPayouts} />}
           {tab === 'usage' && <UsageTab />}
+          {tab === 'errors' && <ErrorsTab />}
           {tab === 'versions' && <VersionsTab />}
           {tab === 'staging' && <StagingTab />}
           {tab === 'audit' && <AuditTab />}

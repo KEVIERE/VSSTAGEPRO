@@ -22,6 +22,8 @@ import { LoudnessWindow, kWeightingNodes } from '@/lib/loudnessMeter';
 import { AntiClipInsert, antiClipActive, loadPeakLimiter } from '@/lib/antiClip';
 import { isUserInteracting } from '@/lib/interactionTracker';
 import { iniciarAudioDiag, registrarDiag } from '@/lib/audioDiag';
+import { AudioClockWatch, WATCH_MS } from '@/lib/audioClockWatch';
+import { reportAppError, secondsSinceAiJob } from '@/lib/appErrorReport';
 import { MAESTRO_IA_TRACK_ID } from '@/lib/narrations';
 import { canRestampSignature, clipsToAttachLive } from '@/lib/liveAttach';
 import { placeRemountOnGrid, quietSwapFrame } from '@/lib/clickRemount';
@@ -834,6 +836,7 @@ class AudioEngine {
       born.onstatechange = () => {
         if (born === this.ctx && born.state === 'suspended' && this.isPlaying) void born.resume().catch(() => { /* tenta no próximo Play */ });
       };
+      this.watchClock();
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = faderToGain(useStore.getState().masterVolume);
       // Limiter de segurança no bus master: protege o show de estourar/distorcer, sem alterar o volume percebido.
@@ -866,6 +869,45 @@ class AudioEngine {
       }
     }
     return this.ctx;
+  }
+
+  private clockWatch = new AudioClockWatch();
+  private clockReported = false;
+  private clockTimer: ReturnType<typeof setInterval> | null = null;
+  /** Largadas esperando o contexto acordar (com o serviço travado essa espera não termina sozinha). */
+  private waking = 0;
+
+  private async wake(ctx: AudioContext): Promise<void> {
+    if (ctx.state !== 'suspended') return;
+    this.waking++;
+    try {
+      // o pedido se perde se o serviço cair no meio: repete até o contexto andar
+      for (let i = 0; i < 60 && ctx === this.ctx && ctx.state === 'suspended'; i++) {
+        await Promise.race([ctx.resume().catch(() => {}), new Promise((r) => setTimeout(r, WATCH_MS))]);
+      }
+    } finally { this.waking--; }
+  }
+
+  private watchClock() {
+    const restart = window.vsDesktop?.restartAudioService;
+    if (this.clockTimer || !restart) return;
+    this.clockTimer = setInterval(() => {
+      const ctx = this.ctx;
+      if (!ctx || ctx.state === 'closed') return;
+      // O motor nunca pausa o contexto de propósito: ligado ("running"), o relógio anda mesmo sem tocar. Conferir
+      // também parado conserta o serviço travado pela criação do VS com IA (Mac Intel no limite) antes do Play,
+      // em vez de o primeiro Play sair mudo.
+      const wanted = this.isPlaying || this.waking > 0 || ctx.state === 'running';
+      if (!this.clockWatch.tick(wanted, ctx.currentTime, performance.now())) return;
+      console.warn('[audioEngine] relógio do som parado: reiniciando o serviço de som');
+      registrarDiag({ tipo: 'som-travado' });
+      // uma vez por abertura do programa: o admin vê em quais computadores o som trava
+      if (!this.clockReported) {
+        this.clockReported = true;
+        reportAppError('som_travado', 'O relógio do som parou e o serviço de som foi reiniciado.', { playing: this.isPlaying, secondsSinceAi: secondsSinceAiJob() });
+      }
+      void restart().catch(() => { /* tenta de novo na próxima verificação */ });
+    }, WATCH_MS);
   }
 
   isStableMode(): boolean {
@@ -931,7 +973,7 @@ class AudioEngine {
 
   async prewarm(): Promise<void> {
     const ctx = this.getContext();
-    if (ctx.state === 'suspended') await ctx.resume();
+    await this.wake(ctx);
     await this.ensureWorklet();
   }
 
@@ -1941,7 +1983,7 @@ class AudioEngine {
     if (useBundle && bundle?.disk) this.diskSongs.add(songId);
     const myGen = ++this.playGeneration;
     const ctx = this.getContext();
-    if (ctx.state === 'suspended') await ctx.resume();
+    await this.wake(ctx);
     await this.ensureWorklet();
     if (myGen !== this.playGeneration) return;
     // O preparo foi descartado nessa espera (reprodutor com erro, edição): os nós dele já pararam.

@@ -22,6 +22,13 @@ class Roformer:
     def __init__(self, body, device="cpu", dtype=torch.float32, slab=8):
         self.dev, self.dt, self.slab = device, dtype, slab
         self.p = {k: v.to(device, dtype) for k, v in body.items()}
+        # q e k com cada par da rotação em metades (primeiro os pares, depois os ímpares): o produto q.k é o
+        # mesmo e a rotação sai com menos cópias
+        order = torch.cat([torch.arange(0, 64, 2), torch.arange(1, 64, 2)])
+        order = torch.cat([h * 64 + order for h in range(8)]).to(device)
+        for k in [k for k in self.p if k.endswith("to_qkv.weight")]:
+            q, key, v = self.p[k].chunk(3, 0)
+            self.p[k] = torch.cat([q[order], key[order], v], 0).contiguous()
         self.depth = 1 + max(int(k.split(".")[1]) for k in body if k.startswith("layers."))
         self.head = []
         self.win = torch.hann_window(N_FFT)
@@ -46,7 +53,7 @@ class Roformer:
 
     def rot(self, n):
         if n not in self._rot:
-            a = torch.outer(torch.arange(n).float(), self.freqs).repeat_interleave(2, -1)
+            a = torch.outer(torch.arange(n).float(), self.freqs)
             self._rot[n] = (a.cos().to(self.dev, self.dt), a.sin().to(self.dev, self.dt))
         return self._rot[n]
 
@@ -54,17 +61,15 @@ class Roformer:
         p = self.p
         x = self.rms(x, p[k + ".norm.gamma"])
         b, n, _ = x.shape
-        q, kk, v = F.linear(x, p[k + ".to_qkv.weight"]).view(b, n, 3, 8, 64).permute(2, 0, 3, 1, 4)
+        y = F.linear(x, p[k + ".to_qkv.weight"]).view(b, n, 24, 64).transpose(1, 2)
         c, s = self.rot(n)
-
-        def r(t):
-            h = torch.stack((-t[..., 1::2], t[..., 0::2]), -1).flatten(-2)
-            return t * c + h * s
-
-        o = F.scaled_dot_product_attention(r(q), r(kk), v)
+        # q e k giram juntos
+        one, two = y[:, :16, :, :32], y[:, :16, :, 32:]
+        qk = torch.cat((one * c - two * s, two * c + one * s), -1)
+        o = F.scaled_dot_product_attention(qk[:, :8], qk[:, 8:], y[:, 16:])
         g = F.linear(x, p[k + ".to_gates.weight"], p[k + ".to_gates.bias"]).sigmoid()
-        o = o * g.permute(0, 2, 1)[..., None]
-        return F.linear(o.transpose(1, 2).reshape(b, n, 512), p[k + ".to_out.0.weight"])
+        o = o.transpose(1, 2) * g[..., None]
+        return F.linear(o.reshape(b, n, 512), p[k + ".to_out.0.weight"])
 
     def ff(self, x, k):
         p = self.p

@@ -143,7 +143,11 @@ contextBridge.exposeInMainWorld('vsDesktop', {
   // uma por este endereço e avisa quando terminou, para a pasta temporária sair.
   stemFileUrl: (token, name) => `vsstage://stems/${encodeURIComponent(String(token))}/${encodeURIComponent(String(name))}.wav`,
   stemFilesRelease: call('stemFilesRelease'),
+  restartAudioService: call('restartAudioService'),
   advancedSeparationStatus: call('advancedSeparationStatus'),
+  separationSpeed: call('separationSpeed'),
+  separationCheck: call('separationCheck'),
+  machineInfo: call('machineInfo'),
   drumPiecesStatus: call('drumPiecesStatus'),
   openVoiceSettings: call('openVoiceSettings'),
   licenseCacheLoad: call('licenseCacheLoad'),

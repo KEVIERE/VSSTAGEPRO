@@ -50,6 +50,7 @@
       "stemAdvanced.py",
       "roformer.py",
       "crowdNet.py",
+      "speedTest.py",
       "roformerMlx.py",
       "aiDevice.py",
       "maestro-voice-model-cpu.json",
@@ -63,6 +64,7 @@
       "stemAdvanced.py",
       "roformer.py",
       "crowdNet.py",
+      "speedTest.py",
       "roformerMlx.py",
       "aiDevice.py",
       "maestroVoiceCpu.py"

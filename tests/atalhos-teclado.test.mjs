@@ -511,3 +511,16 @@ test('Alt + rodinha no volume não manda o foco para o menu do Windows', () => {
   assert.match(src, /ev\.key !== 'Alt'[\s\S]{0,80}preventDefault/);
   assert.match(src, /\$\{ALT_NAME\} \+ rodinha/);
 });
+
+test('W e Home, parados, voltam o cursor da música que a timeline mostra (sem precisar dar Play antes)', async () => {
+  const fsx = await import('node:fs');
+  const ler = (p) => fsx.readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
+  // a timeline mostra a selecionada, senão a primeira da lista; o W e o cursor têm de usar a mesma
+  assert.match(ler('src/lib/shortcuts/appCommands.ts'), /s\.selectedSongId \?\? s\.playlist\[0\]\?\.songId \?\? s\.transport\.currentSongId/);
+  assert.match(ler('src/store.ts'), /setCurrentTime: \(time\) => set\(\(s\) => \(\{ transport: \{ \.\.\.s\.transport, currentTime: time, \.\.\.\(s\.transport\.isPlaying \? \{\} : \{ cursorSongId: s\.selectedSongId \?\? s\.playlist\[0\]\?\.songId \?\? null \}\)/);
+  const { cursorFor } = await import('../src/lib/playFlow.ts');
+  // tocou a B, parou; nada selecionado e a timeline mostra a A (primeira da lista): o W vale para a A
+  assert.equal(cursorFor({ currentTime: 0, currentSongId: 'B', cursorSongId: 'A' }, 'A'), 0);
+  // o defeito: com o cursor sem dono, ele ficava com a B e a A não voltava
+  assert.equal(cursorFor({ currentTime: 0, currentSongId: 'B', cursorSongId: null }, 'A'), null);
+});

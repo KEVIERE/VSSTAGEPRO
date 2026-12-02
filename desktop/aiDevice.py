@@ -54,6 +54,17 @@ def _write_state(key, value):
         pass
 
 
+def _begin_test(key, known):
+    """Marca antes de testar: se o teste derrubar tudo, não fica tentando para sempre. Interrompido (a pessoa criou um
+    VS ou fechou o programa no meio), ainda tenta outras duas vezes."""
+    tries = int(known[8:]) if isinstance(known, str) and known.startswith("testando") else 0
+    if tries >= 3:
+        _write_state(key, "cpu")
+        return False
+    _write_state(key, f"testando{tries + 1}")
+    return True
+
+
 def pick(probe=True):
     """'mps', 'cuda' ou 'cpu'."""
     forced = os.environ.get(FORCE_ENV)
@@ -68,14 +79,14 @@ def pick(probe=True):
         return "cpu"
     if platform.machine() == "arm64":
         return "mps"
-    key = f"mps-intel|{platform.mac_ver()[0]}|{torch.__version__}"
+    key = f"mps-intel2|{platform.mac_ver()[0]}|{torch.__version__}"
     known = _read_state(key)
     if known in ("mps", "cpu"):
         return known
     if not probe or not _state_path():
         return "cpu"
-    # marca antes: se o teste derrubar tudo, a próxima vez já vai pelo processador
-    _write_state(key, "cpu")
+    if not _begin_test(key, known):
+        return "cpu"
     result = "cpu"
     try:
         done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], capture_output=True, timeout=180,
@@ -86,6 +97,83 @@ def pick(probe=True):
         result = "cpu"
     _write_state(key, result)
     return result
+
+
+def pick_advanced(probe=True):
+    """Onde roda o modelo do Avançado: (dispositivo, bits). É outro modelo: a placa que serve para o Demucs pode
+    não servir para ele, e o contrário também. Em Mac Intel com placa, um teste próprio decide entre a placa em 16
+    ou 32 bits e o processador, e a resposta fica guardada."""
+    forced = os.environ.get(FORCE_ENV)
+    if forced:
+        return (forced, 32 if forced == "cpu" else 16)
+    import torch
+
+    if torch.cuda.is_available():
+        return ("cuda", 16)
+    mps = getattr(torch.backends, "mps", None)
+    if sys.platform != "darwin" or not mps or not mps.is_available():
+        return ("cpu", 32)
+    if platform.machine() == "arm64":
+        return ("mps", 16)
+    key = f"avancado-intel|{platform.mac_ver()[0]}|{torch.__version__}"
+    choices = {"mps16": ("mps", 16), "mps32": ("mps", 32), "cpu": ("cpu", 32)}
+    known = _read_state(key)
+    if known in choices:
+        return choices[known]
+    if not probe or not _state_path():
+        return ("cpu", 32)
+    if not _begin_test(key, known):
+        return ("cpu", 32)
+    result = "cpu"
+    try:
+        done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "--avancado"], capture_output=True, timeout=240,
+                              env={**os.environ, "PYTORCH_ENABLE_MPS_FALLBACK": "1"})
+        for name in ("mps16", "mps32"):
+            if done.returncode == 0 and f"VS_AVANCADO_EM {name}".encode() in done.stdout:
+                result = name
+    except Exception:  # noqa: BLE001
+        result = "cpu"
+    _write_state(key, result)
+    return choices[result]
+
+
+def _advanced_test():
+    """O corpo do modelo Avançado (uma camada de cada lado) no processador e na placa: mesma conta, e mais rápido?"""
+    import time
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import torch
+    from roformer import Roformer
+    from speedTest import random_body
+
+    tune_cpu()
+    torch.manual_seed(1)
+    body = random_body()
+    wave = torch.randn(2, 441000) * 0.1
+
+    def run(device, dtype):
+        net = Roformer(body, device, dtype, slab=8)
+        z = net.spec(wave)
+        fast, out = None, None
+        for _ in range(2):
+            t = time.time()
+            out = net.features(z).float().cpu()
+            t = time.time() - t
+            fast = t if fast is None else min(fast, t)
+        return out, fast
+
+    with torch.inference_mode():
+        ref, cpu = run("cpu", torch.float32)
+        best = ("cpu", 0.8 * cpu)
+        for name, dtype, limit in (("mps16", torch.float16, 2e-2), ("mps32", torch.float32, 1e-3)):
+            try:
+                got, took = run("mps", dtype)
+            except RuntimeError:
+                continue
+            err = float((got - ref).norm() / ref.norm())
+            if err == err and err < limit and took < best[1]:
+                best = (name, took)
+    print("VS_AVANCADO_EM " + best[0], flush=True)
 
 
 def _self_test():
@@ -117,4 +205,4 @@ def _self_test():
 
 
 if __name__ == "__main__":
-    _self_test()
+    _advanced_test() if "--avancado" in sys.argv else _self_test()

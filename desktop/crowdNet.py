@@ -48,7 +48,7 @@ class CrowdNet:
         """x: (2, n) a 44,1 kHz. Devolve a música sem a plateia, do mesmo tamanho."""
         n, seg, trim = x.shape[1], HOP * (FRAMES - 1), N_FFT // 2
         size = seg - 2 * trim
-        pad = size - n % size
+        pad = -n % size
         y = F.pad(x, (trim, trim + pad))
         out = torch.zeros(2, n + pad)
         for k, i in enumerate(range(0, n + pad, size)):

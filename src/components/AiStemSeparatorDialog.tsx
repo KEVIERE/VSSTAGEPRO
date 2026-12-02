@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -21,6 +21,9 @@ import {
   separateSongToVS,
   type StemSeparationProgress,
 } from '@/lib/stemSeparator';
+
+import type { SeparationCheck } from '@/lib/appErrorReport';
+import { computerLabel, estimateSeconds, heavyWarning, modeLabel, readHistory, recommendMode, rememberSeparation, slowAdvice, timeLabel, type ComputerSpeed } from '@/lib/separationTime';
 
 type Quality = 'playback' | 'padrao' | 'avancado';
 const QUALITY_KEY = 'vs-separacao-modo';
@@ -46,13 +49,53 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
   // modo Avançado: se este programa tem, e se o modelo já foi baixado
   const [advanced, setAdvanced] = useState<{ available: boolean; ready: boolean; bytes: number } | null>(null);
   const mode: Quality = quality === 'avancado' && !advanced?.available ? 'padrao' : quality;
+  // Quanto leva neste computador: a medida dele, a duração da música e o que já foi criado aqui
+  const [speed, setSpeed] = useState<ComputerSpeed | null>(null);
+  const [measuring, setMeasuring] = useState(false);
+  const [durationSec, setDurationSec] = useState(0);
+  const history = useMemo(() => (open ? readHistory() : {}), [open]);
+  // sem a duração lida, vale uma música de 4 min
+  const shownDuration = durationSec || 240;
+  // música longa demais para o Avançado sai no Padrão
+  const tooLong = durationSec > ADVANCED_MAX_SEC;
+  const secondsFor = (q: Quality) => estimateSeconds(q === 'avancado' && tooLong ? 'padrao' : q, shownDuration, speed, history);
+  const hasEstimate = (['playback', 'padrao', 'avancado'] as const).some((q) => secondsFor(q) !== null);
+  // o melhor modo para este computador e o aviso quando a escolha pesa demais para ele
+  const recommended = recommendMode(secondsFor, speed, !!advanced?.available);
+  const heavy = heavyWarning(mode, recommended, secondsFor, speed);
+  const advice = heavy ? null : slowAdvice(mode === 'avancado' && tooLong ? 'padrao' : mode, secondsFor(mode));
+  // Disco livre e memória para o modo escolhido (separationCheck.js): sem espaço não começa
+  const [check, setCheck] = useState<SeparationCheck | null>(null);
+  useEffect(() => {
+    setCheck(null);
+    const ask = window.vsDesktop?.separationCheck;
+    if (!open || !ask) return;
+    let alive = true;
+    void ask(mode === 'avancado' && tooLong ? 'padrao' : mode, durationSec).then((c) => { if (alive) setCheck(c); }).catch(() => {});
+    return () => { alive = false; };
+  }, [open, mode, durationSec, tooLong]);
   const setQuality = (q: Quality) => {
     setQualityState(q);
     try { localStorage.setItem(QUALITY_KEY, q); } catch { /* sem armazenamento: vale só agora */ }
   };
   useEffect(() => {
+    setDurationSec(0);
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const audio = new Audio();
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => { if (Number.isFinite(audio.duration)) setDurationSec(audio.duration); };
+    audio.src = url;
+    return () => { audio.onloadedmetadata = null; audio.removeAttribute('src'); URL.revokeObjectURL(url); };
+  }, [file]);
+  useEffect(() => {
     if (!open) return;
     let alive = true;
+    const ask = window.vsDesktop?.separationSpeed;
+    if (ask) {
+      setMeasuring(true);
+      void ask().then((s) => { if (alive) setSpeed(s); }).catch(() => {}).finally(() => { if (alive) setMeasuring(false); });
+    }
     void window.vsDesktop?.advancedSeparationStatus?.().then((s) => { if (alive) setAdvanced(s); }).catch(() => {});
     return () => { alive = false; };
   }, [open]);
@@ -123,9 +166,13 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
     if (!file) return;
     cancelRef.current = false;
     setCancelling(false);
-    setBusy(true);
     setError(null);
+    const now = await window.vsDesktop?.separationCheck?.(mode === 'avancado' && tooLong ? 'padrao' : mode, durationSec).catch(() => null);
+    if (now) setCheck(now);
+    if (now?.block) { setError(now.block); return; }
+    setBusy(true);
 
+    const startedAt = performance.now();
     try {
       // 1. Decodifica áudio original
       setProgress({
@@ -135,10 +182,10 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
       });
 
       const decoded = await decodeFile(file);
-      if (cancelRef.current) return;
+      if (cancelRef.current) throw new Error(SEPARATION_CANCELLED);
 
       // 2. Separa stems e cria o VS via Demucs v4
-      await separateSongToVS(
+      const made = await separateSongToVS(
         decoded.audioBuffer,
         file,
         {
@@ -150,7 +197,11 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
         (p) => { if (!cancelRef.current) setProgress(p); },
         () => cancelRef.current
       );
-      if (cancelRef.current) return;
+      if (cancelRef.current) { onClose(); return; }
+      // o tempo de verdade, para a próxima estimativa (não conta o Avançado que voltou ao Padrão nem a vez em que
+      // o motor ou o modelo ainda ia baixar)
+      const ready = hasEstimate && (mode !== 'avancado' || advanced?.ready);
+      if (made.mode === mode && ready) rememberSeparation(mode, (performance.now() - startedAt) / 1000, made.duration);
 
       // Finaliza e fecha modal
       closeTimer.current = window.setTimeout(() => {
@@ -167,7 +218,9 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
         return;
       }
       console.error('[AiStemSeparator] erro', err);
-      setError(err instanceof Error ? err.message : 'Falha ao processar o áudio.');
+      const why = err instanceof Error ? err.message : 'Falha ao processar o áudio.';
+      // separateSongToVS já mandou o erro do motor de IA para o painel de administração
+      setError(window.vsDesktop?.separateStemsLocal ? `${why}\n\nO erro foi enviado para o suporte do VS Stage, junto com os dados deste computador.` : why);
       setBusy(false);
       setCancelling(false);
     }
@@ -211,7 +264,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
           {error && (
             <div className="p-3 rounded-xl bg-logic-lcd-red/15 border border-logic-lcd-red/40 text-xs text-logic-lcd-red flex items-center gap-2">
               <AlertTriangle size={15} className="shrink-0" />
-              <span>{error}</span>
+              <span className="whitespace-pre-line">{error}</span>
             </div>
           )}
 
@@ -306,6 +359,9 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                       }`}
                     >
                       <span className="flex flex-col items-start gap-0.5">
+                        {recommended === id && !off && (
+                          <span className="mb-0.5 px-1.5 py-px rounded text-[9px] font-bold uppercase tracking-wider bg-logic-lcd-amber/20 text-logic-lcd-amber">Recomendado</span>
+                        )}
                         <span className="flex items-center gap-2 text-xs font-bold text-white">
                           <span className={`w-2 h-2 rounded-full ${on ? 'bg-logic-lcd-green shadow-[0_0_6px_currentColor] text-logic-lcd-green' : 'bg-white/20'}`} />
                           {title}
@@ -313,6 +369,9 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                         <span className={`text-[10px] font-bold ${on ? 'text-logic-lcd-green' : 'text-logic-text-dim'}`}>{tag}</span>
                       </span>
                       <span className="text-[10px] leading-snug text-logic-text-dim">{off ? 'Não disponível nesta versão do programa.' : text}</span>
+                      {!off && (secondsFor(id) !== null ? (
+                        <span className={`mt-auto pt-1 text-[10px] font-bold tabular-nums ${slowAdvice(id, secondsFor(id)) ? 'text-logic-lcd-amber' : 'text-white'}`}>{timeLabel(secondsFor(id)!)}</span>
+                      ) : measuring ? <span className="mt-auto pt-1 text-[10px] text-logic-text-dim">medindo este computador...</span> : null)}
                     </button>
                   );
                 })}
@@ -323,6 +382,33 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
                   {!advanced.ready && ` Na primeira vez baixa ${Math.round(advanced.bytes / 1e6)} MB, uma vez só.`}
                   {' '}Modelos: MVSep Mega 53 (ZFTurbo, licença MIT) e UVR Crowd (Aufr33, Ultimate Vocal Remover).
                 </p>
+              )}
+
+              {hasEstimate && (
+                <p className="text-[10px] leading-relaxed text-logic-text-dim -mt-1">
+                  Tempo estimado para este computador{computerLabel(speed) ? ` (${computerLabel(speed)})` : ''}{durationSec ? '' : ', numa música de 4 min'}.
+                  {tooLong && mode === 'avancado' && ' Esta música passa de 15 minutos e sai no Padrão.'}
+                  {advice && <span className="text-logic-lcd-amber"> {advice}</span>}
+                </p>
+              )}
+
+              {heavy && recommended && (
+                <div className="flex items-start gap-2 p-2.5 rounded-lg border text-[11px] leading-relaxed -mt-1 bg-logic-lcd-amber/10 border-logic-lcd-amber/40 text-logic-lcd-amber">
+                  <AlertTriangle size={14} className="shrink-0 mt-px" />
+                  <span className="flex-1">
+                    {heavy}
+                    <button type="button" onClick={() => setQuality(recommended)} className="block mt-1.5 px-2.5 h-7 rounded-md border border-logic-lcd-amber/60 font-bold hover:bg-logic-lcd-amber/15 transition">
+                      Usar o {modeLabel(recommended)}
+                    </button>
+                  </span>
+                </div>
+              )}
+
+              {check && (check.block || (!heavy && check.warnings.length > 0)) && (
+                <div className={`flex items-start gap-2 p-2.5 rounded-lg border text-[11px] leading-relaxed -mt-1 ${check.block ? 'bg-logic-lcd-red/10 border-logic-lcd-red/40 text-logic-lcd-red' : 'bg-logic-lcd-amber/10 border-logic-lcd-amber/40 text-logic-lcd-amber'}`}>
+                  <AlertTriangle size={14} className="shrink-0 mt-px" />
+                  <span>{[check.block, ...(heavy ? [] : check.warnings)].filter(Boolean).join(' ')}</span>
+                </div>
               )}
 
               {/* Opções de Click e Compasso */}
@@ -439,7 +525,7 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
           <button
             type="button"
             onClick={handleStartSeparation}
-            disabled={!file || busy}
+            disabled={!file || busy || !!check?.block}
             className="px-5 py-2.5 rounded-xl btn-neon-green text-black font-extrabold text-xs flex items-center gap-2 shadow-lg hover:scale-[1.02] transition disabled:opacity-40 disabled:pointer-events-none"
           >
             {busy ? (

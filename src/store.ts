@@ -1407,7 +1407,8 @@ export const useStore = create<Store>()(
       })),
       setBpm: (bpm) => set((s) => ({ transport: { ...s.transport, bpm } })),
       // parado, o cursor é sempre o da música selecionada; tocando, o motor é quem manda nele
-      setCurrentTime: (time) => set((s) => ({ transport: { ...s.transport, currentTime: time, ...(s.transport.isPlaying ? {} : { cursorSongId: s.selectedSongId }) } })),
+      // parado, o cursor é da música que a timeline mostra: a selecionada, senão a primeira da lista
+      setCurrentTime: (time) => set((s) => ({ transport: { ...s.transport, currentTime: time, ...(s.transport.isPlaying ? {} : { cursorSongId: s.selectedSongId ?? s.playlist[0]?.songId ?? null }) } })),
       setSongProgress: (progress) => set((s) => ({ transport: { ...s.transport, songProgress: progress } })),
       setNextSongCountdown: (seconds) => set((s) => ({ transport: { ...s.transport, nextSongCountdown: seconds } })),
       setPlaybackTick: (time, progress, countdown) => set((s) => ({

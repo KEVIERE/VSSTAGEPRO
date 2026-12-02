@@ -51,6 +51,11 @@ elif [ "$ARCH" = "win-x64" ]; then
   WIN=1
   TAR_ARCH="x86_64-pc-windows-msvc"
   RUN=()
+  # No Windows o PyTorch 2.2.2 roda sem a vetorização do processador (SLEEF), que entrou na 2.4.1: a
+  # separação num i5 sem placa ficava muito mais lenta que no Linux com o mesmo processador. O Mac Intel
+  # continua na 2.2.2 (é a última com pacote para ele); a 2.4.1 ainda aceita o NumPy 1.26.
+  TORCH_VERSION="2.4.1"
+  TORCHAUDIO_VERSION="2.4.1"
 else
   TAR_ARCH="x86_64-apple-darwin"
   EXPECTED_MACHO="x86_64"

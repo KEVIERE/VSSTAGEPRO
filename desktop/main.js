@@ -68,6 +68,8 @@ const lyricsReader = lazyModule(LYRICS, (m) => { if (showPlaying) m.setPlaying(t
 const structureReader = lazyModule(STRUCTURE);
 const stems = lazyModule(STEMS);
 const advancedModel = lazyModule('./advancedModel');
+const SPEED = './aiSpeed';
+const aiSpeed = lazyModule(SPEED);
 const drums = lazyModule(DRUMS);
 
 /** Número da placa pronto antes de abrir a conferência guardada (a chave dela sai dele). */
@@ -401,10 +403,17 @@ function fromDirector(event) {
   return win && event.sender === win.webContents;
 }
 
+/** Pedidos que ocupam o computador com IA. */
+const HEAVY = new Set(['separateStemsLocal', 'separateDrumPieces', 'structureAnalyze', 'lyricsTranscribe', 'maestroClonePrepare', 'maestroSpeak', 'maestroCountPackEnsure', 'maestroPinPhrase']);
+let heavyJobs = 0;
 function handle(name, fn) {
   ipcMain.handle(`local:${name}`, async (event, ...args) => {
     if (!fromDirector(event)) throw new Error('not_allowed');
-    return fn(...args);
+    if (!HEAVY.has(name)) return fn(...args);
+    // a medição do computador não roda junto com outra IA: sairia lenta e ficaria guardada
+    ifLoaded(SPEED)?.stop();
+    heavyJobs++;
+    try { return await fn(...args); } finally { heavyJobs--; }
   });
 }
 
@@ -538,6 +547,7 @@ handle('maestroPackFile', (payload) => packs().file(payload));
 let showSleepBlock = null;
 handle('maestroVoicePlaying', (playing) => {
   showPlaying = !!playing;
+  if (playing) ifLoaded(SPEED)?.stop();
   ifLoaded(DOWNLOAD)?.setPaused(!!playing);
   ifLoaded(PACKS)?.setPaused(!!playing);
   const maestroQwen = ifLoaded(QWEN);
@@ -705,8 +715,27 @@ handle('separateDrumPieces', async (drumsWav, opts) => {
     : await mod.separateDrumPieces(input, onProgress);
   return separationReply(result, wantFiles, false);
 });
+// Serviço de som travado (o relógio do som parou): derruba o processo dele, o Electron abre outro na hora e os
+// contextos de áudio da tela voltam sozinhos
+handle('restartAudioService', () => {
+  const service = app.getAppMetrics().find((m) => /^audio\.mojom/i.test(m.serviceName || ''));
+  if (!service) return false;
+  try { process.kill(service.pid, 'SIGKILL'); return true; } catch { return false; }
+});
 // Modo Avançado da separação: se o modelo já está neste computador e quanto ele pesa
 handle('advancedSeparationStatus', () => advancedModel().status());
+// Velocidade deste computador na separação: mede uma vez, com tudo parado, e guarda
+handle('separationSpeed', () => aiSpeed().speed(() => heavyJobs === 0 && !showPlaying));
+// Antes de criar o VS: disco livre e memória para o modo escolhido (separationCheck.js)
+handle('separationCheck', (mode, durationSec) => {
+  const model = mode === 'avancado' ? advancedModel().status() : null;
+  return require('./separationCheck').check(String(mode), Number(durationSec) || 0, {
+    appVersion: app.getVersion(),
+    modelBytes: model && !model.ready ? model.bytes : 0,
+  });
+});
+// Dados do computador para o relatório de erro da separação
+handle('machineInfo', () => require('./separationCheck').machine(app.getVersion()));
 handle('stemFilesRelease', (token) => releaseStemShare(String(token)));
 handle('drumPiecesStatus', () => drums().status());
 // abre o painel do macOS onde se baixam as vozes premium (Luciana Premium) — grátis e local
@@ -952,6 +981,7 @@ app.on('before-quit', (event) => {
   // ocupando gigabytes de memória.
   ifLoaded(STEMS)?.cancelStemSeparation();
   ifLoaded(DRUMS)?.stop();
+  ifLoaded(SPEED)?.stop();
   // faixas separadas que a tela não chegou a ler (aqui de uma vez: o programa vai fechar)
   for (const [token, share] of [...stemShares]) {
     stemShares.delete(token);

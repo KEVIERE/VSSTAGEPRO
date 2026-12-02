@@ -17,6 +17,7 @@ import { useStore } from '@/store';
 import type { AudioClip, Song } from '@/types';
 import { generateMarkers, decodeBlob } from '@/lib/audioDecoder';
 import type { StemFilesReply } from '@/lib/localNetwork';
+import { markAiJobEnd, reportAppError } from '@/lib/appErrorReport';
 
 /** Só tenta o mapa de novo na bateria se a primeira leitura terminou antes disto. */
 const MAP_RETRY_LIMIT_MS = 120_000;
@@ -181,6 +182,8 @@ export interface StemResult {
   bpm: number;
   duration: number;
   stemsCount: number;
+  /** O modo em que saiu de verdade (o Avançado pode ter voltado ao Padrão). */
+  mode: 'playback' | 'padrao' | 'avancado';
 }
 
 /**
@@ -251,6 +254,7 @@ export async function separateSongToVS(
       // as faixas voltam pelo disco (vsstage://stems). Sem isso, os bytes de sempre.
       const filePath = (window.vsDesktop as { pathForFile?: (f: File) => string }).pathForFile?.(file) || '';
       const useFiles = stemFilesSupported();
+      const errorDetail = () => ({ durationSec: Math.round(duration), fileType: (file.name.split('.').pop() || '').toLowerCase().slice(0, 8), fileMb: Math.round(file.size / 2 ** 20), fromDisk: !!filePath });
       const tooLong = duration > ADVANCED_MAX_SEC;
       const advanced = options.quality === 'avancado' && useFiles && !tooLong;
       if (options.quality === 'avancado' && !advanced) advancedNotice = tooLong ? 'a música passa de 15 minutos' : 'este programa ainda não tem o modo Avançado';
@@ -262,6 +266,7 @@ export async function separateSongToVS(
       ).catch((err) => {
         // Cancelado no meio da IA: não é erro de verdade, só encerra sem criar o VS.
         if (stopped() || /separation_cancelled/.test(String((err as Error)?.message ?? err))) throw new Error(SEPARATION_CANCELLED);
+        reportAppError('separacao', String((err as Error)?.message ?? err), { ...errorDetail(), quality: quality ?? 'padrao' });
         throw err;
       });
       if (stopped() && isStemFilesReply(reply)) void window.vsDesktop.stemFilesRelease?.(reply.stemFiles.token).catch(() => false);
@@ -276,7 +281,10 @@ export async function separateSongToVS(
         const how = (reply as { advanced?: unknown }).advanced;
         advancedDone = how === 'ok';
         if (advancedDone) for (const [name, raw] of Object.entries(rawStems)) { if (name.startsWith('x_') && raw) extraBlobs[name.slice(2)] = raw; }
-        else advancedNotice = typeof how === 'string' && how ? how : 'a separação avançada não terminou';
+        else {
+          advancedNotice = typeof how === 'string' && how ? how : 'a separação avançada não terminou';
+          reportAppError('separacao_avancado', advancedNotice, { ...errorDetail(), quality: 'avancado', fellBackTo: 'padrao' });
+        }
       }
       const asWav = (raw: ArrayBuffer | Blob) => (raw instanceof Blob ? raw : new Blob([raw], { type: 'audio/wav' }));
       onProgress?.({
@@ -313,6 +321,7 @@ export async function separateSongToVS(
       pianoBuffer = playback ? null : p;
     } finally {
       unbind?.();
+      markAiJobEnd();
     }
   } else {
     throw new Error('A separação por Inteligência Artificial é exclusiva do aplicativo oficial do VS Stage para Mac.');
@@ -633,5 +642,6 @@ export async function separateSongToVS(
     bpm,
     duration,
     stemsCount: stemConfigs.length + (clickBuffer ? 1 : 0),
+    mode: advancedDone ? 'avancado' : playback ? 'playback' : 'padrao',
   };
 }
