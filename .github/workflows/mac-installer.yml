@@ -605,7 +605,7 @@ jobs:
           [ -f "$R/app.asar" ] || { echo "::error::falta o app.asar"; exit 1; }
           [ -d "$R/web" ] || { echo "::error::falta o site embutido (web)"; exit 1; }
           [ -f "$R/ai-engine/python/python.exe" ] || { echo "::error::falta o motor de IA (python.exe)"; exit 1; }
-          ls "$R/ai-engine/python/Lib/site-packages" | grep -q '^torch-2\.2\.2\.dist-info$' || { echo "::error::o motor de IA não tem o PyTorch 2.2.2"; exit 1; }
+          ls "$R/ai-engine/python/Lib/site-packages" | grep -q '^torch-2\.4\.1\.dist-info$' || { echo "::error::o motor de IA não tem o PyTorch 2.4.1"; exit 1; }
           ls "$R/ai-engine/python/Lib/site-packages" | grep -q '^numpy-1\.26\.4\.dist-info$' || { echo "::error::o motor de IA não tem o NumPy 1.26.4"; exit 1; }
           [ -s "$R/ai-engine/torch-cache/hub/checkpoints/5c90dfd2-34c22ccb.th" ] || { echo "::error::o modelo htdemucs_6s não está embutido"; exit 1; }
           [ -f "$R/app.asar.unpacked/drumPieceSeparator.py" ] || { echo "::error::falta o separador da bateria"; exit 1; }
