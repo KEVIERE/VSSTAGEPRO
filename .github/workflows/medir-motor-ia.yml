@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 90
@@ -57,7 +57,7 @@ jobs:
           $V -m pip install --quiet demucs-onnx==0.3.4 psutil
           $V -m pip uninstall --quiet -y onnxruntime
           $V -m pip install --quiet onnxruntime-openvino openvino
-          $V scripts/medir-motor-ia.py onnx teste/teste.wav openvino 2>&1 | grep MEDIDA | tee -a medidas.txt || true
+          $V scripts/medir-motor-ia.py onnx teste/teste.wav openvino 2>&1 | grep -a MEDIDA | tee -a medidas.txt || true
       - name: ONNX Runtime + DirectML (Windows)
         continue-on-error: true
         if: runner.os == 'Windows'
@@ -66,7 +66,7 @@ jobs:
           $V -m pip install --quiet demucs-onnx==0.3.4 psutil
           $V -m pip uninstall --quiet -y onnxruntime
           $V -m pip install --quiet onnxruntime-directml
-          $V scripts/medir-motor-ia.py onnx teste/teste.wav dml 2>&1 | grep MEDIDA | tee -a medidas.txt || true
+          $V scripts/medir-motor-ia.py onnx teste/teste.wav dml 2>&1 | grep -a MEDIDA | tee -a medidas.txt || true
       - name: Resumo
         if: always()
         run: |
