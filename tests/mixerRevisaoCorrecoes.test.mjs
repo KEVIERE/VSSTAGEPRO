@@ -327,3 +327,13 @@ test('timeline: a coluna das faixas não fica presa rolada por código no modo d
   const tl = readFileSync(new URL('../src/components/TimelinePanel.tsx', import.meta.url), 'utf8');
   assert.match(tl, /ref=\{trackHeadersRef\}[\s\S]{0,600}onScroll=\{FOLLOW_SCROLL_CSS \? \(e\) => \{ if \(e\.currentTarget\.scrollTop !== 0\) e\.currentTarget\.scrollTop = 0; \} : undefined\}/);
 });
+
+test('fadeIn não mexe no transform: a janela da contagem não abre fora do lugar e pula (dono, 04/12)', () => {
+  const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+  const kf = css.slice(css.indexOf('@keyframes fadeIn {'), css.indexOf('}', css.indexOf('to {', css.indexOf('@keyframes fadeIn {'))) + 1);
+  assert.doesNotMatch(kf, /transform/);
+  assert.match(kf, /from \{ opacity: 0; translate: 0 -4px; \}/);
+  const dlg = readFileSync(new URL('../src/components/CountInDialog.tsx', import.meta.url), 'utf8');
+  assert.match(dlg, /animate-\[fadeIn_120ms_ease-out\]/);
+  assert.match(dlg, /transform: `translateX\(-50%\) scale\(\$\{fit\.scale\}\)`/);
+});
