@@ -19,20 +19,55 @@ export interface RouteInput {
    * diretas (1, 2, 3...) voltam para o Master; senão uma Guia na "Saída 1" tocava só no L.
    */
   interfaceMissing: boolean;
+  /**
+   * MASTER por canal ligado: com saída própria, o canal sai nela e também no Master. Sem saída
+   * própria (LR mágico, placa fora do ar, saída que a placa não tem) a rota já é o Master: não
+   * duplica. O timecode nunca vai ao Master.
+   */
+  alsoMaster?: boolean;
 }
 
 export interface Route {
   /** Saída física (1 em diante) ou 0 quando vai para o Master ou para lugar nenhum. */
   physical: number;
+  /**
+   * Chave da ligação no motor: 'master', 'none', 'out-N' (mono) ou 'pair-N' (estéreo). Com o
+   * MASTER por canal ligado, a saída própria ganha ALSO_MASTER_SUFFIX ('out-5+m', 'pair-3+m'): a
+   * chave muda quando o MASTER liga ou desliga, e o motor refaz a ligação.
+   */
   key: string;
 }
+
+/** Fim da chave da rota quando o canal também vai ao Master (MASTER por canal). */
+export const ALSO_MASTER_SUFFIX = '+m';
 
 export function resolveRoute(r: RouteInput): Route {
   const fits = r.out > 0 && r.out + (r.stereo && !r.timecode ? 1 : 0) <= r.outputCount;
   // sem a placa, o timecode fica mudo: o chiado do LTC não pode sair no alto-falante do Mac
   const physical = fits && !r.interfaceMissing && (r.timecode || !r.magic) ? r.out : 0;
-  if (physical) return { physical, key: `${r.stereo && !r.timecode ? 'pair' : 'out'}-${physical}` };
+  if (physical) {
+    const also = r.alsoMaster && !r.timecode ? ALSO_MASTER_SUFFIX : '';
+    return { physical, key: `${r.stereo && !r.timecode ? 'pair' : 'out'}-${physical}${also}` };
+  }
   return { physical: 0, key: r.timecode || r.off ? 'none' : 'master' };
+}
+
+/** A rota (chave do motor) sai na saída própria e também no Master? */
+export function routeAlsoMaster(key: string | null | undefined): boolean {
+  return !!key && key.endsWith(ALSO_MASTER_SUFFIX);
+}
+
+/**
+ * A ligação física da rota, sem o "+m" do MASTER por canal ('out-5+m' e 'out-5' dão 'out-5'). Se
+ * só o "+m" mudou, o motor não refaz a ligação: só sobe ou desce o envio ao Master em rampa.
+ */
+export function routeBase(key: string): string {
+  return routeAlsoMaster(key) ? key.slice(0, -ALSO_MASTER_SUFFIX.length) : key;
+}
+
+/** A rota sai numa saída própria da placa (mono 'out-N' ou par 'pair-N')? */
+export function isDirectRoute(key: string | null | undefined): boolean {
+  return !!key && (key.startsWith('out-') || key.startsWith('pair-'));
 }
 
 export interface MasterOutput {

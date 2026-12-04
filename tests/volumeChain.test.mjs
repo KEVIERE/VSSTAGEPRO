@@ -88,7 +88,10 @@ test('motor (por nome): o ganho do clipe entra antes do canal da pasta, do níve
   assert.match(route, /ch\.analyser\.connect\(this\.masterGain\)/, 'Master');
   assert.match(route, /splitter\.connect\(this\.outputMerger, 0, physical - 1\)/, 'par estéreo: L');
   assert.match(route, /splitter\.connect\(this\.outputMerger, 1, physical\)/, 'par estéreo: R');
-  assert.match(route, /ch\.analyser\.connect\(this\.outputMerger, 0, physical - 1\)/, 'saída mono: o Web Audio soma 0,5·(L+R)');
+  // a saída própria sai do analisador pelo ramo directOut (o geral do Master desligado fica nele)
+  assert.match(route, /ch\.analyser\.connect\(directOut\);/, 'saída própria: depois do analisador, pelo directOut');
+  assert.match(route, /directOut\.connect\(splitter\);/, 'par estéreo: o ramo antes do divisor');
+  assert.match(route, /directOut\.connect\(this\.outputMerger, 0, physical - 1\)/, 'saída mono: o Web Audio soma 0,5·(L+R)');
 
   // mudança com a música tocando (Aplicar, Desfazer): o motor refaz o ganho do clipe com rampa
   const update = method(engineSrc, '  updateClipParams(');

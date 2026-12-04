@@ -20,7 +20,8 @@ import { isFixedLevelTrack, songLevelGain } from '@/lib/songLevel';
 import { entryPoint, hasSliceParams, medleySlices, paramsAt, playableEnd, skipJumpAt, sliceParams } from '@/lib/medley';
 import { publishMeters, resetMeters } from '@/lib/meterBus';
 import { isTimecodeTrackId, masterSilenced, NO_OUTPUT, TIMECODE_TRACK_ID } from '@/lib/timecode';
-import { interfaceMissing, resolveMasterOutput, resolveRoute, type MasterOutput } from '@/lib/outputRoute';
+import { interfaceMissing, isDirectRoute, resolveMasterOutput, resolveRoute, routeAlsoMaster, routeBase, type MasterOutput } from '@/lib/outputRoute';
+import { trackAlsoMaster } from '@/lib/routeDisplay';
 import { TimecodePlayer } from '@/lib/timecodePlayer';
 import { LoudnessWindow, kWeightingNodes } from '@/lib/loudnessMeter';
 import { AntiClipInsert, antiClipActive, loadPeakLimiter } from '@/lib/antiClip';
@@ -48,6 +49,11 @@ const REDUCE_PIECE_FRAMES = 30000;
 const LEAD_WORKER_IDLE_MS = 30_000;
 const METER_FFT = 2048;
 export const MAGIC_SUM_GAIN = 0.5;
+/**
+ * Rampa da tecla liga/desliga do Master (segundos). A porta do Master para a placa e o geral dos
+ * canais com saída própria andam juntos, no mesmo tempo: sem estalo no PA e sem um lado chegar antes.
+ */
+export const MASTER_POWER_RAMP = 0.05;
 // Trecho lido do disco antes de largar. Os primeiros ~0,7 s seguram o Play (como antes); mais um
 // pedaço (DISK_CHUNK_FRAMES, ~1,4 s) é lido logo em seguida e entra junto se chegar dentro de
 // START_EXTRA_WAIT_MS. Só quando a primeira leitura voltou rápido (START_FAST_FIRST_MS).
@@ -439,6 +445,17 @@ interface ChannelNode {
   source: AudioBufferSourceNode | null;
   /** Separa L/R do canal quando ele sai num par estéreo da interface */
   splitter?: ChannelSplitterNode;
+  /**
+   * Ramo da saída própria: toda rota direta passa por ele, e ele leva o geral do Master desligado
+   * (o fader do Master vira o volume dos canais com saída própria). O geral fica sempre aqui, nunca
+   * no nível do canal: ligar o MASTER do canal não troca o geral de lugar e o som não salta.
+   */
+  directOut?: GainNode;
+  /**
+   * Envio ao Master do MASTER por canal (do analisador ao masterGain, fora do geral). Ligado o
+   * tempo todo na rota direta; a chave MASTER só sobe ou desce o ganho dele em rampa.
+   */
+  masterSend?: GainNode;
   /** Medidor estéreo: o sinal do canal separado em L e R, cada lado com o seu analisador */
   meterSplit: ChannelSplitterNode;
   meterL: AnalyserNode;
@@ -629,7 +646,17 @@ class AudioEngine {
   private partialTimer: number | null = null;
   private outputMerger: ChannelMergerNode | null = null;
   private masterSplitter: ChannelSplitterNode | null = null;
+  /** 'off' com o Master calado de verdade, senão 'canal|estéreo' (os medidores leem daqui). */
   private masterRouteKey: string | null = null;
+  /**
+   * Porta do Master para a placa: calar e religar o Master é uma rampa nela, sem cortar a ligação
+   * (sem estalo no PA). Nova a cada troca de placa, junto com o outputMerger.
+   */
+  private masterOutGate: GainNode | null = null;
+  /** Divide a porta em L e R quando o Master sai num par estéreo. */
+  private masterOutSplit: ChannelSplitterNode | null = null;
+  /** Saída em que a porta está ligada ('canal|estéreo'), mesmo com o Master calado. */
+  private masterWired: string | null = null;
   private masterMeterL: AnalyserNode | null = null;
   private masterMeterR: AnalyserNode | null = null;
   private outputCount = 2;
@@ -1971,6 +1998,9 @@ class AudioEngine {
     this.outputMerger = null;
     this.masterSplitter = null;
     this.masterRouteKey = null;
+    this.masterOutGate = null;
+    this.masterOutSplit = null;
+    this.masterWired = null;
     this.workletReady = null;
     this.workletLoaded = false;
     // nós por faixa morrem com o contexto antigo; o novo cria os dele sob demanda
@@ -2792,6 +2822,14 @@ class AudioEngine {
     this.masterMeterR.fftSize = METER_FFT;
     this.masterSplitter.connect(this.masterMeterL, 0);
     this.masterSplitter.connect(this.masterMeterR, 1);
+    // porta do Master para a placa (a de antes ia para o merger antigo)
+    if (this.masterOutGate) { try { this.masterOutGate.disconnect(); } catch { /* ignore */ } }
+    if (this.masterOutSplit) { try { this.masterOutSplit.disconnect(); } catch { /* ignore */ } }
+    this.masterOutGate = ctx.createGain();
+    this.masterOutSplit = ctx.createChannelSplitter(2);
+    this.masterAnalyser.connect(this.masterOutGate);
+    this.masterOutGate.connect(this.masterOutSplit);
+    this.masterWired = null;
     this.masterRouteKey = null;
     this.routeMaster();
     this.connectLoudness(ctx);
@@ -2809,9 +2847,11 @@ class AudioEngine {
     });
   }
 
-  // Liga o Master na saída escolhida. Medidores e loudness continuam no divisor: não mudam.
+  // Liga o Master na saída escolhida, pela porta (masterOutGate). Medidores e loudness continuam no
+  // divisor: não mudam. Calar e religar (a tecla liga/desliga, que o dono usa no show) só descem e
+  // sobem a porta em rampa, junto com o geral dos canais com saída própria: sem estalo no PA.
   private routeMaster() {
-    if (!this.masterAnalyser || !this.masterSplitter || !this.outputMerger) return;
+    if (!this.masterOutGate || !this.masterOutSplit || !this.outputMerger) return;
     const target = this.masterTarget();
     const st = useStore.getState();
     const silenced = masterSilenced({
@@ -2819,19 +2859,34 @@ class AudioEngine {
       interfaceMissing: interfaceMissing(st.audioInterface, st.audioInterfaceConnected),
     }, st.tracks);
     const key = silenced ? 'off' : `${target.channel}|${target.stereo}`;
-    if (this.masterRouteKey === key) return;
-    try { this.masterSplitter.disconnect(this.outputMerger); } catch { /* ainda não estava ligado */ }
-    try { this.masterAnalyser.disconnect(this.outputMerger); } catch { /* só ligado no modo mono */ }
-    if (silenced) {
-      // Desligado: não envia para a placa, e os canais com saída própria seguem direto
-    } else if (target.stereo) {
-      this.masterSplitter.connect(this.outputMerger, 0, target.channel - 1);
-      this.masterSplitter.connect(this.outputMerger, 1, target.channel);
-    } else {
-      // mono: L e R somados na saída escolhida, igual aos canais
-      this.masterAnalyser.connect(this.outputMerger, 0, target.channel - 1);
-    }
+    const before = this.masterRouteKey;
+    if (before === key) return;
     this.masterRouteKey = key;
+    const gate = this.masterOutGate.gain;
+    if (silenced) {
+      // Desligado: a porta fecha e a ligação fica (religar na mesma saída é só abrir de novo);
+      // os canais com saída própria seguem direto
+      if (before === null) this.setParamFrom(gate, 0, 0, 0);
+      else this.rampParam(gate, 0, MASTER_POWER_RAMP);
+      return;
+    }
+    const wire = `${target.channel}|${target.stereo}`;
+    if (this.masterWired !== wire) {
+      try { this.masterOutSplit.disconnect(); } catch { /* ainda não estava ligado */ }
+      try { this.masterOutGate.disconnect(this.outputMerger); } catch { /* só ligado no modo mono */ }
+      if (target.stereo) {
+        this.masterOutSplit.connect(this.outputMerger, 0, target.channel - 1);
+        this.masterOutSplit.connect(this.outputMerger, 1, target.channel);
+      } else {
+        // mono: L e R somados na saída escolhida, igual aos canais
+        this.masterOutGate.connect(this.outputMerger, 0, target.channel - 1);
+      }
+      this.masterWired = wire;
+    }
+    // Primeira ligação: aberta na hora. Voltando de desligado: abre em rampa. Trocar de saída com
+    // ele tocando continua como antes (a porta já está aberta).
+    if (before === null) this.setParamFrom(gate, 1, 1, 0);
+    else if (before === 'off') this.rampParam(gate, 1, MASTER_POWER_RAMP);
   }
 
   private routeChannel(trackId: string) {
@@ -2847,30 +2902,90 @@ class AudioEngine {
     const stereo = !isTc && !!track?.outputStereo;
     // Par ou saída que a interface atual não tem, LR mágico ligado, ou placa do projeto
     // desconectada: volta para o Master (o timecode fica mudo). "Desligado": lugar nenhum.
+    // MASTER por canal: a chave ganha "+m" (out-5+m, pair-3+m) e muda quando ele liga ou desliga.
     const { physical, key } = resolveRoute({
       out, off: out === NO_OUTPUT, stereo, timecode: isTc, magic: state.magicRoutingActive,
       outputCount: this.outputCount, interfaceMissing: interfaceMissing(state.audioInterface, state.audioInterfaceConnected),
+      alsoMaster: !!track && trackAlsoMaster(track),
     });
     const direct = physical ? key : null;
-    if (this.routedTo.get(trackId) === key) return;
+    const wired = this.routedTo.get(trackId);
+    if (wired === key) return;
+    const send = direct && routeAlsoMaster(key) ? 1 : 0;
+    // Só a chave MASTER do canal mudou: a ligação fica como está e só o envio ao Master sobe ou
+    // desce em rampa. Ligar ou desligar o MASTER com a música tocando não dá estalo, não deixa a
+    // saída própria um instante sem som e não mexe no geral dela (o fone do músico não salta).
+    if (direct && wired !== undefined && routeBase(wired) === routeBase(key)) {
+      this.routedTo.set(trackId, key);
+      this.setMasterSend(ch, send, 0.03);
+      return;
+    }
+    // quanto do canal ia ao Master antes: o envio parte daí, sem degrau no Master
+    const sentBefore = wired === undefined ? send : wired === 'master' || routeAlsoMaster(wired) ? 1 : 0;
     try { ch.analyser.disconnect(); } catch { /* ignore */ }
     if (ch.splitter) { try { ch.splitter.disconnect(); } catch { /* ignore */ } }
+    if (ch.directOut) { try { ch.directOut.disconnect(); } catch { /* ignore */ } }
     // o galho do medidor estéreo continua ligado em qualquer saída
     ch.analyser.connect(ch.meterSplit);
+    this.routedTo.set(trackId, key);
     if (key === 'master') {
       ch.analyser.connect(this.masterGain);
-    } else if (direct && stereo) {
-      const splitter = ch.splitter ?? (ch.splitter = this.ctx.createChannelSplitter(2));
-      ch.analyser.connect(splitter);
-      splitter.connect(this.outputMerger, 0, physical - 1);
-      splitter.connect(this.outputMerger, 1, physical);
     } else if (direct) {
-      // mono: L e R somados na saída escolhida
-      ch.analyser.connect(this.outputMerger, 0, physical - 1);
+      // Toda saída própria passa pelo directOut, que leva o geral do Master desligado; o nível do
+      // canal (e o envio ao Master) fica fora dele. Ramo novo: o geral entra já no valor certo,
+      // sem rampa vinda de 1 (com o fader do Master embaixo, o fone não estoura na troca).
+      const directOut = ch.directOut ?? (ch.directOut = this.ctx.createGain());
+      const general = this.directOutLevel(trackId);
+      this.directTargets.set(directOut, general);
+      this.setParamFrom(directOut.gain, general, general, 0);
+      ch.analyser.connect(directOut);
+      if (stereo) {
+        const splitter = ch.splitter ?? (ch.splitter = this.ctx.createChannelSplitter(2));
+        directOut.connect(splitter);
+        splitter.connect(this.outputMerger, 0, physical - 1);
+        splitter.connect(this.outputMerger, 1, physical);
+      } else {
+        // mono: L e R somados na saída escolhida
+        directOut.connect(this.outputMerger, 0, physical - 1);
+      }
+      // MASTER por canal: o envio ao Master sai do analisador, antes do geral da saída própria
+      this.setMasterSend(ch, send, 0.03, sentBefore);
     }
-    this.routedTo.set(trackId, key);
-    // entrou ou saiu do Master: o fader geral do Master desligado passa a valer ou deixa de valer
     this.updateChannelLevel(trackId, ch, 0.03);
+  }
+
+  /**
+   * Envio do canal ao Master (MASTER por canal): do analisador ao masterGain, fora do geral da
+   * saída própria. Liga e desliga só em rampa, com a ligação fixa. Nasce na primeira vez que o
+   * MASTER liga: os projetos de hoje não ganham nó a mais. `from`: de onde a rampa parte (troca de
+   * rota); sem ele, do valor de agora.
+   */
+  private setMasterSend(ch: ChannelNode, target: number, time: number, from?: number) {
+    if (!this.ctx || !this.masterGain) return;
+    if (!ch.masterSend) {
+      if (target === 0 && !from) return;
+      ch.masterSend = this.ctx.createGain();
+      ch.masterSend.gain.value = 0;
+      ch.masterSend.connect(this.masterGain);
+    }
+    // ligar o mesmo par de novo não faz nada no Web Audio
+    ch.analyser.connect(ch.masterSend);
+    if (from === undefined) this.rampParam(ch.masterSend.gain, target, time);
+    else this.setParamFrom(ch.masterSend.gain, from, target, time);
+  }
+
+  /** Parâmetro em `from` agora e em rampa até `target` (sem rampa quando são iguais). */
+  private setParamFrom(param: AudioParam, from: number, target: number, time: number) {
+    const ctx = this.ctx;
+    if (!ctx) { param.value = target; return; }
+    const now = ctx.currentTime;
+    try {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(from, now);
+      if (target !== from) param.linearRampToValueAtTime(target, now + time);
+    } catch {
+      param.value = target;
+    }
   }
 
   private timecodeHitsMaster(channel: number): boolean {
@@ -4241,7 +4356,8 @@ class AudioEngine {
       }
       // canal mudou de saída: o Master desligado pode precisar voltar (saída que a placa não tem)
       if (s.masterOutputOff !== prev.masterOutputOff || s.tracks !== prev.tracks) this.routeMaster();
-      if (s.masterOutputOff !== prev.masterOutputOff) this.channels.forEach((ch, id) => this.updateChannelLevel(id, ch, 0.08));
+      // tecla liga/desliga: o geral das saídas próprias anda junto com a porta do Master (mesma rampa)
+      if (s.masterOutputOff !== prev.masterOutputOff) this.channels.forEach((ch, id) => this.updateChannelLevel(id, ch, MASTER_POWER_RAMP));
       if (s.masterOutputChannel !== prev.masterOutputChannel || s.masterOutputStereo !== prev.masterOutputStereo) {
         this.routeMaster();
         this.routedTo.delete(TIMECODE_TRACK_ID);
@@ -4588,14 +4704,34 @@ class AudioEngine {
     if (isTimecodeTrackId(trackId)) return 1;
     const st = useStore.getState();
     const magic = st.magicRoutingActive ? MAGIC_SUM_GAIN : 1;
-    // Master desligado: o fader dele é o geral do multipista. Canal que vai para o Master já
-    // passa por esse fader, então só entra nos que têm saída própria.
-    const route = this.routedTo.get(trackId);
-    const general = route && route !== 'master' ? directOutFaderGain(!!st.masterOutputOff, st.masterVolume) : 1;
-    return (isFixedLevelTrack(trackId, st.tracks) ? magic : this.songLevel * magic) * general;
+    // O geral do Master desligado não entra aqui: fica no ramo da saída própria (directOutLevel).
+    // Assim o nível do canal não depende da rota, e ligar o MASTER do canal não troca o geral de
+    // lugar no meio da música.
+    return isFixedLevelTrack(trackId, st.tracks) ? magic : this.songLevel * magic;
   }
 
+  /**
+   * Ganho do ramo da saída própria (directOut). Master desligado: o fader dele é o geral do
+   * multipista, e só entra nos canais com saída própria (quem vai ao Master já passa por esse
+   * fader). Fica fora do envio ao Master do MASTER por canal. O timecode nunca muda de volume.
+   */
+  private directOutLevel(trackId: string): number {
+    if (isTimecodeTrackId(trackId) || !isDirectRoute(this.routedTo.get(trackId))) return 1;
+    const st = useStore.getState();
+    return directOutFaderGain(!!st.masterOutputOff, st.masterVolume);
+  }
+
+  /** Último ganho pedido ao ramo da saída própria de cada canal. */
+  private directTargets = new WeakMap<GainNode, number>();
+
   private updateChannelLevel(trackId: string, ch: ChannelNode, time: number) {
+    if (ch.directOut) {
+      const d = this.directOutLevel(trackId);
+      if (Math.abs((this.directTargets.get(ch.directOut) ?? ch.directOut.gain.value) - d) >= 1e-6) {
+        this.directTargets.set(ch.directOut, d);
+        this.rampParam(ch.directOut.gain, d, time);
+      }
+    }
     const g = this.channelLevel(trackId);
     if (Math.abs((this.levelTargets.get(ch) ?? ch.level.gain.value) - g) < 1e-6) return;
     this.levelTargets.set(ch, g);
@@ -5312,6 +5448,13 @@ class AudioEngine {
   getMasterLoudness(): { momentary: number; shortTerm: number } {
     const now = this.ctx?.currentTime ?? 0;
     if (!this.loudL || !this.loudR || !this.loudScratch) return { momentary: -Infinity, shortTerm: -Infinity };
+    // Master calado de verdade: o divisor ainda recebe os canais que vão para ele, mas nada sai na
+    // placa. O M e o S ficam em silêncio como os medidores, e ao religar a conta começa do zero.
+    if (this.masterRouteKey === 'off') {
+      this.loudness.clear();
+      this.loudLastAt = -Infinity;
+      return { momentary: -Infinity, shortTerm: -Infinity };
+    }
     // relógio de um contexto anterior (mais adiantado): mede já, sem esperar o novo alcançar
     if (now < this.loudLastAt) this.loudLastAt = -Infinity;
     if (now - this.loudLastAt >= 0.04) {
@@ -5565,11 +5708,20 @@ class AudioEngine {
           levels.set(t.id, level);
           if (level >= 1 && !t.clipIndicator) store.updateMeter(t.id, level);
         }
+        // Master desligado (calado de verdade): nada sai dele, então os medidores, os VUs e o
+        // mostrador ficam apagados. O barramento ainda recebe os canais que vão para o Master, mas
+        // esse som não vai para a placa, e mostrar o nível enganava quem olha o mixer.
+        const masterDark = this.masterRouteKey === 'off';
         // Master: cada lado lido uma vez só, pico e média juntos (antes cada um era lido duas vezes
         // e mais uma pela soma L+R, que também mostrava menos com o LR mágico).
         const pkL = this.masterMeterL ? this.peakAndRms(this.masterMeterL) : null;
         const pkR = this.masterMeterR ? this.peakAndRms(this.masterMeterR) : null;
-        if (pkL && pkR) {
+        if (masterDark) {
+          for (const k of ['master', 'master:L', 'master:R', 'master-rms:L', 'master-rms:R']) levels.set(k, 0);
+          this.meterSmoothed.set('master', 0);
+          this.meterSmoothed.set('master:L', 0);
+          this.meterSmoothed.set('master:R', 0);
+        } else if (pkL && pkR) {
           levels.set('master', this.smoothMeter('master', Math.max(pkL[0], pkR[0])));
           levels.set('master:L', this.smoothMeter('master:L', pkL[0]));
           levels.set('master:R', this.smoothMeter('master:R', pkR[0]));
@@ -5580,10 +5732,10 @@ class AudioEngine {
           levels.set('master', this.getMasterMeterLevel());
         }
         // com o anti-clip do master ligado a saída não passa do teto: o indicador de clip fica apagado
-        const masterPre = store.masterAntiClip ? 0 : this.getMasterPrePeak();
+        const masterPre = store.masterAntiClip || masterDark ? 0 : this.getMasterPrePeak();
         if (masterPre >= 1 && store.masterClipPeak < masterPre) store.updateMasterMeter(masterPre);
         // Redução do limiter de segurança (dB, 0 ou negativo) — mesmo canal do meterBus, lido como valor cru (não é amplitude linear).
-        levels.set('master-gr', this.getMasterLimiterReduction());
+        levels.set('master-gr', masterDark ? 0 : this.getMasterLimiterReduction());
         publishMeters(levels);
       }
 

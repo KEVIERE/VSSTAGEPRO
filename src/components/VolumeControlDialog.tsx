@@ -22,7 +22,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { RefreshCw, RotateCcw, SlidersHorizontal, Undo2, X } from 'lucide-react';
-import { useStore } from '@/store';
+import { trackCommandTarget, useStore } from '@/store';
 import type { AudioClip, Song, Track } from '@/types';
 import { closeVolumeControl, onVolumeControl, type VolumeControlRequest } from '@/lib/volumeControlDialog';
 import {
@@ -134,10 +134,13 @@ function isTextField(el: EventTarget | null): boolean {
   return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file'].includes(type);
 }
 
-/** Trilha da janela: a pasta da trilha pedida, a da selecionada, ou a primeira com áudio. */
+/**
+ * Trilha da janela: a própria trilha pedida (uma filha abre nela, no modo "só esta"), a pasta da
+ * selecionada, ou a primeira com áudio.
+ */
 function firstUnit(tracks: ReadonlyArray<Track>, clips: ReadonlyArray<AudioClip>, requested?: string | null, selected?: string | null): string | null {
   const ok = (id?: string | null): id is string => !!id && !isTimecodeTrackId(id) && tracks.some((t) => t.id === id);
-  if (ok(requested)) return folderOf(tracks, requested);
+  if (ok(requested)) return requested;
   if (ok(selected)) return folderOf(tracks, selected);
   const tops = routableTrackIds(tracks).filter((id) => ok(id));
   const withAudio = tops.find((id) => {
@@ -1022,10 +1025,12 @@ function VolumeControlWindow({ request }: { request: VolumeControlRequest }) {
   const magicRoutingActive = useStore((s) => s.magicRoutingActive);
   const masterOutputChannel = useStore((s) => s.masterOutputChannel);
   const masterOutputStereo = useStore((s) => s.masterOutputStereo);
-  // abre na pasta (a filha clicada fica logo abaixo dela na lista)
+  // botão direito numa filha abre direto nela ("só esta"); a lista continua oferecendo a pasta
+  // logo acima dela. Pelo menu Editar, abre na pasta da trilha do último clique: a marcada na
+  // timeline, ou o canal clicado no mixer se o último clique foi lá.
   const [unitId, setUnitId] = useState<string | null>(() => {
     const st = useStore.getState();
-    return firstUnit(st.tracks, st.clips, request.trackId, st.selectedTrackId);
+    return firstUnit(st.tracks, st.clips, request.trackId, trackCommandTarget(st)?.id ?? null);
   });
   /** O Aplicar rodando: Esc, fechar e trocar de trilha esperam ele terminar ou ser cancelado. */
   const [busy, setBusy] = useState(false);

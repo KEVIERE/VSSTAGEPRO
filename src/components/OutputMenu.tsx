@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useStore } from '@/store';
 import { useHoverDismiss } from '@/lib/useHoverDismiss';
 import { interfaceMissing, masterReservedOutputs, resolveMasterOutput } from '@/lib/outputRoute';
+import { channelRouteLook, masterRouteLook, ROUTE_LOOK_CLASS, routeShowsMaster, trackAlsoMaster, type RouteLook } from '@/lib/routeDisplay';
 import {
   isCurrentOutput, isTimecodeTrackId, lastOutput, masterOutputOptions, masterSilenced, NO_OUTPUT, OFF_LABEL, outputLabel, outputOptions,
   type OutputOption,
@@ -28,11 +29,19 @@ function placeMenu(btn: DOMRect): Place {
 interface PickerProps {
   label: string;
   title: string;
-  tone: string;
+  /** Estado do display (cor no index.css): normal, apagado, vermelho, âmbar ou verde do timecode. */
+  look: RouteLook;
+  /** "+M" aceso no canto: o canal também manda para o Master (MASTER por canal ligado). */
+  plusMaster?: boolean;
   /** Texto em fonte normal (o "Desligado") em vez da fonte de número. */
   plainText?: boolean;
   /** Mostra as abas Mono e Estéreo (o timecode é sempre mono). */
   modes: boolean;
+  /**
+   * Chave MASTER no cabeçalho da lista (MASTER por canal): só nos canais de música com saída
+   * própria. `on`: o canal sai na saída dele e também no Master.
+   */
+  alsoMaster?: { on: boolean; onToggle: () => void };
   startStereo: boolean;
   count: number;
   options: (stereo: boolean) => OutputOption[];
@@ -43,7 +52,7 @@ interface PickerProps {
 }
 
 /** Botão e lista de saídas: o mesmo nos canais e no Master. */
-function OutputPicker({ label, title, tone, plainText = false, modes, startStereo, count, options, isCurrent, onPick, children }: PickerProps) {
+function OutputPicker({ label, title, look, plusMaster = false, plainText = false, modes, alsoMaster, startStereo, count, options, isCurrent, onPick, children }: PickerProps) {
   const [open, setOpen] = useState(false);
   // Lista mostrada no menu: saídas mono ou pares estéreo
   const [stereoView, setStereoView] = useState(false);
@@ -128,14 +137,18 @@ function OutputPicker({ label, title, tone, plainText = false, modes, startStere
           {children}
         </div>
       ) : (
+        // Display de roteamento: destaque leve (borda, brilho e texto no index.css, .vs-route), sem
+        // acender. Continua com 20 px: 2xs (14 px de linha) + py-0.5 + borda, como o knob de pan e
+        // a fita dos canais esperam.
         <button
           ref={(el) => { buttonRef.current = el; }}
           {...hoverProps}
-          className={`w-full text-2xs ${plainText ? 'font-sans font-semibold' : 'font-mono'} bg-logic-lcd-bg border rounded-sm px-1 py-0.5 truncate text-center hover:border-logic-accent transition-colors ${tone}`}
+          className={`vs-route ${ROUTE_LOOK_CLASS[look]} w-full flex items-center justify-center gap-[3px] text-2xs ${plainText ? 'font-sans font-semibold' : 'font-mono'} border rounded-sm px-1 py-0.5 text-center hover:border-logic-accent transition-colors`}
           onClick={toggle}
           title={title}
         >
-          {label}
+          <span className="min-w-0 truncate">{label}</span>
+          {plusMaster && <span className="vs-route-m" aria-label="também no Master">+M</span>}
         </button>
       )}
       {open && place && createPortal(
@@ -145,20 +158,45 @@ function OutputPicker({ label, title, tone, plainText = false, modes, startStere
             className="fixed z-[400] w-32 overflow-y-auto overscroll-contain logic-scroll bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded text-2xs animate-[fadeIn_120ms_ease-out]"
             style={{ left: place.left, top: place.top, bottom: place.bottom, maxHeight: place.maxHeight, height: lockedHeight ?? undefined }}
             onWheel={(e) => e.stopPropagation()}
+            // O portal fica no body, mas o clique sobe pela árvore do React até o canal do mixer: um
+            // clique na sobra em volta das teclas (ou no aviso) deixava só esse canal marcado, e a
+            // saída escolhida depois valia só para ele.
+            onClick={(e) => e.stopPropagation()}
           >
-            {modes && (
-              <div className="sticky top-0 z-10 flex gap-0.5 p-1 bg-logic-bg-panel border-b border-logic-border-dark">
-                {[false, true].map((st) => (
-                  <button
-                    key={st ? 'stereo' : 'mono'}
-                    className={`flex-1 rounded-sm py-0.5 text-[9px] font-bold uppercase tracking-wide transition-colors
-                      ${stereoView === st ? 'bg-logic-accent text-white' : 'text-logic-text-dim hover:text-logic-text hover:bg-logic-bg-panel-light'}`}
-                    onClick={(e) => { e.stopPropagation(); setStereoView(st); }}
-                    title={st ? 'Pares de saída: L na primeira, R na segunda' : 'Uma saída só, com L e R somados'}
-                  >
-                    {st ? 'Estéreo' : 'Mono'}
-                  </button>
-                ))}
+            {(modes || alsoMaster) && (
+              <div className="sticky top-0 z-10 bg-logic-bg-panel border-b border-logic-border-dark">
+                {modes && (
+                  <div className="flex gap-0.5 p-1">
+                    {[false, true].map((st) => (
+                      <button
+                        key={st ? 'stereo' : 'mono'}
+                        className={`flex-1 rounded-sm py-0.5 text-[9px] font-bold uppercase tracking-wide transition-colors
+                          ${stereoView === st ? 'bg-logic-accent text-white' : 'text-logic-text-dim hover:text-logic-text hover:bg-logic-bg-panel-light'}`}
+                        onClick={(e) => { e.stopPropagation(); setStereoView(st); }}
+                        title={st ? 'Pares de saída: L na primeira, R na segunda' : 'Uma saída só, com L e R somados'}
+                      >
+                        {st ? 'Estéreo' : 'Mono'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {alsoMaster && (
+                  // Tecla de mesa com LED: acesa em âmbar, o canal sai na saída dele e também no
+                  // Master. Não fecha a lista, igual às abas Mono e Estéreo.
+                  <div className={`px-1 pb-1 ${modes ? '' : 'pt-1'}`}>
+                    <button
+                      className={`console-key vs-also-master w-full h-[18px] flex items-center justify-center gap-1.5 text-[9px] uppercase tracking-wider ${alsoMaster.on ? 'is-lit-amber' : ''}`}
+                      aria-pressed={alsoMaster.on}
+                      onClick={(e) => { e.stopPropagation(); alsoMaster.onToggle(); }}
+                      title={alsoMaster.on
+                        ? 'MASTER ligado: o canal sai na saída dele e também no Master. Clique para mandar só para a saída dele.'
+                        : 'MASTER desligado: o canal sai só na saída dele. Clique para mandar também para o Master.'}
+                    >
+                      <span className={`console-led ${alsoMaster.on ? 'is-on-amber' : ''}`} />
+                      MASTER
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {count <= 2 && (
@@ -192,10 +230,12 @@ function OutputPicker({ label, title, tone, plainText = false, modes, startStere
   );
 }
 
+/** Lista de saída de um canal do mixer: com vários canais marcados no mixer, todos vão juntos. */
 export default function OutputMenu({ track }: { track: Track }) {
   const tracks = useStore((s) => s.tracks);
   const count = useStore((s) => s.outputChannelCount);
   const setOutputChannel = useStore((s) => s.setOutputChannelLinked);
+  const setAlsoMaster = useStore((s) => s.setAlsoMasterLinked);
   const masterChannel = useStore((s) => s.masterOutputChannel);
   const masterStereo = useStore((s) => s.masterOutputStereo);
   const magic = useStore((s) => s.magicRoutingActive);
@@ -216,11 +256,20 @@ export default function OutputMenu({ track }: { track: Track }) {
   const unavailable = lastOutput(track) > count;
   const unassigned = isTc && track.outputChannel === NO_OUTPUT;
   const label = unavailable || tcCut ? `${short} ?` : short;
-  const tone = off
-    ? 'text-logic-lcd-red border-logic-lcd-red/50'
-    : unassigned || unavailable || tcCut
-      ? 'text-logic-lcd-amber border-logic-lcd-amber/60'
-      : isTc ? 'text-logic-lcd-green border-logic-border-dark' : 'text-logic-lcd-text border-logic-border-dark';
+  // Desligado apagado, saída que não dá em vermelho, timecode sem saída em âmbar; "+M" aceso com o
+  // MASTER por canal ligado (o canal sai na saída dele e também no Master)
+  const routeState = {
+    timecode: isTc, outputChannel: track.outputChannel, off, unavailable, tcCut, unassigned,
+    alsoMaster: trackAlsoMaster(track),
+  };
+  const look = channelRouteLook(routeState);
+  const plusMaster = routeShowsMaster(routeState);
+  // chave MASTER na lista: só com saída própria (no Master ou desligado não diz nada) e nunca no
+  // timecode; vale para os canais marcados no mixer
+  const alsoMasterOn = routeState.alsoMaster;
+  const alsoMaster = !isTc && track.outputChannel > 0
+    ? { on: alsoMasterOn, onToggle: () => setAlsoMaster(track.id, !alsoMasterOn, 'mixer') }
+    : undefined;
   const title = off
     ? 'Faixa desligada: não sai em nenhuma saída. Escolha o Master ou uma saída para voltar a tocar.'
     : tcCut
@@ -228,30 +277,48 @@ export default function OutputMenu({ track }: { track: Track }) {
     : unavailable
     ? `A interface atual não tem a ${current}. ${isTc ? 'O timecode fica mudo' : 'O som vai para o Master'} até você escolher outra saída.`
     : unassigned ? 'Escolha a saída física da interface que recebe o timecode'
-    : pair ? `Saída estéreo ${track.outputChannel}/${track.outputChannel + 1}: L na ${track.outputChannel}, R na ${track.outputChannel + 1}`
-    : `Saída física deste canal: ${current}`;
+    : pair ? `Saída estéreo ${track.outputChannel}/${track.outputChannel + 1}: L na ${track.outputChannel}, R na ${track.outputChannel + 1}${plusMaster ? ', e também no Master' : ''}`
+    : `Saída física deste canal: ${current}${plusMaster ? ', e também no Master' : ''}`;
 
   return (
     <OutputPicker
       label={label}
       title={title}
-      tone={tone}
+      look={look}
+      plusMaster={plusMaster}
       plainText={off}
       modes={!isTc}
+      alsoMaster={alsoMaster}
       startStereo={!isTc && !!track.outputStereo}
       count={count}
       options={(stereo) => outputOptions(track, tracks, count, stereo, masterReservedOutputs(masterInput))}
       isCurrent={(opt) => isCurrentOutput(track, opt)}
-      onPick={(opt) => setOutputChannel(track.id, opt.value, opt.stereo)}
+      onPick={(opt) => setOutputChannel(track.id, opt.value, opt.stereo, 'mixer')}
     />
   );
 }
 
+/** Texto do display do Master quando ele está calado de verdade. */
+export const MASTER_OFF_TEXT = 'MASTER DESLIGADO';
+
 /**
- * O display do Master vira o seletor de saída: Desligado, mono ou par estéreo, igual aos canais.
- * `route` é null na saída padrão 1/2 (o display segue escrito MASTER).
+ * O Master está calado de verdade? ("Desligado" escolhido e os canais roteados com para onde ir.)
+ * É quando os medidores e o display dele apagam.
  */
-export function MasterOutputMenu({ children }: { children: (route: string | null) => ReactNode }) {
+export function useMasterSilenced(): boolean {
+  return useStore((s) => masterSilenced({
+    off: !!s.masterOutputOff, magic: s.magicRoutingActive, outputCount: s.outputChannelCount,
+    interfaceMissing: interfaceMissing(s.audioInterface, s.audioInterfaceConnected),
+  }, s.tracks));
+}
+
+/**
+ * Seletor de saída do Master: Desligado, mono ou par estéreo, igual aos canais.
+ * Com `children`, o display do Master abre a lista; `route` é null na saída padrão 1/2 (o display
+ * segue escrito MASTER) e "MASTER DESLIGADO" com ele calado (`silenced`). Sem `children`, vira o
+ * botão de saída igual ao dos canais (a célula SAÍDA do topo do Master na Analógica).
+ */
+export function MasterOutputMenu({ children }: { children?: (route: string | null, silenced: boolean) => ReactNode }) {
   const channel = useStore((s) => s.masterOutputChannel);
   const stereo = useStore((s) => s.masterOutputStereo);
   const count = useStore((s) => s.outputChannelCount);
@@ -260,10 +327,7 @@ export function MasterOutputMenu({ children }: { children: (route: string | null
   const setMasterOutput = useStore((s) => s.setMasterOutput);
   const setMasterOutputOff = useStore((s) => s.setMasterOutputOff);
   const off = useStore((s) => !!s.masterOutputOff);
-  const silenced = useStore((s) => masterSilenced({
-    off: !!s.masterOutputOff, magic: s.magicRoutingActive, outputCount: s.outputChannelCount,
-    interfaceMissing: interfaceMissing(s.audioInterface, s.audioInterfaceConnected),
-  }, s.tracks));
+  const silenced = useMasterSilenced();
 
   const chosen = outputLabel(channel, stereo);
   const short = stereo ? `M ${channel}/${channel + 1}` : `M ${channel}`;
@@ -271,10 +335,15 @@ export function MasterOutputMenu({ children }: { children: (route: string | null
   const real = resolveMasterOutput({ channel, stereo, magic, outputCount: count, interfaceMissing: missing });
   // "?" = a placa não deixa sair na escolhida e o som foi para 1/2
   const fellBack = (unavailable || missing) && (real.channel !== channel || real.stereo !== stereo);
-  const route = silenced ? OFF_LABEL : off ? `${OFF_LABEL} ?` : channel === 1 && stereo ? null : fellBack ? `${short} ?` : short;
+  const route = silenced ? MASTER_OFF_TEXT : off ? `${OFF_LABEL} ?` : channel === 1 && stereo ? null : fellBack ? `${short} ?` : short;
+  // botão do topo, no formato dos canais (o par estéreo curto, para caber no canal estreito)
+  const cell = stereo ? `Est ${channel}/${channel + 1}` : outputLabel(channel);
+  const cellLabel = silenced ? OFF_LABEL : off ? `${OFF_LABEL} ?` : fellBack ? `${cell} ?` : cell;
+  // como nos canais: calado de verdade fica apagado; com "?" (não deu) fica vermelho
+  const cellLook = masterRouteLook({ silenced, off, fellBack });
   const realLabel = outputLabel(real.channel, real.stereo);
   const title = silenced
-    ? 'Master desligado: só os canais com saída própria tocam, e o fader do Master vira o volume geral deles (até 0 dB). Canais no Master ficam mudos. Clique para escolher uma saída e religar.'
+    ? 'Master desligado: só os canais com saída própria tocam, e o fader do Master vira o volume geral deles (até 0 dB). Canais no Master ficam mudos. Para religar, aperte a tecla liga/desliga do Master ou escolha uma saída aqui.'
     : off
     ? `O Master foi desligado, mas voltou na ${realLabel} para o show não ficar mudo: há som sem saída própria disponível (placa, LR mágico ou saída inexistente).`
     : unavailable
@@ -289,9 +358,10 @@ export function MasterOutputMenu({ children }: { children: (route: string | null
 
   return (
     <OutputPicker
-      label={short}
+      label={cellLabel}
       title={title}
-      tone=""
+      look={cellLook}
+      plainText={off}
       modes
       startStereo={stereo}
       count={count}
@@ -302,7 +372,7 @@ export function MasterOutputMenu({ children }: { children: (route: string | null
       isCurrent={(opt) => (off ? opt.value === NO_OUTPUT : opt.value === channel && opt.stereo === stereo)}
       onPick={(opt) => (opt.value === NO_OUTPUT ? setMasterOutputOff() : setMasterOutput(opt.value, opt.stereo))}
     >
-      {children(route)}
+      {children?.(route, silenced)}
     </OutputPicker>
   );
 }

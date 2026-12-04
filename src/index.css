@@ -843,6 +843,33 @@
   .timeline-scroll-container::-webkit-scrollbar-thumb:hover {
     background: rgba(255, 255, 255, 0.35);
   }
+
+  /* Master desligado (tecla liga/desliga): com ele calado de verdade, o display apaga e mostra
+     MASTER DESLIGADO, nos 4 visuais. Os medidores apagam pelo motor (nível zero) e pela coluna
+     cinza (off). Seletores mais fortes que os de cada skin, que vêm depois no arquivo. */
+  :root .console-strip.vs-master-off :is(.console-lcdname, .of-name-text, .es-name, .gf-screen) {
+    filter: saturate(0.2) brightness(0.6);
+    text-shadow: none;
+  }
+  /* Analógica: o visor do nome com MASTER e DESLIGADO em duas linhas menores */
+  :root:not([data-skin]) .console-strip.vs-master-off .console-lcdname {
+    flex-direction: column;
+    font-size: 8px;
+    line-height: 9px;
+    letter-spacing: 0.04em;
+    padding-left: 2px;
+    padding-right: 2px;
+  }
+  /* Oficina: a janela do nome tem uma linha só; desligado, o texto cabe em duas */
+  .console-strip.vs-master-off .of-name-text {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    white-space: normal;
+    text-overflow: clip;
+    font-size: 7.5px;
+    line-height: 8px;
+  }
 }
 
 @layer utilities {
@@ -2097,6 +2124,8 @@
     line-height: 12px;
     font-weight: 500;
     color: #ffffff;
+    /* a cor da faixa vem pela variável (no mixer, o display âmbar do fim do arquivo cobre o fundo) */
+    background: var(--ch);
     box-shadow: inset -1px 0 0 rgba(0, 0, 0, 0.3);
   }
   .es-knob {
@@ -3102,7 +3131,9 @@
     box-shadow: inset 0 2px 0 var(--vs-lime), inset 0 0 16px rgba(184, 232, 92, 0.06), inset -1px 0 0 rgba(255, 255, 255, 0.05);
   }
 
-  /* ---------- visor do nome: janela preta embutida no painel, letra clara ---------- */
+  /* ---------- visor do nome: janela preta embutida no painel, letra clara ----------
+     Vale para a timeline e as telas do músico. No mixer o nome é o display âmbar aceso (seção
+     "Mixer: nome do canal em display âmbar", no fim do arquivo). */
   :root:not([data-skin]) .console-lcdname {
     font-family: 'Montserrat', 'Inter', system-ui, sans-serif;
     font-weight: 600;
@@ -3513,5 +3544,174 @@
   }
   :root:not([data-skin])[data-perf='leve'] :is(.segment-display.is-tft, .vs-cap) {
     filter: none !important;
+  }
+}
+
+/* ================= Mixer: nome do canal em display âmbar e destaque do roteamento =================
+   O nome do canal no mixer (canais, timecode, Master e o mixer do Remote) é um display âmbar aceso
+   de mesa digital nos 4 visuais: vidro escuro com as linhas finas do visor, o reflexo no alto e o
+   nome aceso com brilho. Canal marcado no mixer: o display brilha mais. O display de roteamento (a
+   lista de saída no alto do canal) ganha só um destaque leve, sem acender, e segue com 20 px.
+   Fica depois das skins: com o mesmo peso de seletor, vale o daqui. A timeline não muda. */
+@layer components {
+  .console-strip {
+    --vs-name-amber: #ffc66b;
+    --vs-name-amber-hi: #ffdc9a;
+    --vs-name-glow: 0 0 1px rgba(255, 214, 140, 0.9), 0 0 5px rgba(255, 166, 48, 0.6);
+    --vs-name-glow-hi: 0 0 1px rgba(255, 240, 200, 1), 0 0 7px rgba(255, 180, 64, 0.95), 0 0 14px rgba(255, 150, 30, 0.55);
+    --vs-name-glass:
+      linear-gradient(170deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.02) 38%, rgba(255, 255, 255, 0) 39%),
+      repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.32) 0 1px, rgba(0, 0, 0, 0) 1px 2px),
+      radial-gradient(120% 160% at 50% 40%, #1d1407 0%, #0c0904 70%, #070502 100%);
+    --vs-name-glass-hi:
+      linear-gradient(170deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.025) 38%, rgba(255, 255, 255, 0) 39%),
+      repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.28) 0 1px, rgba(0, 0, 0, 0) 1px 2px),
+      radial-gradient(120% 160% at 50% 40%, #3d290c 0%, #1a1106 70%, #0b0703 100%);
+  }
+
+  /* ---------- nome aceso nos 4 visuais ----------
+     Analógica: o visor do nome; Oficina: a janela do nome em cima do número; Estúdio: o rodapé do
+     canal; Grafite: a tela do canal (a faixa de cima continua na cor do canal). */
+  :root .console-strip :is(.console-lcdname, .of-name-text, .es-name, .gf-screen-name) {
+    color: var(--vs-name-amber);
+    text-shadow: var(--vs-name-glow);
+  }
+  :root .console-strip :is(.console-lcdname, .of-name-text, .es-name, .gf-screen) {
+    background: var(--vs-name-glass);
+  }
+  :root .console-strip .console-lcdname {
+    clip-path: none;
+    border-radius: 3px;
+    box-shadow:
+      inset 0 1px 3px rgba(0, 0, 0, 0.95),
+      inset 0 0 0 1px rgba(0, 0, 0, 0.85),
+      0 0 0 1px #2e2e33,
+      0 1px 0 1px rgba(255, 255, 255, 0.06);
+  }
+  :root .console-strip .of-name-text {
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.9), inset 0 0 0 1px rgba(0, 0, 0, 0.75);
+  }
+  /* Estúdio: a cor da faixa vira um fio em cima do display */
+  :root .console-strip .es-name {
+    box-shadow: inset 0 2px 0 var(--ch, #636366), inset 0 3px 4px rgba(0, 0, 0, 0.6), inset -1px 0 0 rgba(0, 0, 0, 0.5);
+  }
+  :root .console-strip .gf-screen-value {
+    color: rgba(255, 198, 107, 0.62);
+  }
+  :root .console-strip .gf-screen-pan {
+    background: rgba(255, 198, 107, 0.14);
+  }
+
+  /* canal marcado no mixer: o display brilha mais */
+  :root .console-strip.is-selected :is(.console-lcdname, .of-name-text, .es-name, .gf-screen-name) {
+    color: var(--vs-name-amber-hi);
+    text-shadow: var(--vs-name-glow-hi);
+  }
+  :root .console-strip.is-selected :is(.console-lcdname, .of-name-text, .es-name, .gf-screen) {
+    background: var(--vs-name-glass-hi);
+  }
+  :root .console-strip.is-selected .gf-screen-value {
+    color: rgba(255, 214, 150, 0.85);
+  }
+
+  /* Master desligado: o display apaga (o filtro cinza vem da regra vs-master-off do começo) */
+  :root .console-strip.vs-master-off :is(.console-lcdname, .of-name-text, .es-name, .gf-screen-name, .gf-screen-value) {
+    text-shadow: none;
+  }
+
+  /* ---------- display de roteamento: destaque leve, sem acender ----------
+     Borda e brilho sutis e o texto um pouco mais claro. A altura não muda: 20 px (2xs + py-0.5 +
+     borda, no OutputMenu); na Oficina, a pílula dela sem borda. O "button" no seletor vale também
+     por cima da pílula da Oficina. */
+  :root .console-strip button.vs-route {
+    color: color-mix(in srgb, rgb(var(--lg-lcd-text)) 80%, #ffffff);
+    background-color: rgb(var(--lg-lcd-bg));
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 55%);
+    border-style: solid;
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55), 0 0 4px rgba(255, 255, 255, 0.06);
+    text-shadow: 0 0 3px rgba(255, 255, 255, 0.2);
+  }
+  /* Desligado: apagado */
+  :root .console-strip button.vs-route.is-off {
+    --vs-route-ring: rgba(255, 255, 255, 0.06);
+    color: rgb(var(--lg-lcd-text) / 0.4);
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.06);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55);
+    text-shadow: none;
+  }
+  /* a saída não dá (com "?"): vermelho */
+  :root .console-strip button.vs-route.is-bad {
+    --vs-route-ring: rgb(var(--lg-lcd-red) / 0.55);
+    color: rgb(var(--lg-lcd-red));
+    border-color: rgb(var(--lg-lcd-red) / 0.55);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.55), 0 0 4px rgb(var(--lg-lcd-red) / 0.22);
+    text-shadow: 0 0 3px rgb(var(--lg-lcd-red) / 0.4);
+  }
+  /* timecode ainda sem saída: âmbar, pedindo a escolha */
+  :root .console-strip button.vs-route.is-pending {
+    --vs-route-ring: rgb(var(--lg-lcd-amber) / 0.6);
+    color: rgb(var(--lg-lcd-amber));
+    border-color: rgb(var(--lg-lcd-amber) / 0.6);
+    text-shadow: 0 0 3px rgb(var(--lg-lcd-amber) / 0.35);
+  }
+  /* saída do timecode: verde */
+  :root .console-strip button.vs-route.is-tc {
+    color: rgb(var(--lg-lcd-green));
+    text-shadow: 0 0 3px rgb(var(--lg-lcd-green) / 0.3);
+  }
+  /* passar o mouse: a borda acende na cor de destaque da skin, como antes */
+  :root .console-strip button.vs-route:hover {
+    --vs-route-ring: rgb(var(--lg-accent));
+    border-color: rgb(var(--lg-accent));
+  }
+  /* Oficina: a pílula de sempre, na cor do canal e com o texto claro (o vidro escuro dos outros
+     visuais não vale aqui). Ela não tem borda (a altura fica como era); a borda sutil vira um anel
+     por dentro, na cor do estado, e sobra mais lugar para o texto e o "+M" */
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route {
+    --of-pill: color-mix(in srgb, var(--ch) 70%, #3a3d40);
+    padding-left: 4px;
+    padding-right: 4px;
+    color: #f4f5f6;
+    background-color: var(--of-pill);
+    background-image: none;
+    text-shadow: none;
+    box-shadow: inset 0 0 0 1px var(--vs-route-ring, rgba(255, 255, 255, 0.16)), inset 0 1px 2px rgba(0, 0, 0, 0.55), 0 0 4px rgba(255, 255, 255, 0.06);
+  }
+  /* só os estados trocam a cor: a pílula escurece para o apagado, o vermelho, o âmbar e o verde aparecerem */
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route:is(.is-off, .is-bad, .is-pending, .is-tc) {
+    --of-pill: color-mix(in srgb, var(--ch) 30%, #1b1c1f);
+  }
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route.is-off {
+    color: rgba(244, 245, 246, 0.45);
+  }
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route.is-bad {
+    color: rgb(var(--lg-lcd-red));
+  }
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route.is-pending {
+    color: rgb(var(--lg-lcd-amber));
+  }
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route.is-tc {
+    color: rgb(var(--lg-lcd-green));
+  }
+  /* passar o mouse: a pílula escurece a partir da cor dela (e o anel acende na cor de destaque) */
+  :root[data-skin='oficina'] .console-strip .of-top > button.vs-route:hover {
+    background-color: color-mix(in srgb, var(--of-pill) 72%, #000000);
+  }
+  /* "+M" aceso no canto: o canal também manda para o Master (MASTER por canal ligado) */
+  .vs-route-m {
+    flex-shrink: 0;
+    padding: 0 2px;
+    border-radius: 2px;
+    font-family: 'Inter', system-ui, sans-serif;
+    font-size: 7.5px;
+    font-weight: 800;
+    line-height: 10px;
+    letter-spacing: 0.02em;
+    color: #2b1a00;
+    background: #ffbf5c;
+    box-shadow: 0 0 4px rgba(255, 166, 48, 0.6);
+    text-shadow: none;
   }
 }

@@ -20,13 +20,14 @@ import { useStore } from '@/store';
 import { interfaceMissing, masterReservedOutputs } from '@/lib/outputRoute';
 import { isCurrentOutput, isTimecodeTrackId, outputOptions, TIMECODE_TRACK_ID } from '@/lib/timecode';
 import type { Track } from '@/types';
+import type { SelectionScope } from '@/lib/trackSelection';
 import ClickMenuItems from '@/components/ClickMenuItems';
 import { canDeleteTrack, newTrackPlace } from '@/lib/customTracks';
 import { audioEngine } from '@/lib/audioEngine';
 import { isUserGroupId } from '@/lib/userGroups';
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
 import { openVolumeControl } from '@/lib/volumeControlDialog';
-import { collectFolderIds, folderOf } from '@/lib/trackLevelCore';
+import { collectFolderIds } from '@/lib/trackLevelCore';
 
 const DAW_COLORS = [
   '#30d158', // Verde
@@ -72,9 +73,11 @@ interface TrackContextMenuProps {
   x: number;
   y: number;
   onClose: () => void;
+  /** De onde o menu abriu: cor, saída, mudo e solo valem para a seleção dali (timeline ou mixer). */
+  scope?: SelectionScope;
 }
 
-export default function TrackContextMenu({ track, x, y, onClose }: TrackContextMenuProps) {
+export default function TrackContextMenu({ track, x, y, onClose, scope = 'timeline' }: TrackContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
   const tracks = useStore((s) => s.tracks);
   const count = useStore((s) => s.outputChannelCount);
@@ -98,11 +101,11 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
     const ids = collectFolderIds(s.tracks, track.id);
     return s.clips.filter((c) => ids.has(c.trackId)).length;
   });
-  // Controle de volume: abre na pasta (a filha entra pela própria pasta, com a opção "só esta").
-  // Quantas músicas têm áudio na pasta.
+  // Controle de volume: abre na própria trilha clicada (uma filha abre nela, no modo "só esta";
+  // a pasta continua na lista da janela). Quantas músicas têm áudio nessa trilha.
   const levelSongCount = useStore((s) => {
     if (!s.tracks.some((t) => t.id === track.id)) return 0;
-    const ids = collectFolderIds(s.tracks, folderOf(s.tracks, track.id));
+    const ids = collectFolderIds(s.tracks, track.id);
     const songIds = new Set<string>();
     for (const c of s.clips) if (ids.has(c.trackId)) songIds.add(c.songId);
     return songIds.size;
@@ -343,7 +346,7 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
                   key={color}
                   type="button"
                   onClick={() => {
-                    setTrackColor(track.id, color);
+                    setTrackColor(track.id, color, scope);
                     setActiveSubmenu(null);
                     onClose();
                   }}
@@ -460,7 +463,7 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
                     disabled={opt.disabled}
                     onClick={() => {
                       if (!opt.disabled) {
-                        setOutputChannel(track.id, opt.value, opt.stereo);
+                        setOutputChannel(track.id, opt.value, opt.stereo, scope);
                         setActiveSubmenu(null);
                         onClose();
                       }
@@ -569,7 +572,7 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
         <button
           type="button"
           onClick={() => {
-            toggleMute(track.id);
+            toggleMute(track.id, scope);
             onClose();
           }}
           className={`flex-1 py-1 px-2 rounded-lg text-2xs font-bold transition flex items-center justify-center gap-1.5 border ${
@@ -585,7 +588,7 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
         <button
           type="button"
           onClick={() => {
-            toggleSolo(track.id);
+            toggleSolo(track.id, scope);
             onClose();
           }}
           className={`flex-1 py-1 px-2 rounded-lg text-2xs font-bold transition flex items-center justify-center gap-1.5 border ${

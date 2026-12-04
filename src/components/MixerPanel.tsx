@@ -1,13 +1,13 @@
 import { useStore, routableTrackIds } from '@/store';
 import { volumeToDb } from '@/lib/audioEngine';
 import { audioEngine } from '@/lib/audioEngine';
-import { ChevronDown, ChevronUp, Volume2, Wand2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Power, Volume2, Wand2 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { belowTarget, levelTarget, parseTargetLufs, songLevelGain, TARGET_LUFS_MAX, TARGET_LUFS_MIN } from '@/lib/songLevel';
 import { levelProgress, onLevelProgress } from '@/lib/songLevelWatcher';
 import { LedMeter } from '@/components/MeterMask';
-import OutputMenu, { MasterOutputMenu } from '@/components/OutputMenu';
+import OutputMenu, { MasterOutputMenu, useMasterSilenced } from '@/components/OutputMenu';
 import TrackContextMenu from '@/components/TrackContextMenu';
 import type { Track } from '@/types';
 import TimecodeMixerChannel from '@/components/TimecodeMixerChannel';
@@ -18,6 +18,7 @@ import { gainToFader } from '@/lib/faderScale';
 import { useSkin } from '@/lib/useSkin';
 import { beginHistoryGesture, endHistoryGesture, historyGestureStep } from '@/lib/historyGesture';
 import { trackOrderOnScreen, trackPickMode } from '@/lib/trackSelection';
+import { isDragClick, swallowDragClick } from '@/lib/dragClick';
 import { GfCap, GfFaderMeter, GfKey, GfKnob, GfScreen, GfTag } from '@/components/GrafitePieces';
 import { EsCap, EsDbBoxes, EsKey, EsKnob, EsMeter, EsMeterScale, EsName, esTrackColor } from '@/components/EstudioPieces';
 import { OfCap, OfKey, OfKnob, OfMeter, OfName, OfPeak, ofTrackColor } from '@/components/OficinaPieces';
@@ -193,6 +194,7 @@ export function Fader({
   value,
   onChange,
   onDoubleClick,
+  applied,
   width = 24,
   height = 120,
   tone = 'band',
@@ -200,6 +202,11 @@ export function Fader({
   value: number;
   onChange: (v: number) => void;
   onDoubleClick?: () => void;
+  /**
+   * Valor que ficou de verdade depois do onChange. Com vários canais marcados no mixer o grupo para
+   * inteiro quando um encosta no topo ou no fundo: o arrasto segue dali, sem andar no vazio.
+   */
+  applied?: () => number | undefined;
   width?: number;
   height?: number;
   tone?: CapTone;
@@ -225,18 +232,26 @@ export function Fader({
     const startValue = value;
     let lastY = startY;
     let acc = startValue;
+    let moved = false;
     beginHistoryGesture();
 
     const move = (ev: PointerEvent) => {
       const dy = lastY - ev.clientY;
+      if (dy) moved = true;
       lastY = ev.clientY;
       acc += (dy / travel) * 1.5 * (ev.shiftKey ? 0.1 : 1);
       acc = Math.max(0, Math.min(1.5, acc));
-      onChange(Math.round(acc * 1000) / 1000);
+      const wanted = Math.round(acc * 1000) / 1000;
+      onChange(wanted);
+      // o grupo parou antes (um canal encostou no limite): a capa fica junto com ele
+      const got = applied?.();
+      if (got !== undefined && Math.abs(got - wanted) > 0.002) acc = got;
       historyGestureStep();
     };
-    const up = () => {
+    const up = (ev: PointerEvent) => {
       endHistoryGesture();
+      // solto fora da capa: o click que sobra não pode trocar nem apagar a seleção do mixer
+      if (moved) swallowDragClick(ev);
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', up);
       target.removeEventListener('pointercancel', up);
@@ -372,15 +387,24 @@ function panKnobProps(trackId: string, pan: number, setPan: (id: string, v: numb
     onMouseDown: (e: React.MouseEvent) => {
       e.stopPropagation();
       const startX = e.clientX;
+      let moved = false;
       beginHistoryGesture();
       const onMove = (ev: MouseEvent) => {
         // botão já solto e o aviso se perdeu: acaba aqui
         if (!(ev.buttons & 1)) { onUp(); return; }
+        if (ev.clientX !== startX) moved = true;
         const delta = (ev.clientX - startX) / 50;
         setPan(trackId, Math.max(-1, Math.min(1, pan + delta)));
         historyGestureStep();
       };
-      const onUp = () => { endHistoryGesture(); window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+      const onUp = (ev?: MouseEvent) => {
+        endHistoryGesture();
+        // Ir de C a R100 pede 50 px e o knob tem uns 28: o mouse quase sempre sai dele. Solto fora,
+        // o navegador manda o click ao canal ou ao fundo do mixer, e ele não pode mexer na seleção.
+        if (moved && ev) swallowDragClick(ev);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
     },
@@ -410,16 +434,33 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
   onMenu: (track: Track, x: number, y: number) => void;
 }) {
   const track = useStore((s) => s.tracks.find((t) => t.id === trackId));
-  const setVolume = useStore((s) => s.setVolumeLinked);
-  const setPan = useStore((s) => s.setPanLinked);
-  const toggleMute = useStore((s) => s.toggleMuteLinked);
-  const toggleSolo = useStore((s) => s.toggleSoloLinked);
-  const toggleAntiClip = useStore((s) => s.toggleAntiClipLinked);
+  const setVolumeLinked = useStore((s) => s.setVolumeLinked);
+  const setVolumeOne = useStore((s) => s.setVolume);
+  const setPanLinked = useStore((s) => s.setPanLinked);
+  const toggleMuteLinked = useStore((s) => s.toggleMuteLinked);
+  const toggleSoloLinked = useStore((s) => s.toggleSoloLinked);
+  const toggleAntiClipLinked = useStore((s) => s.toggleAntiClipLinked);
   const clearClipIndicator = useStore((s) => s.clearClipIndicator);
-  const isPicked = useStore((s) => s.selectedTrackIds.includes(trackId));
-  const pickTrack = useStore((s) => s.pickTrack);
+  // seleção do mixer, separada da timeline: marcar canais aqui não mexe nas faixas marcadas lá
+  const isPicked = useStore((s) => s.mixerSelectedIds.includes(trackId));
+  const pickMixerChannel = useStore((s) => s.pickMixerChannel);
   // clique escolhe este canal; ⌘ soma ou tira; Shift vai do último clicado até este
-  const onPick = (e: React.MouseEvent) => pickTrack(trackId, trackPickMode(e), trackOrderOnScreen('data-mixer-track'));
+  const onPick = (e: React.MouseEvent) => {
+    // a lista de saída abre num portal, mas o clique nela sobe pela árvore do React até aqui
+    if (!e.currentTarget.contains(e.target as Node)) return;
+    // o click que sobrou de arrastar o pan ou o fader não troca a seleção
+    if (isDragClick(e)) return;
+    pickMixerChannel(trackId, trackPickMode(e), trackOrderOnScreen('data-mixer-track'));
+  };
+  // As ações do canal valem para todos os canais marcados no mixer, cada uma num passo só do
+  // Desfazer. O fader anda junto mantendo a diferença entre eles; o duplo clique leva só este a 0 dB.
+  const setVolume = (id: string, v: number) => setVolumeLinked(id, v, false, 'mixer');
+  const volumeNow = () => useStore.getState().tracks.find((t) => t.id === trackId)?.volume;
+  const resetVolume = () => setVolumeOne(trackId, 0.8);
+  const setPan = (id: string, v: number, absolute?: boolean) => setPanLinked(id, v, absolute, 'mixer');
+  const toggleMute = (id: string) => toggleMuteLinked(id, 'mixer');
+  const toggleSolo = (id: string) => toggleSoloLinked(id, 'mixer');
+  const toggleAntiClip = (id: string) => toggleAntiClipLinked(id, 'mixer');
   const onMenu = (e: React.MouseEvent) => {
     if (!track) return;
     e.preventDefault();
@@ -444,6 +485,7 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
         className={`console-strip of-strip flex flex-col items-center w-[72px] min-w-[72px] cursor-pointer relative ${isSelected ? 'is-selected' : ''}`}
         style={{ '--ch': color } as React.CSSProperties}
         data-mixer-track={track.id}
+        data-selectable="mixer"
         onClick={onPick}
         onContextMenu={onMenu}
       >
@@ -460,7 +502,8 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
           <Fader
             value={track.volume}
             onChange={(v) => setVolume(track.id, v)}
-            onDoubleClick={() => setVolume(track.id, 0.8, true)}
+            onDoubleClick={resetVolume}
+            applied={volumeNow}
             width={16}
             height={OF_FADER_H}
             tone={track.isSubgroup && track.id !== 'track-guia' ? 'band' : 'cue'}
@@ -515,6 +558,7 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
       <div
         className={`console-strip es-strip flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[4px] gap-[3px] cursor-pointer relative ${isSelected ? 'is-selected' : ''}`}
         data-mixer-track={track.id}
+        data-selectable="mixer"
         onClick={onPick}
         onContextMenu={onMenu}
       >
@@ -527,7 +571,8 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
           <Fader
             value={track.volume}
             onChange={(v) => setVolume(track.id, v)}
-            onDoubleClick={() => setVolume(track.id, 0.8, true)}
+            onDoubleClick={resetVolume}
+            applied={volumeNow}
             width={ES_FADER_W}
             height={ES_FADER_H}
             tone={track.isSubgroup && track.id !== 'track-guia' ? 'band' : 'cue'}
@@ -585,6 +630,7 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
         className={`console-strip gf-strip flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[3px] gap-[3px] cursor-pointer relative ${isSelected ? 'is-selected' : ''}`}
         style={{ '--ch': track.color } as React.CSSProperties}
         data-mixer-track={track.id}
+        data-selectable="mixer"
         onClick={onPick}
         onContextMenu={onMenu}
       >
@@ -633,7 +679,8 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
           <Fader
             value={track.volume}
             onChange={(v) => setVolume(track.id, v)}
-            onDoubleClick={() => setVolume(track.id, 0.8, true)}
+            onDoubleClick={resetVolume}
+            applied={volumeNow}
             width={24}
             height={GF_FADER_H}
             tone={track.isSubgroup && track.id !== 'track-guia' ? 'band' : 'cue'}
@@ -657,8 +704,9 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
       className={`console-strip flex flex-col items-center w-[72px] min-w-[72px] border-r border-logic-border-dark py-1.5 px-1 gap-[3px] cursor-pointer transition-colors duration-75 relative
         ${isSelected ? 'is-selected' : ''}`}
       data-mixer-track={track.id}
-        onClick={onPick}
-        onContextMenu={onMenu}
+      data-selectable="mixer"
+      onClick={onPick}
+      onContextMenu={onMenu}
     >
       <OutputMenu track={track} />
 
@@ -677,7 +725,8 @@ const MixerChannel = memo(function MixerChannel({ trackId, index, onMenu: openMe
         <Fader
           value={track.volume}
           onChange={(v) => setVolume(track.id, v)}
-          onDoubleClick={() => setVolume(track.id, 0.8, true)}
+          onDoubleClick={resetVolume}
+          applied={volumeNow}
           width={24}
           height={120}
           tone={track.isSubgroup && track.id !== 'track-guia' ? 'band' : 'cue'}
@@ -733,6 +782,32 @@ function PanKnob({ pan }: { pan: number }) {
   return <VsKnobFace value={(Math.max(-1, Math.min(1, pan)) + 1) / 2} bipolar />;
 }
 
+/**
+ * Tecla liga/desliga do Master, nos 4 visuais: acesa em âmbar ligado, apagada desligado. Desligar
+ * guarda a saída escolhida e religar volta para ela (toggleMasterPower).
+ */
+function MasterPowerKey({ className }: { className: string }) {
+  const on = useStore((s) => !s.masterOutputOff);
+  const silenced = useMasterSilenced();
+  const togglePower = useStore((s) => s.toggleMasterPower);
+  const title = on
+    ? 'Master ligado. Clique para desligar: só os canais com saída própria continuam tocando.'
+    : silenced
+      ? 'Master desligado. Clique para religar na mesma saída de antes.'
+      : 'Master desligado, mas tocando para o show não ficar mudo (há canal sem saída própria na placa). Clique para religar.';
+  return (
+    <button
+      className={`console-key vs-master-power flex items-center justify-center ${className} ${on ? 'is-lit-amber' : ''}`}
+      onClick={(e) => { e.stopPropagation(); togglePower(); }}
+      aria-pressed={on}
+      aria-label={on ? 'Desligar o Master' : 'Ligar o Master'}
+      title={title}
+    >
+      <Power size={13} strokeWidth={2.4} />
+    </button>
+  );
+}
+
 // Altura dos canais com o mixer no tamanho normal (300 px menos o trilho de cima e a borda).
 const BED_H = 271;
 const RAIL_H = 28;
@@ -761,6 +836,19 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
   const clearMasterClipIndicator = useStore((s) => s.clearMasterClipIndicator);
   const masterAntiClip = useStore((s) => !!s.masterAntiClip);
   const toggleMasterAntiClip = useStore((s) => s.toggleMasterAntiClip);
+  // Master calado de verdade: os medidores e o display dele apagam (MASTER DESLIGADO)
+  const masterDark = useMasterSilenced();
+  const clearMixerSelection = useStore((s) => s.clearMixerSelection);
+  // Clique na área vazia do mixer tira a seleção dos canais do mixer (a da timeline fica como está).
+  // A lista de saída aberta fica fora do mixer (no body): clique nela não conta.
+  const onBedClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    if (!e.currentTarget.contains(target)) return;
+    // arrastar o pan e soltar em cima do canal vizinho: o click cai aqui e não pode apagar a seleção
+    if (isDragClick(e)) return;
+    if (target.closest('[data-mixer-track], button, input, [role="button"]')) return;
+    clearMixerSelection();
+  };
   const skin = useSkin();
   // menu da faixa (cor, nome...) aberto com o botão direito num canal
   const [trackMenu, setTrackMenu] = useState<{ track: Track; x: number; y: number } | null>(null);
@@ -843,7 +931,8 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
       {/* Canais */}
       {/* A marca (esquerda) e os VUs (direita) ficam sempre inteiros; com muitos canais só a fileira do
           meio rola para os lados, na timeline e no Modo Show. */}
-      <div className="console-bed flex-1 flex overflow-hidden min-h-0">
+      {/* data-selectable: clicar no mixer não apaga a seleção da timeline (são separadas) */}
+      <div className="console-bed flex-1 flex overflow-hidden min-h-0" data-selectable="mixer" onClick={onBedClick}>
         {/* sobra à esquerda: painel do aparelho, a lateral de metal colada nos canais e a placa da marca */}
         <div ref={leftSideRef} className={`vs-bed-side is-left ${fit ? 'hidden' : `flex-1 ${skin === 'analogica' ? 'min-w-[168px]' : 'min-w-0'} flex`} items-center justify-center`}>
           {skin === 'analogica' && <BrandPlate />}
@@ -864,19 +953,22 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
 
           {skin === 'oficina' ? (
             // Master da Oficina: em cima, cinza, o IGUALAR e o roteamento mágico; embaixo o fader
-            <div className="console-strip of-strip is-master flex flex-col items-center w-[72px] min-w-[72px]" style={{ '--ch': '#8f8f8f' } as React.CSSProperties}>
+            <div className={`console-strip of-strip is-master flex flex-col items-center w-[72px] min-w-[72px] ${masterDark ? 'vs-master-off' : ''}`} style={{ '--ch': '#8f8f8f' } as React.CSSProperties}>
               <div className="of-top w-full flex flex-col items-center gap-[4px] px-[4px] pt-[5px] pb-[6px]">
                 <div className="min-h-[20px] flex items-center justify-center">
                   <LevelMatchButton />
                 </div>
-                <button
-                  className={`console-key flex items-center justify-center w-[26px] h-[24px] ${magicRoutingActive ? 'is-lit-green animate-pulse' : ''}`}
-                  onClick={() => toggleMagicRouting()}
-                  aria-pressed={magicRoutingActive}
-                  title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
-                >
-                  <Wand2 size={12} />
-                </button>
+                <div className="flex items-center gap-[4px]">
+                  <MasterPowerKey className="w-[26px] h-[24px]" />
+                  <button
+                    className={`console-key flex items-center justify-center w-[26px] h-[24px] ${magicRoutingActive ? 'is-lit-green animate-pulse' : ''}`}
+                    onClick={() => toggleMagicRouting()}
+                    aria-pressed={magicRoutingActive}
+                    title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
+                  >
+                    <Wand2 size={12} />
+                  </button>
+                </div>
               </div>
               <div className="w-full flex items-center px-[6px] pt-[3px] h-[15px]" title={`Fader: ${faderDbText(masterVolume)} dB`}>
                 <OfPeak meterId="master" title="Pico da saída agora (dBFS, depois do limiter)" />
@@ -894,6 +986,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
                   <OfMeter
                     id="master"
                     height={OF_FADER_H - 8}
+                    off={masterDark}
                     clipping={masterIsClipping}
                     onClick={() => { if (masterIsClipping) clearMasterClipIndicator(); }}
                   />
@@ -916,18 +1009,21 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
             </div>
           ) : skin === 'estudio' ? (
             // Master da Estúdio: IGUALAR em cima, roteamento mágico, dB, fader, AC e o nome
-            <div className="console-strip es-strip is-master flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[4px] gap-[3px]">
+            <div className={`console-strip es-strip is-master flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[4px] gap-[3px] ${masterDark ? 'vs-master-off' : ''}`}>
               <div className="min-h-[20px] flex items-center justify-center">
                 <LevelMatchButton />
               </div>
-              <button
-                className={`console-key flex items-center justify-center w-[28px] h-[28px] !rounded-full ${magicRoutingActive ? 'is-lit-blue animate-pulse' : ''}`}
-                onClick={() => toggleMagicRouting()}
-                aria-pressed={magicRoutingActive}
-                title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
-              >
-                <Wand2 size={13} />
-              </button>
+              <div className="flex items-center gap-[4px]">
+                <MasterPowerKey className="w-[28px] h-[28px] !rounded-full" />
+                <button
+                  className={`console-key flex items-center justify-center w-[28px] h-[28px] !rounded-full ${magicRoutingActive ? 'is-lit-blue animate-pulse' : ''}`}
+                  onClick={() => toggleMagicRouting()}
+                  aria-pressed={magicRoutingActive}
+                  title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
+                >
+                  <Wand2 size={13} />
+                </button>
+              </div>
               <EsDbBoxes volume={masterVolume} meterId="master" title="Volume do master e pico da saída agora (dBFS, depois do limiter)" />
               <div className="flex items-start gap-[2px] mt-auto">
                 <Fader
@@ -943,6 +1039,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
                   <EsMeter
                     id="master"
                     height={ES_FADER_H - ES_CAP_H}
+                    off={masterDark}
                     clipping={masterIsClipping}
                     onClick={() => { if (masterIsClipping) clearMasterClipIndicator(); }}
                   />
@@ -965,29 +1062,33 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
             </div>
           ) : grafite ? (
             // Master da Grafite: tela vermelha, roteamento mágico, IGUALAR, CLIP e o fader
-            <div className="console-strip gf-strip is-master flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[3px] gap-[3px]">
+            <div className={`console-strip gf-strip is-master flex flex-col items-center w-[72px] min-w-[72px] py-1.5 px-[3px] gap-[3px] ${masterDark ? 'vs-master-off' : ''}`}>
               <div className="min-h-[20px] flex items-center justify-center">
                 <LevelMatchButton />
               </div>
               <MasterOutputMenu>
-                {(route) => (
+                {(route, dark) => (
                   <GfScreen
-                    number={route === 'Desligado' ? 'OFF' : route ?? 'LR'}
+                    number={dark ? 'OFF' : route ?? 'LR'}
                     name="MASTER"
-                    value={faderDbText(masterVolume)}
+                    value={dark ? 'DESLIGADO' : faderDbText(masterVolume)}
+                    unit={dark ? '' : 'dB'}
                     color="#ff4d42"
                     tags={<GfTag on={masterAntiClip} tone="clip">L</GfTag>}
                   />
                 )}
               </MasterOutputMenu>
-              <button
-                className={`console-key flex items-center justify-center w-[28px] h-[28px] !rounded-full ${magicRoutingActive ? 'is-lit-amber animate-pulse' : ''}`}
-                onClick={() => toggleMagicRouting()}
-                aria-pressed={magicRoutingActive}
-                title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
-              >
-                <Wand2 size={13} />
-              </button>
+              <div className="flex items-center gap-[4px]">
+                <MasterPowerKey className="w-[28px] h-[28px] !rounded-full" />
+                <button
+                  className={`console-key flex items-center justify-center w-[28px] h-[28px] !rounded-full ${magicRoutingActive ? 'is-lit-amber animate-pulse' : ''}`}
+                  onClick={() => toggleMagicRouting()}
+                  aria-pressed={magicRoutingActive}
+                  title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
+                >
+                  <Wand2 size={13} />
+                </button>
+              </div>
               <div className="flex gap-[2px] w-full">
                 <GfKey
                   label="ANTI-CLIP"
@@ -1014,6 +1115,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
                   <GfFaderMeter
                     id="master"
                     height={GF_FADER_H - GF_CAP_H}
+                    off={masterDark}
                     clipping={masterIsClipping}
                     onClick={() => { if (masterIsClipping) clearMasterClipIndicator(); }}
                   />
@@ -1024,28 +1126,34 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
           // Master: módulo separado, mais escuro, com capa de fader vermelha.
           // O topo repete as duas linhas dos canais (saída + knob de pan, aqui o LR mágico) para
           // a fita, o fader, a tecla ANTI-CLIP e o M/S caírem nas mesmas alturas dos outros.
-          <div className="console-strip flex flex-col items-center w-[72px] min-w-[72px] bg-black/25 border-l-2 border-black py-1.5 px-1 gap-[3px]">
-          {/* mesma altura do seletor de saída dos canais (2xs: 14px de linha + py-0.5 + borda) */}
-          <div className="h-[20px] flex items-center justify-center text-[9px] font-bold tracking-wider text-logic-text-dim">
-            SAÍDA
-          </div>
+          <div className={`console-strip flex flex-col items-center w-[72px] min-w-[72px] bg-black/25 border-l-2 border-black py-1.5 px-1 gap-[3px] ${masterDark ? 'vs-master-off' : ''}`}>
+          {/* Saída do Master: o mesmo botão de lista dos canais, na mesma altura (2xs: 14px de linha
+              + py-0.5 + borda), para escolher a saída ou Desligado */}
+          <MasterOutputMenu />
 
-          {/* Botão mágico: roteia Guia/Click/Maestro → L (1) e Banda → R (2).
+          {/* Tecla liga/desliga e botão mágico (Guia/Click/Maestro → L (1) e Banda → R (2)).
               h-7 = knob de pan dos canais, para a fita e o fader caírem nas mesmas linhas. */}
-          <button
-            className={`console-key flex items-center justify-center w-7 h-7 !rounded-full ${
-              magicRoutingActive ? 'is-lit-amber animate-pulse' : ''
-            }`}
-            onClick={() => toggleMagicRouting()}
-            aria-pressed={magicRoutingActive}
-            title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
-          >
-            <Wand2 size={14} />
-          </button>
+          <div className="flex items-center gap-1">
+            <MasterPowerKey className="w-7 h-7 !rounded-full" />
+            <button
+              className={`console-key flex items-center justify-center w-7 h-7 !rounded-full ${
+                magicRoutingActive ? 'is-lit-amber animate-pulse' : ''
+              }`}
+              onClick={() => toggleMagicRouting()}
+              aria-pressed={magicRoutingActive}
+              title="Roteamento mágico: Guia/Click/Maestro → L e Banda → R. O timecode não é alterado. Clique novamente para restaurar."
+            >
+              <Wand2 size={14} />
+            </button>
+          </div>
 
           {/* mesma altura da fita dos canais (h-[22px]): a fita do master não pode levantar o fader */}
           <MasterOutputMenu>
-            {(route) => <div className="console-tape console-lcdname w-full h-[22px] flex items-center justify-center px-1.5 text-[11.5px] tracking-wide whitespace-nowrap">{route ?? 'MASTER'}</div>}
+            {(route, dark) => (
+              <div className="console-tape console-lcdname w-full h-[22px] flex items-center justify-center px-1.5 text-[11.5px] tracking-wide whitespace-nowrap">
+                {dark ? <><span>MASTER</span><span>DESLIGADO</span></> : route ?? 'MASTER'}
+              </div>
+            )}
           </MasterOutputMenu>
 
           <div className="flex gap-[3px] items-end">
@@ -1067,6 +1175,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
             <LedMeter
               stereo
               id="master"
+              off={masterDark}
               clipping={masterIsClipping}
               onClick={() => { if (masterIsClipping) clearMasterClipIndicator(); }}
               title={masterIsClipping ? 'Clique para apagar o indicador de clip' : undefined}
@@ -1106,7 +1215,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
         </div>
       </div>
       {trackMenu && (
-        <TrackContextMenu track={trackMenu.track} x={trackMenu.x} y={trackMenu.y} onClose={() => setTrackMenu(null)} />
+        <TrackContextMenu track={trackMenu.track} x={trackMenu.x} y={trackMenu.y} onClose={() => setTrackMenu(null)} scope="mixer" />
       )}
     </div>
   );

@@ -42,12 +42,14 @@ test('a timeline e o mixer usam a seleção de várias faixas, na ordem da tela'
   assert.match(tl, /pickTrack\(track\.id, trackPickMode\(e\), trackOrderOnScreen\('data-track-row'\)\)/);
   assert.match(tl, /data-track-row=\{track\.id\}/);
   const mx = fs.readFileSync(new URL('../src/components/MixerPanel.tsx', import.meta.url), 'utf8');
-  assert.match(mx, /pickTrack\(trackId, trackPickMode\(e\), trackOrderOnScreen\('data-mixer-track'\)\)/);
+  // o mixer tem a seleção dele, separada da timeline
+  assert.match(mx, /pickMixerChannel\(trackId, trackPickMode\(e\), trackOrderOnScreen\('data-mixer-track'\)\)/);
   assert.equal((mx.match(/data-mixer-track=\{track\.id\}/g) ?? []).length, 4, 'em todas as skins');
   // botão direito no canal abre o menu da faixa (cor, nome...)
   assert.match(mx, /<TrackContextMenu track=\{trackMenu\.track\}/);
   const store = fs.readFileSync(new URL('../src/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /selectTrack: \(id\) => set\(\{ selectedTrackId: id, selectedTrackIds: id \? \[id\] : \[\] \}\),/);
+  // escolher uma faixa marca só ela; o atalho de faixa passa a valer para a seleção da timeline
+  assert.match(store, /selectTrack: \(id\) => set\(id\s*\? \{ selectedTrackId: id, selectedTrackIds: \[id\], lastPickScope: 'timeline' \}\s*: \{ selectedTrackId: null, selectedTrackIds: \[\] \}\),/);
 });
 
 test('volume e cor andam juntos em todas as faixas selecionadas', async () => {
@@ -91,10 +93,12 @@ test('tudo em grupo: mudo, solo, anti-clip, balanço e saída valem para as sele
     assert.match(store, new RegExp(`${a}: \\(`), a);
   }
   assert.match(store, /const mute = !clicked\.mute;/, 'todas ficam como a clicada ficou');
-  assert.match(store, /if \(isTimecodeTrackId\(trackId\)\) return;\n\s+const others/, 'a saída do timecode não vai para o grupo');
+  assert.match(store, /const ids = isTimecodeTrackId\(trackId\)\s*\?\s*\[trackId\]/, 'a saída do timecode não vai para o grupo');
   const mixer = read('src/components/MixerPanel.tsx');
   for (const a of ['setPanLinked', 'toggleMuteLinked', 'toggleSoloLinked', 'toggleAntiClipLinked']) assert.match(mixer, new RegExp(`s\\.${a}\\)`), a);
-  assert.match(mixer, /setVolume\(track\.id, 0\.8, true\)/, 'duplo clique põe todas em 0 dB');
+  // no mixer o duplo clique no fader leva só o canal clicado a 0 dB, em todos os visuais
+  assert.match(mixer, /const resetVolume = \(\) => setVolumeOne\(trackId, 0\.8\);/, 'duplo clique: só o clicado');
+  assert.equal((mixer.match(/onDoubleClick=\{resetVolume\}/g) ?? []).length, 4, 'nos 4 visuais');
   const timeline = read('src/components/TimelinePanel.tsx');
   assert.match(timeline, /s\.toggleMuteLinked\)/);
   assert.match(timeline, /s\.toggleSoloLinked\)/);

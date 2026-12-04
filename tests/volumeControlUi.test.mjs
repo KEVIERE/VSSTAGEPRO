@@ -1,7 +1,7 @@
 // Janela do Controle de volume (src/components/VolumeControlDialog.tsx), lida do código: título
 // com o nome da trilha, tecla âmbar que nunca diz IGUALAR, teclado (Esc fecha, Desfazer passa),
 // bloqueios, alvo vazio, cores das skins, entradas pelo menu e pelo botão direito, e a janela
-// abrindo na pasta da trilha clicada.
+// abrindo na trilha clicada (uma filha abre nela, no modo "só esta", com a pasta na lista).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -55,13 +55,69 @@ const clips = [
   { id: 'c3', trackId: 'track-timecode', songId: 's1' },
 ];
 
-test('abre na pasta: filha clicada abre a pasta; sem trilha, a selecionada ou a primeira com áudio; nunca o timecode', () => {
-  assert.equal(ui.firstUnit(tracks, clips, 'violao-2', null), 'track-violoes', 'filha abre na pasta');
+test('abre na trilha clicada: filha abre nela ("só esta"); sem trilha, a pasta da selecionada ou a primeira com áudio; nunca o timecode', () => {
+  assert.equal(ui.firstUnit(tracks, clips, 'violao-2', null), 'violao-2', 'filha abre direto nela, não na pasta');
+  assert.equal(ui.firstUnit(tracks, clips, 'violao-1', 'track-click'), 'violao-1', 'a clicada vale mais que a selecionada');
+  assert.equal(ui.firstUnit(tracks, clips, 'track-violoes', null), 'track-violoes', 'a pasta clicada abre na pasta');
   assert.equal(ui.firstUnit(tracks, clips, 'track-sanfonas', null), 'track-sanfonas');
   assert.equal(ui.firstUnit(tracks, clips, undefined, 'violao-1'), 'track-violoes', 'menu: pasta da trilha selecionada');
   assert.equal(ui.firstUnit(tracks, clips, 'track-timecode', 'track-timecode'), 'track-click', 'timecode não: a primeira com áudio');
   assert.equal(ui.firstUnit(tracks, clips, null, null), 'track-click', 'a primeira com áudio na ordem da tela');
   assert.equal(ui.firstUnit(tracks, [], null, null), 'track-guia', 'sem áudio nenhum: a primeira trilha');
+});
+
+test('filha de multigrupo (Percussão: pandeirola, zabumba, bongô, congas): abre na zabumba e a lista ainda oferece a pasta', () => {
+  const perc = [
+    T('track-timecode', 'TIMECODE (LTC)'),
+    T('track-click', 'Click'),
+    T('track-perc', 'Percussão', { children: ['pandeirola', 'zabumba', 'bongo', 'congas'] }),
+    T('pandeirola', 'Pandeirola', { parentId: 'track-perc' }),
+    T('zabumba', 'Zabumba', { parentId: 'track-perc' }),
+    T('bongo', 'Bongô', { parentId: 'track-perc' }),
+    T('congas', 'Congas', { parentId: 'track-perc', children: ['conga-alta'] }),
+    T('conga-alta', 'Conga alta', { parentId: 'congas' }),
+  ];
+  const pclips = [
+    { id: 'p1', trackId: 'zabumba', songId: 's1' },
+    { id: 'p2', trackId: 'conga-alta', songId: 's1' },
+    { id: 'p3', trackId: 'track-click', songId: 's1' },
+  ];
+  // botão direito na Zabumba: a janela abre nela, não na Percussão
+  const unit = ui.firstUnit(perc, pclips, 'zabumba', null);
+  assert.equal(unit, 'zabumba');
+  // a lista sai da pasta da trilha aberta: a Percussão inteira continua na lista, logo acima da Zabumba
+  const ids = Array.from(ui.unitOptions(perc, pclips, folderOf(perc, unit)), (o) => o.id);
+  const at = ids.indexOf('track-perc');
+  assert.ok(at >= 0, 'a pasta continua na lista');
+  assert.deepEqual(ids.slice(at, at + 6), ['track-perc', 'pandeirola', 'zabumba', 'bongo', 'congas', 'conga-alta']);
+  const zab = ui.unitOptions(perc, pclips, 'track-perc').find((o) => o.id === 'zabumba');
+  assert.equal(zab.label, 'Percussão: só Zabumba', 'a opção da filha diz "só"');
+  // neta (Conga alta, dentro de Congas): abre nela e aparece na lista da Percussão
+  assert.equal(ui.firstUnit(perc, pclips, 'conga-alta', null), 'conga-alta');
+  assert.ok(ids.includes('conga-alta'));
+  // pelo menu Editar (sem trilha clicada), a selecionada ainda abre na pasta dela
+  assert.equal(ui.firstUnit(perc, pclips, undefined, 'zabumba'), 'track-perc');
+});
+
+test('modo "só esta": sugestão, análise, Aplicar com o limitador e Voltar ao original usam a trilha aberta', () => {
+  // a janela nasce na clicada (pelo menu Editar, na do último clique, timeline ou mixer) e a lista vem da pasta dela
+  assert.match(src, /return firstUnit\(st\.tracks, st\.clips, request\.trackId, trackCommandTarget\(st\)\?\.id \?\? null\);/);
+  assert.match(src, /const folderId = unitTrack \? folderOf\(tracks, unitTrack\.id\) : null;/);
+  assert.match(src, /unitOptions\(tracks, clips, folderId\)/);
+  // a rota e o pan são da pasta; a medida, a sugestão, a análise e o limitador, da filha
+  assert.match(src, /routeFormat\(\{ tracks, magicRoutingActive, masterOutputChannel, masterOutputStereo \}, folderId, unitId\)/);
+  assert.match(src, /unitContext\(tracks, unitId, lrMasterActive\)/);
+  assert.match(src, /unitReference\(tracks, unitId, /);
+  assert.match(src, /void analyzeUnit\(unitId\)/);
+  assert.match(src, /applyVolumeTarget\(\{\s*unitId,/);
+  assert.match(src, /const isFolder = unitId === folder\.id;/);
+  assert.match(src, /clearVolumeMatch\(ids, isFolder \? null : \[unitId\]\)/, 'Voltar ao original tira só o da filha');
+  assert.match(src, /const child = isFolder \? null : \{ name: unitName, folder: folder\.name \};/, 'a coluna Pico diz que é a saída da pasta');
+  assert.match(src, /<UnitBody\s+key=\{unitId\}/, 'trocar entre filha e pasta refaz a janela');
+  // o botão direito conta as músicas da trilha clicada (a que a janela abre), não as da pasta
+  const ctxMenu = read('src/components/TrackContextMenu.tsx');
+  assert.match(ctxMenu, /const levelSongCount = useStore\(\(s\) => \{[\s\S]{0,120}const ids = collectFolderIds\(s\.tracks, track\.id\);/);
+  assert.ok(!/folderOf\(s\.tracks, track\.id\)/.test(ctxMenu), 'nada sobe para a pasta no botão direito');
 });
 
 test('lista de trilhas: ordem da tela, sem o timecode, "(sem áudio)" e as filhas logo abaixo da pasta escolhida', () => {

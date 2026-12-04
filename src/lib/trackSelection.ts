@@ -4,6 +4,12 @@
 
 export type TrackPickMode = 'single' | 'toggle' | 'range';
 
+/**
+ * De qual seleção a ação em grupo vale: a da timeline ou a do mixer. As duas são separadas
+ * (escolher canais no mixer não mexe nas faixas marcadas na timeline, e o contrário também).
+ */
+export type SelectionScope = 'timeline' | 'mixer';
+
 export function trackPickMode(e: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }): TrackPickMode {
   if (e.shiftKey) return 'range';
   if (e.metaKey || e.ctrlKey) return 'toggle';
@@ -64,6 +70,30 @@ export function linkedVolumes(
     if (!ids.includes(t.id) || t.faderLocked) continue;
     out.set(t.id, t.id === id ? clamp(volume) : clamp(t.volume + delta));
   }
+  return out;
+}
+
+/**
+ * Fader do mixer com vários canais selecionados: todos andam o mesmo tanto e a diferença entre eles
+ * fica. O passo é limitado para nenhum passar do topo (1,5) nem do fundo (0): quando um encosta,
+ * o grupo inteiro para ali. Canal com o fader travado fica onde está.
+ */
+export function groupVolumes(
+  tracks: { id: string; volume: number; faderLocked?: boolean }[],
+  ids: string[],
+  id: string,
+  volume: number,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  const moved = tracks.find((t) => t.id === id);
+  if (!moved) return out;
+  const group = tracks.filter((t) => ids.includes(t.id) && !t.faderLocked);
+  if (group.length === 0) return out;
+  const lowest = Math.max(0, Math.min(...group.map((t) => t.volume)));
+  const highest = Math.min(1.5, Math.max(...group.map((t) => t.volume)));
+  const wanted = Math.max(0, Math.min(1.5, volume)) - moved.volume;
+  const delta = Math.max(-lowest, Math.min(1.5 - highest, wanted));
+  for (const t of group) out.set(t.id, Math.max(0, Math.min(1.5, Math.round((t.volume + delta) * 1000) / 1000)));
   return out;
 }
 

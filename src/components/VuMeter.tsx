@@ -7,6 +7,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { meterLevel, subscribeMeters } from '@/lib/meterBus';
 import { audioEngine } from '@/lib/audioEngine';
+import { useMasterSilenced } from '@/components/OutputMenu';
 
 export const VU_REF_DBFS = -12;
 const VU_MIN = -20;
@@ -194,9 +195,16 @@ function loudnessIdle(running: boolean, lu: { momentary: number; shortTerm: numb
   return !running && lufsText(lu.momentary) === '--' && lufsText(lu.shortTerm) === '--';
 }
 
+/** Silêncio no visor do loudness ("--" no M e no S). */
+const LOUDNESS_SILENT = { momentary: -Infinity, shortTerm: -Infinity };
+
 /** Visor do loudness do master (momentâneo e curto, em LUFS). */
 function LoudnessReadout() {
-  const [lu, setLu] = useState({ momentary: -Infinity, shortTerm: -Infinity });
+  // Master calado de verdade: nada sai dele, então o M e o S ficam em "--" como os ponteiros (o
+  // motor também para de medir; aqui apaga na hora, sem esperar a próxima leitura)
+  const dark = useMasterSilenced();
+  const [measured, setLu] = useState(LOUDNESS_SILENT);
+  const lu = dark ? LOUDNESS_SILENT : measured;
   useEffect(() => {
     let id = 0;
     const read = () => {
@@ -211,7 +219,12 @@ function LoudnessReadout() {
     return () => { off(); window.clearInterval(id); };
   }, []);
   return (
-    <div className="vu-clock" title="Loudness do master em LUFS (M: últimos 400 ms; S: últimos 3 s), medido na saída do Master como as plataformas medem.">
+    <div
+      className="vu-clock"
+      title={dark
+        ? 'Master desligado: nada sai dele, e o loudness fica apagado. Religue na tecla liga/desliga do Master.'
+        : 'Loudness do master em LUFS (M: últimos 400 ms; S: últimos 3 s), medido na saída do Master como as plataformas medem.'}
+    >
       <div className="vu-lufs">
         <span className="vu-clock-label">LUFS</span>
         <span className="vu-lufs-item">M <b className={`is-${lufsTone(lu.momentary)}`}>{lufsText(lu.momentary)}</b></span>

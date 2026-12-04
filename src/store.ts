@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { linkedTrackIds, linkedVolumes, nextTrackSelection, type TrackPickMode } from '@/lib/trackSelection';
+import { groupVolumes, linkedTrackIds, linkedVolumes, nextTrackSelection, type SelectionScope, type TrackPickMode } from '@/lib/trackSelection';
 import { NEUTRAL_TRACK_COLOR } from '@/lib/trackColors';
 import { temporal } from 'zundo';
 import { keepsPersonRoute } from '@/lib/routeReview';
@@ -37,7 +37,8 @@ import { applyHeaders, autoBlockName, blockHeaders, orderBlocks, resolveBlocks }
 import { customTrackIds, duplicateTrackName, instrumentTrackIn, mergeCustomChildren, newTrackPlace, uniqueTrackName, canDeleteTrack } from '@/lib/customTracks';
 import { reorderChildren } from '@/lib/trackOrder';
 import { DEFAULT_MASTER_OUTPUT, interfaceMissing, masterReservedOutputs, normalizeMasterOutput } from '@/lib/outputRoute';
-import { isPairStart, isTimecodeTrackId, masterHitsTimecode, makeTimecodeTrack, NO_OUTPUT, TIMECODE_TRACK_ID, trackOutputs, usedOutputs, withTimecodeFirst } from '@/lib/timecode';
+import { trackAlsoMaster } from '@/lib/routeDisplay';
+import { isPairStart, isTimecodeTrackId, masterHitsTimecode, masterOutputOptions, makeTimecodeTrack, NO_OUTPUT, TIMECODE_TRACK_ID, trackOutputs, usedOutputs, withTimecodeFirst } from '@/lib/timecode';
 
 function migrateSongRegions(song: Song): Song {
   if (song.regions) return song.markers ? { ...song, markers: undefined } : song;
@@ -121,6 +122,19 @@ interface ProjectStateExt {
   timelineLocked: boolean;
   /** Gravação ativa na faixa Maestro */
   recordingMaestro: { isRecording: boolean; songId: string; startTime: number; inputDeviceId?: string } | null;
+  /**
+   * Canais marcados no mixer (⌘ soma ou tira, Shift marca um trecho). Separada da seleção da
+   * timeline, e só da tela: não entra no Desfazer nem no arquivo do projeto.
+   */
+  mixerSelectedIds: string[];
+  /** Canal de onde o Shift + clique do mixer conta (o último clicado sem Shift). */
+  mixerSelectAnchor: string | null;
+  /**
+   * Onde foi o último clique numa faixa: na timeline ou num canal do mixer. Os atalhos de faixa
+   * (mudo, solo, duplicar) e o Editar > Controle de volume valem para a seleção dali
+   * (trackCommandTarget). Só da tela: fora do Desfazer e do arquivo.
+   */
+  lastPickScope: SelectionScope;
 }
 
 function normalizeLyricMaps(raw: unknown): ProjectState['lyricMaps'] {
@@ -158,6 +172,9 @@ const INITIAL_STATE: ProjectState & ProjectStateExt = {
   snapStep: 'beat',
   timelineLocked: false,
   recordingMaestro: null,
+  mixerSelectedIds: [],
+  mixerSelectAnchor: null,
+  lastPickScope: 'timeline',
   clips: [],
   songs: [],
   blocks: [],
@@ -258,6 +275,10 @@ interface StoreActions {
   selectTrack: (id: string | null) => void;
   /** Clique numa faixa com ⌘ (soma ou tira) ou Shift (trecho até ela), na ordem da tela. */
   pickTrack: (id: string, mode: TrackPickMode, order: string[]) => void;
+  /** Clique num canal do mixer: só ele, ⌘ soma ou tira, Shift marca da âncora até ele (ordem dos canais na tela). */
+  pickMixerChannel: (id: string, mode: TrackPickMode, order: string[]) => void;
+  /** Clique na área vazia do mixer: nenhum canal marcado. */
+  clearMixerSelection: () => void;
   selectSong: (id: string | null) => void;
   selectClip: (id: string | null, additive?: boolean) => void;
   selectClips: (ids: string[]) => void;
@@ -277,18 +298,25 @@ interface StoreActions {
   /**
    * Volume pelo fader ou knob da tela: com várias faixas selecionadas, todas andam juntas (cada uma
    * do seu ponto). `absolute` (duplo clique): todas vão para o mesmo valor.
+   * `scope`: de qual seleção (timeline ou mixer). No mixer o grupo mantém a diferença entre os
+   * canais e para inteiro quando um encosta no topo ou no fundo.
    */
-  setVolumeLinked: (trackId: string, volume: number, absolute?: boolean) => void;
+  setVolumeLinked: (trackId: string, volume: number, absolute?: boolean, scope?: SelectionScope) => void;
   /** Balanço pelo knob da tela, com as selecionadas andando juntas; `absolute` põe todas no valor. */
-  setPanLinked: (trackId: string, pan: number, absolute?: boolean) => void;
+  setPanLinked: (trackId: string, pan: number, absolute?: boolean, scope?: SelectionScope) => void;
   /** Mudo, solo e anti-clip pela tela: as selecionadas ficam todas como a clicada ficou. */
-  toggleMuteLinked: (trackId: string) => void;
-  toggleSoloLinked: (trackId: string) => void;
-  toggleAntiClipLinked: (trackId: string) => void;
-  /** Saída pela tela: as selecionadas vão todas para a mesma saída (cada uma dentro das regras). */
-  setOutputChannelLinked: (trackId: string, channel: number, stereo?: boolean) => void;
+  toggleMuteLinked: (trackId: string, scope?: SelectionScope) => void;
+  toggleSoloLinked: (trackId: string, scope?: SelectionScope) => void;
+  toggleAntiClipLinked: (trackId: string, scope?: SelectionScope) => void;
+  /** Saída pela tela: as selecionadas vão todas para a mesma saída (cada uma dentro das regras). Um passo só no Desfazer. */
+  setOutputChannelLinked: (trackId: string, channel: number, stereo?: boolean, scope?: SelectionScope) => void;
+  /**
+   * Chave MASTER do roteamento: o canal com saída própria sai nela e também no Master (`on`), ou só
+   * nela. Vale para os marcados (`scope`) que têm saída própria; o timecode nunca. Um passo só no Desfazer.
+   */
+  setAlsoMasterLinked: (trackId: string, on: boolean, scope?: SelectionScope) => void;
   /** Cor pelo menu da faixa: com várias faixas selecionadas, todas mudam juntas. */
-  setTrackColorLinked: (trackId: string, color: string) => void;
+  setTrackColorLinked: (trackId: string, color: string, scope?: SelectionScope) => void;
   renameTrack: (trackId: string, name: string) => void;
   moveTrackToFolder: (trackId: string, targetFolderId: string | null) => void;
   /** stereo = usa o par N/N+1 da interface em vez da saída mono N */
@@ -458,6 +486,11 @@ interface StoreActions {
   setMasterOutput: (channel: number, stereo: boolean) => void;
   /** Desliga o Master: só os canais com saída própria continuam tocando. */
   setMasterOutputOff: () => void;
+  /**
+   * Tecla liga/desliga do Master. Desligar guarda a saída escolhida; religar volta para ela (ou para
+   * a primeira saída livre, se a de antes ficou impossível), para o Master nunca ficar sem voltar.
+   */
+  toggleMasterPower: () => void;
   setMasterVolume: (volume: number) => void;
   clearClipIndicator: (trackId: string) => void;
   setLevelMatch: (on: boolean) => void;
@@ -493,6 +526,60 @@ interface StoreActions {
 }
 
 export type Store = ProjectState & ProjectStateExt & StoreActions;
+
+/** Faixas marcadas na seleção pedida: a da timeline ou a do mixer (são separadas). */
+function selectionOf(s: Pick<Store, 'selectedTrackIds' | 'mixerSelectedIds'>, scope: SelectionScope): string[] {
+  return scope === 'mixer' ? s.mixerSelectedIds : s.selectedTrackIds;
+}
+
+/**
+ * Faixa dos atalhos de faixa (mudo, solo, duplicar) e do Editar > Controle de volume: a do último
+ * clique, com a seleção de onde ele foi. Clicou no mixer: o canal clicado e os marcados no mixer
+ * (não a faixa marcada na timeline, que pode ser outra, como a Guia ou o Click no meio do show).
+ * Nada marcado ali: null, e o atalho não faz nada.
+ */
+export function trackCommandTarget(
+  s: Pick<Store, 'lastPickScope' | 'selectedTrackId' | 'mixerSelectAnchor'>,
+): { id: string; scope: SelectionScope } | null {
+  if (s.lastPickScope === 'mixer') return s.mixerSelectAnchor ? { id: s.mixerSelectAnchor, scope: 'mixer' } : null;
+  return s.selectedTrackId ? { id: s.selectedTrackId, scope: 'timeline' } : null;
+}
+
+type OutputRules = Pick<Store, 'tracks' | 'masterOutputChannel' | 'masterOutputStereo' | 'magicRoutingActive' | 'outputChannelCount' | 'audioInterface' | 'audioInterfaceConnected'>;
+
+/**
+ * Faixas com a saída nova de `trackId`, ou null quando a regra não deixa (par que não começa em
+ * ímpar, saída do timecode, timecode no Master ou numa saída já usada). Sem tela, para o grupo
+ * aplicar a mesma regra a cada canal num passo só.
+ */
+function tracksWithOutput(s: OutputRules, trackId: string, channel: number, stereo: boolean): Track[] | null {
+  const tc = s.tracks.find((t) => t.id === TIMECODE_TRACK_ID);
+  // Master e "Sem Saída" não têm par estéreo
+  const pair = stereo && channel > 0;
+  if (isTimecodeTrackId(trackId)) {
+    // o sinal de timecode é mono, nunca vai para o Master nem divide saída com a música
+    if (pair) return null;
+    const masterOuts = masterReservedOutputs({
+      channel: s.masterOutputChannel, stereo: s.masterOutputStereo, magic: s.magicRoutingActive, outputCount: s.outputChannelCount,
+      interfaceMissing: interfaceMissing(s.audioInterface, s.audioInterfaceConnected),
+    });
+    if (channel !== NO_OUTPUT && (channel <= 0 || usedOutputs(s.tracks, trackId, masterOuts).has(channel))) return null;
+  } else if (pair && !isPairStart(channel)) {
+    // pares estéreo só 1/2, 3/4, 5/6… (NO_OUTPUT = faixa desligada, não sai em lugar nenhum)
+    return null;
+  } else if (tc && tc.outputChannel > 0 && trackOutputs({ outputChannel: channel, outputStereo: pair }).includes(tc.outputChannel)) {
+    return null;
+  }
+  return s.tracks.map((t) => {
+    if (t.id !== trackId) return t;
+    if (channel > 0) return { ...t, outputChannel: channel, outputStereo: pair };
+    // Master ou Desligado: o MASTER por canal não diz nada e a tecla some. Ele sai daqui, senão
+    // ficava escondido e voltava sozinho na próxima saída própria (a Guia ia ao PA sem ninguém
+    // ligar o MASTER de novo). O LR mágico e a placa fora do ar não passam por aqui: guardam.
+    const { alsoMaster: _gone, ...rest } = t;
+    return { ...rest, outputChannel: channel, outputStereo: pair };
+  });
+}
 
 /**
  * Quantas ações o Desfazer guarda.
@@ -919,6 +1006,7 @@ function reconcileState(s: { tracks: Track[]; clips: AudioClip[]; userGroups?: U
               visible: true,
               outputChannel: prev?.outputChannel ?? 0,
               outputStereo: prev?.outputStereo,
+              alsoMaster: prev?.alsoMaster,
               meterLevel: 0,
               clipIndicator: false,
               clipPeak: 0,
@@ -1043,11 +1131,25 @@ export const useStore = create<Store>()(
           },
         };
       }),
-      selectTrack: (id) => set({ selectedTrackId: id, selectedTrackIds: id ? [id] : [] }),
+      // escolher uma faixa na timeline faz os atalhos de faixa valerem para a seleção dela
+      selectTrack: (id) => set(id
+        ? { selectedTrackId: id, selectedTrackIds: [id], lastPickScope: 'timeline' }
+        : { selectedTrackId: null, selectedTrackIds: [] }),
       pickTrack: (id, mode, order) => set((s) => {
         const next = nextTrackSelection(s.selectedTrackIds, s.selectedTrackId, id, mode, order);
-        return { selectedTrackIds: next.ids, selectedTrackId: next.anchor };
+        return { selectedTrackIds: next.ids, selectedTrackId: next.anchor, lastPickScope: 'timeline' };
       }),
+      pickMixerChannel: (id, mode, order) => set((s) => {
+        const next = nextTrackSelection(s.mixerSelectedIds, s.mixerSelectAnchor, id, mode, order);
+        // a mesma seleção de agora: nada muda e o mixer não redesenha
+        if (next.anchor === s.mixerSelectAnchor && sameSelection(next.ids, s.mixerSelectedIds)) {
+          return s.lastPickScope === 'mixer' ? s : { lastPickScope: 'mixer' };
+        }
+        return { mixerSelectedIds: next.ids, mixerSelectAnchor: next.anchor, lastPickScope: 'mixer' };
+      }),
+      clearMixerSelection: () => set((s) => (s.mixerSelectedIds.length === 0 && !s.mixerSelectAnchor
+        ? s
+        : { mixerSelectedIds: [], mixerSelectAnchor: null })),
       selectSong: (id) => set((s) => {
         if (id === s.selectedSongId || s.transport.isPlaying) return { selectedSongId: id };
         // trocar de música parada/pausada leva o cursor para o início da nova música
@@ -1193,16 +1295,17 @@ export const useStore = create<Store>()(
       setVolume: (trackId, volume) => set((s) => ({ tracks: s.tracks.map((t) => t.id === trackId && !t.faderLocked ? { ...t, volume: Math.max(0, Math.min(1.5, volume)) } : t) })),
       setPan: (trackId, pan) => set((s) => ({ tracks: s.tracks.map((t) => t.id === trackId ? { ...t, pan: Math.max(-1, Math.min(1, pan)) } : t) })),
       setTrackColor: (trackId, color) => set((s) => ({ tracks: s.tracks.map((t) => t.id === trackId ? { ...t, color } : t) })),
-      setVolumeLinked: (trackId, volume, absolute = false) => set((s) => {
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+      setVolumeLinked: (trackId, volume, absolute = false, scope = 'timeline') => set((s) => {
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
+        // no mixer o grupo mantém a diferença entre os canais (para inteiro no topo ou no fundo)
         const next = absolute
           ? new Map(s.tracks.filter((t) => ids.includes(t.id) && !t.faderLocked).map((t) => [t.id, Math.max(0, Math.min(1.5, volume))]))
-          : linkedVolumes(s.tracks, ids, trackId, volume);
+          : scope === 'mixer' ? groupVolumes(s.tracks, ids, trackId, volume) : linkedVolumes(s.tracks, ids, trackId, volume);
         if (next.size === 0) return {};
         return { tracks: s.tracks.map((t) => next.has(t.id) && next.get(t.id) !== t.volume ? { ...t, volume: next.get(t.id)! } : t) };
       }),
-      setPanLinked: (trackId, pan, absolute = false) => set((s) => {
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+      setPanLinked: (trackId, pan, absolute = false, scope = 'timeline') => set((s) => {
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
         const clicked = s.tracks.find((t) => t.id === trackId);
         if (!clicked) return {};
         const clamp = (v: number) => Math.max(-1, Math.min(1, Math.round(v * 1000) / 1000));
@@ -1213,24 +1316,24 @@ export const useStore = create<Store>()(
             : t),
         };
       }),
-      toggleMuteLinked: (trackId) => set((s) => {
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+      toggleMuteLinked: (trackId, scope = 'timeline') => set((s) => {
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
         const clicked = s.tracks.find((t) => t.id === trackId);
         if (!clicked) return {};
         const mute = !clicked.mute;
         return { tracks: s.tracks.map((t) => ids.includes(t.id) ? { ...t, mute } : t) };
       }),
-      toggleSoloLinked: (trackId) => set((s) => {
+      toggleSoloLinked: (trackId, scope = 'timeline') => set((s) => {
         if (isTimecodeTrackId(trackId)) return s;
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
         const clicked = s.tracks.find((t) => t.id === trackId);
         if (!clicked) return {};
         const solo = !clicked.solo;
         return { tracks: s.tracks.map((t) => ids.includes(t.id) && !isTimecodeTrackId(t.id) ? { ...t, solo } : t) };
       }),
-      toggleAntiClipLinked: (trackId) => set((s) => {
+      toggleAntiClipLinked: (trackId, scope = 'timeline') => set((s) => {
         if (isTimecodeTrackId(trackId)) return s;
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
         const clicked = s.tracks.find((t) => t.id === trackId);
         if (!clicked) return {};
         const on = !clicked.antiClip;
@@ -1241,24 +1344,32 @@ export const useStore = create<Store>()(
           }),
         };
       }),
-      setOutputChannelLinked: (trackId, channel, stereo = false) => {
-        const ids = linkedTrackIds(get().selectedTrackIds, trackId);
+      setOutputChannelLinked: (trackId, channel, stereo = false, scope = 'timeline') => set((s) => {
         // a clicada primeiro; as outras seguem com as mesmas regras de cada uma (o timecode não
-        // entra num grupo de música). Um passo só no Desfazer.
-        get().setOutputChannel(trackId, channel, stereo);
-        if (isTimecodeTrackId(trackId)) return;
-        const others = ids.filter((id) => id !== trackId && !isTimecodeTrackId(id));
-        if (others.length === 0) return;
-        const history = useStore.temporal.getState();
-        history.pause();
-        try {
-          for (const id of others) get().setOutputChannel(id, channel, stereo);
-        } finally {
-          history.resume();
-        }
-      },
-      setTrackColorLinked: (trackId, color) => set((s) => {
-        const ids = linkedTrackIds(s.selectedTrackIds, trackId);
+        // entra num grupo de música). Tudo numa mudança só: um passo no Desfazer, mesmo quando a
+        // clicada já estava nessa saída e só as outras mudam.
+        const ids = isTimecodeTrackId(trackId)
+          ? [trackId]
+          : [trackId, ...linkedTrackIds(selectionOf(s, scope), trackId).filter((id) => id !== trackId && !isTimecodeTrackId(id))];
+        let tracks = s.tracks;
+        for (const id of ids) tracks = tracksWithOutput({ ...s, tracks }, id, channel, stereo) ?? tracks;
+        return tracks === s.tracks ? s : { tracks };
+      }),
+      setAlsoMasterLinked: (trackId, on, scope = 'timeline') => set((s) => {
+        if (isTimecodeTrackId(trackId)) return s;
+        // a clicada e as marcadas que têm saída própria; o timecode, as trilhas de dentro (tocam pela
+        // pasta) e os canais no Master ou desligados ficam como estão
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
+        let changed = false;
+        const tracks = s.tracks.map((t) => {
+          if (!ids.includes(t.id) || isTimecodeTrackId(t.id) || t.parentId || t.outputChannel <= 0 || trackAlsoMaster(t) === on) return t;
+          changed = true;
+          return { ...t, alsoMaster: on };
+        });
+        return changed ? { tracks } : s;
+      }),
+      setTrackColorLinked: (trackId, color, scope = 'timeline') => set((s) => {
+        const ids = linkedTrackIds(selectionOf(s, scope), trackId);
         return { tracks: s.tracks.map((t) => ids.includes(t.id) ? { ...t, color } : t) };
       }),
       renameTrack: (trackId, name) => set((s) => ({
@@ -1286,24 +1397,8 @@ export const useStore = create<Store>()(
         };
       }),
       setOutputChannel: (trackId, channel, stereo = false) => set((s) => {
-        const tc = s.tracks.find((t) => t.id === TIMECODE_TRACK_ID);
-        // Master e "Sem Saída" não têm par estéreo
-        const pair = stereo && channel > 0;
-        if (isTimecodeTrackId(trackId)) {
-          // o sinal de timecode é mono, nunca vai para o Master nem divide saída com a música
-          if (pair) return s;
-          const masterOuts = masterReservedOutputs({
-            channel: s.masterOutputChannel, stereo: s.masterOutputStereo, magic: s.magicRoutingActive, outputCount: s.outputChannelCount,
-            interfaceMissing: interfaceMissing(s.audioInterface, s.audioInterfaceConnected),
-          });
-          if (channel !== NO_OUTPUT && (channel <= 0 || usedOutputs(s.tracks, trackId, masterOuts).has(channel))) return s;
-        } else if (pair && !isPairStart(channel)) {
-          // pares estéreo só 1/2, 3/4, 5/6… (NO_OUTPUT = faixa desligada, não sai em lugar nenhum)
-          return s;
-        } else if (tc && tc.outputChannel > 0 && trackOutputs({ outputChannel: channel, outputStereo: pair }).includes(tc.outputChannel)) {
-          return s;
-        }
-        return { tracks: s.tracks.map((t) => t.id === trackId ? { ...t, outputChannel: channel, outputStereo: pair } : t) };
+        const tracks = tracksWithOutput(s, trackId, channel, stereo);
+        return tracks ? { tracks } : s;
       }),
       toggleFaderLock: (trackId) => set((s) => ({ tracks: s.tracks.map((t) => t.id === trackId ? { ...t, faderLocked: !t.faderLocked } : t) })),
       // Altura individual da faixa (base 40px, antes do zoom vertical global ser aplicado).
@@ -1352,6 +1447,7 @@ export const useStore = create<Store>()(
           ],
           selectedTrackId: id,
           selectedTrackIds: [id],
+          lastPickScope: 'timeline',
         }));
         return id;
       },
@@ -1380,6 +1476,7 @@ export const useStore = create<Store>()(
           ],
           selectedTrackId: id,
           selectedTrackIds: [id],
+          lastPickScope: 'timeline',
         }));
         return id;
       },
@@ -2479,6 +2576,22 @@ export const useStore = create<Store>()(
         return { masterOutputChannel: channel, masterOutputStereo: stereo, masterOutputOff: false };
       }),
       setMasterOutputOff: () => set((s) => (s.masterOutputOff ? s : { masterOutputOff: true })),
+      toggleMasterPower: () => {
+        const s = get();
+        // desligar não apaga a saída escolhida (masterOutputChannel e masterOutputStereo ficam)
+        if (!s.masterOutputOff) { s.setMasterOutputOff(); return; }
+        s.setMasterOutput(s.masterOutputChannel, s.masterOutputStereo);
+        if (!get().masterOutputOff) return;
+        // a saída de antes ficou impossível (o timecode foi para ela, ou veio estranha do arquivo):
+        // religa na primeira saída livre, no mesmo modo e depois no outro. Livre de verdade: sem o
+        // timecode e sem canal com saída própria nela (o "em uso"), senão a mixagem inteira caía
+        // no fone de um músico. Só sem nenhuma assim, a primeira que o timecode deixa.
+        const st = get();
+        const options = [st.masterOutputStereo, !st.masterOutputStereo]
+          .flatMap((stereo) => masterOutputOptions(st.tracks, st.outputChannelCount, stereo));
+        const free = options.find((o) => !o.disabled && !o.hint) ?? options.find((o) => !o.disabled);
+        if (free) st.setMasterOutput(free.value, free.stereo);
+      },
       toggleMasterAntiClip: () => set((s) => s.masterAntiClip
         ? { masterAntiClip: false }
         : { masterAntiClip: true, masterClipPeak: 0 }),
@@ -2590,6 +2703,9 @@ export const useStore = create<Store>()(
           ...reconcileState(mid),
           selectedTrackIds: s.selectedTrackIds.filter((x) => !gone.has(x)),
           selectedTrackId: s.selectedTrackId && gone.has(s.selectedTrackId) ? null : s.selectedTrackId,
+          // o canal do multigrupo apagado sai também da seleção do mixer
+          mixerSelectedIds: s.mixerSelectedIds.filter((x) => !gone.has(x)),
+          mixerSelectAnchor: s.mixerSelectAnchor && gone.has(s.mixerSelectAnchor) ? null : s.mixerSelectAnchor,
         };
       }),
 

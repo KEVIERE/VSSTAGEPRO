@@ -21,7 +21,9 @@ const estudioCss = css.slice(estudioAt, oficinaAt);
 const oficinaCss = css.slice(oficinaAt, ambientAt);
 const defaultAt = css.indexOf('/* ================= Skin padrão: VS Stage');
 const ambientCss = css.slice(ambientAt, defaultAt);
-const defaultCss = css.slice(defaultAt);
+// a seção do display âmbar do mixer (no fim do arquivo) vale para os 4 visuais, fora da padrão
+const mixerLcdAt = css.indexOf('/* ================= Mixer: nome do canal em display âmbar');
+const defaultCss = css.slice(defaultAt, mixerLcdAt > defaultAt ? mixerLcdAt : undefined);
 
 /** Cada regra da seção começa por um dos prefixos (presa à marca da skin ou peça só dela). */
 function scopedOnly(section, prefixes) {

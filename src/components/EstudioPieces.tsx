@@ -361,10 +361,13 @@ export function EsKey({ label, lit, tone = 'solo', pulse, onClick, title, classN
   );
 }
 
-/** Nome do canal embaixo da faixa, na cor dela. */
+/**
+ * Nome do canal embaixo da faixa. No mixer é um display âmbar aceso com um fio na cor da faixa em
+ * cima (index.css); a cor vai pela variável --ch para o display poder pintar o fundo.
+ */
 export function EsName({ name, color, title }: { name: ReactNode; color: string; title?: string }) {
   return (
-    <div className="es-name" style={{ background: color }} title={title}>
+    <div className="es-name" style={{ '--ch': color } as React.CSSProperties} title={title}>
       <span className="line-clamp-2 break-words text-center">{name}</span>
     </div>
   );

@@ -22,6 +22,12 @@ export interface Track {
   outputChannel: number;
   /** Com saída física N: true usa o par estéreo N/N+1 (L em N, R em N+1); ausente = mono */
   outputStereo?: boolean;
+  /**
+   * MASTER por canal: com saída própria (outputChannel > 0), o canal sai na saída dele e também no
+   * Master. Ausente = desligado (projetos antigos soam igual). Não vale no timecode, no LR mágico
+   * nem com a placa fora do ar (aí o canal já está no Master).
+   */
+  alsoMaster?: boolean;
   faderLocked?: boolean;
   /** Criada pela pessoa (botão direito > Nova trilha): a reorganização automática não mexe nela. */
   custom?: boolean;

@@ -3,7 +3,7 @@
  * App). Cada uma faz exatamente o que a tecla fazia; as que não tinham tecla fazem o mesmo que
  * o botão ou o item de menu delas.
  */
-import { useStore } from '@/store';
+import { trackCommandTarget, useStore } from '@/store';
 import { audioEngine } from '@/lib/audioEngine';
 import { togglePlayPause, stopPlayback, startPlayback, seekToPosition } from '@/lib/transportControl';
 import { saveCurrentProject } from '@/lib/projectQuickSave';
@@ -143,10 +143,10 @@ export function registerAppCommands(opts: {
   on('mixer.magicRouting', () => { st().toggleMagicRouting(); });
   on('mixer.masterAntiClip', () => { st().toggleMasterAntiClip(); });
 
-  // Faixa selecionada
-  on('track.mute', () => { const s = st(); if (!s.selectedTrackId) return false; s.toggleMuteLinked(s.selectedTrackId); });
-  on('track.solo', () => { const s = st(); if (!s.selectedTrackId) return false; s.toggleSoloLinked(s.selectedTrackId); });
-  on('track.duplicate', () => { const s = st(); if (!s.selectedTrackId) return false; s.duplicateTrack(s.selectedTrackId); });
+  // Faixa selecionada: a do último clique, na timeline ou no mixer (cada um com a seleção dele)
+  on('track.mute', () => { const s = st(); const t = trackCommandTarget(s); if (!t) return false; s.toggleMuteLinked(t.id, t.scope); });
+  on('track.solo', () => { const s = st(); const t = trackCommandTarget(s); if (!t) return false; s.toggleSoloLinked(t.id, t.scope); });
+  on('track.duplicate', () => { const s = st(); const t = trackCommandTarget(s); if (!t) return false; s.duplicateTrack(t.id); });
 
   // Click (na música aberta)
   // mesmas travas do menu do click: sem outro comando do click rodando e sem bloqueio da música
