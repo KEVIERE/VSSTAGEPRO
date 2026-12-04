@@ -101,16 +101,20 @@ test('nome do canal em display âmbar aceso nos 4 visuais, mais brilhante no can
   assert.match(section, /:root \.console-strip\.is-selected :is\(\.console-lcdname, \.of-name-text, \.es-name, \.gf-screen\) \{\s*background: var\(--vs-name-glass-hi\);/);
   // Master desligado continua apagado
   assert.match(section, /:root \.console-strip\.vs-master-off :is\(\.console-lcdname, \.of-name-text, \.es-name, \.gf-screen-name, \.gf-screen-value\) \{\s*text-shadow: none;/);
-  // só no mixer: cada regra da seção presa ao canal do mixer
+  // só no mixer e no nome das faixas da timeline (.console-row, pedido do dono em 04/12)
   const selectors = [...section.matchAll(/^\s*([^@/{}\s][^{}\n]*)\{/gm)].map((m) => m[1].trim());
   assert.ok(selectors.length > 10);
   for (const sel of selectors) {
     for (const part of sel.split(/,(?![^(]*\))/).map((x) => x.trim())) {
-      assert.ok(/^(:root(\[data-skin='oficina'\])? )?\.console-strip\b|^\.vs-route-m$/.test(part), `regra fora do mixer: ${part}`);
+      assert.ok(/^(:root(\[data-skin='oficina'\])? )?\.console-(strip|row)\b|^\.vs-route-m$/.test(part), `regra fora do mixer: ${part}`);
     }
   }
-  // a timeline segue com o visor preto de letra clara no visual padrão
+  // as telas do músico seguem com o visor preto de letra clara no visual padrão
   assert.match(css, /:root:not\(\[data-skin\]\) \.console-lcdname \{\n\s+font-family: 'Montserrat'[\s\S]{0,120}color: #f4f4f6;/);
+  // a timeline acende o nome da faixa no mesmo âmbar do mixer, mais forte na faixa marcada
+  assert.match(section, /:root \.console-row \.console-lcdname \{\s*color: var\(--vs-name-amber\);\s*text-shadow: var\(--vs-name-glow\);\s*background: var\(--vs-name-glass\);/);
+  assert.match(section, /:root \.console-row\.is-selected \.console-lcdname \{\s*color: var\(--vs-name-amber-hi\);/);
+  assert.match(section, /\.console-strip,\s*\.console-row \{\s*--vs-name-amber: #ffc66b;/);
 });
 
 test('telas: o canal marcado no mixer acende o display; Estúdio com a cor da faixa num fio em cima', () => {

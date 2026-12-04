@@ -3552,9 +3552,11 @@
    de mesa digital nos 4 visuais: vidro escuro com as linhas finas do visor, o reflexo no alto e o
    nome aceso com brilho. Canal marcado no mixer: o display brilha mais. O display de roteamento (a
    lista de saída no alto do canal) ganha só um destaque leve, sem acender, e segue com 20 px.
-   Fica depois das skins: com o mesmo peso de seletor, vale o daqui. A timeline não muda. */
+   Fica depois das skins: com o mesmo peso de seletor, vale o daqui. O nome das faixas da timeline
+   (.console-row) usa o mesmo display âmbar (dono, 04/12); as telas do músico seguem com o visor preto. */
 @layer components {
-  .console-strip {
+  .console-strip,
+  .console-row {
     --vs-name-amber: #ffc66b;
     --vs-name-amber-hi: #ffdc9a;
     --vs-name-glow: 0 0 1px rgba(255, 214, 140, 0.9), 0 0 5px rgba(255, 166, 48, 0.6);
@@ -3612,6 +3614,25 @@
   }
   :root .console-strip.is-selected .gf-screen-value {
     color: rgba(255, 214, 150, 0.85);
+  }
+
+  /* Timeline: o nome da faixa mãe é o mesmo display âmbar do canal do mixer; faixa marcada brilha mais */
+  :root .console-row .console-lcdname {
+    color: var(--vs-name-amber);
+    text-shadow: var(--vs-name-glow);
+    background: var(--vs-name-glass);
+    clip-path: none;
+    border-radius: 3px;
+    box-shadow:
+      inset 0 1px 3px rgba(0, 0, 0, 0.95),
+      inset 0 0 0 1px rgba(0, 0, 0, 0.85),
+      0 0 0 1px #2e2e33,
+      0 1px 0 1px rgba(255, 255, 255, 0.06);
+  }
+  :root .console-row.is-selected .console-lcdname {
+    color: var(--vs-name-amber-hi);
+    text-shadow: var(--vs-name-glow-hi);
+    background: var(--vs-name-glass-hi);
   }
 
   /* Master desligado: o display apaga (o filtro cinza vem da regra vs-master-off do começo) */
