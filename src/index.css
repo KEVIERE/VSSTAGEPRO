@@ -3699,9 +3699,14 @@
   :root[data-skin='oficina'] .console-strip .of-top > button.vs-route:hover {
     background-color: color-mix(in srgb, var(--of-pill) 72%, #000000);
   }
-  /* "+M" aceso no canto: o canal também manda para o Master (MASTER por canal ligado) */
+  /* "+M" aceso no canto: o canal também manda para o Master (MASTER por canal ligado). Fica por
+     cima do canto do display, fora do texto: dentro dele, "Saída 1" virava "Saída…" (dono, 04/12). */
   .vs-route-m {
-    flex-shrink: 0;
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    z-index: 2;
+    pointer-events: none;
     padding: 0 2px;
     border-radius: 2px;
     font-family: 'Inter', system-ui, sans-serif;

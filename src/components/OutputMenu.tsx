@@ -143,7 +143,7 @@ function OutputPicker({ label, title, look, plusMaster = false, plainText = fals
         <button
           ref={(el) => { buttonRef.current = el; }}
           {...hoverProps}
-          className={`vs-route ${ROUTE_LOOK_CLASS[look]} w-full flex items-center justify-center gap-[3px] text-2xs ${plainText ? 'font-sans font-semibold' : 'font-mono'} border rounded-sm px-1 py-0.5 text-center hover:border-logic-accent transition-colors`}
+          className={`vs-route ${ROUTE_LOOK_CLASS[look]} relative w-full flex items-center justify-center gap-[3px] text-2xs ${plainText ? 'font-sans font-semibold' : 'font-mono'} border rounded-sm px-1 py-0.5 text-center hover:border-logic-accent transition-colors`}
           onClick={toggle}
           title={title}
         >

@@ -27,7 +27,7 @@ import { VS_CAP_H, VS_CAP_W, VsCap, VsKnobFace } from '@/components/AnalogPieces
 // Volume igual entre os VS: a banda de todas as músicas fica no mesmo volume percebido (LUFS), em
 // todos os canais do multipista. Click, guia e Maestro não mudam. Ligado, mostra o valor editável:
 // digitar outro e apertar Enter aplica na hora.
-function LevelMatchButton() {
+function LevelMatchButton({ row = false }: { row?: boolean }) {
   const on = useStore((s) => !!s.levelMatch);
   const setLevelMatch = useStore((s) => s.setLevelMatch);
   const setLevelMatchLufs = useStore((s) => s.setLevelMatchLufs);
@@ -74,10 +74,42 @@ function LevelMatchButton() {
           else if (e.key === 'Escape') { e.preventDefault(); setEditing(false); }
         }}
         onClick={(e) => e.stopPropagation()}
-        className="console-readout w-[52px] text-logic-lcd-green outline-none ring-1 ring-logic-lcd-green/70"
+        className={`console-readout ${row ? 'w-[44px]' : 'w-[52px]'} text-logic-lcd-green outline-none ring-1 ring-logic-lcd-green/70`}
         title={`Volume da banda em LUFS (${TARGET_LUFS_MIN} a ${TARGET_LUFS_MAX}; "14" vale como -14). Enter aplica, Esc cancela.`}
         aria-label="Volume da banda em LUFS"
       />
+    );
+  }
+
+  // Master da Analógica: a linha tem a altura das teclas M/S (18 px), e um embaixo do outro subia
+  // por cima do ANTI-CLIP (dono, 04/12). Ligado, fica lado a lado: tecla só com o LED (desliga) e o
+  // mostrador com o volume desejado (clicável) ou o andamento da medição.
+  if (on && row) {
+    return (
+      <div className="flex items-center justify-center gap-1">
+        <button
+          className="console-key flex items-center justify-center w-[18px] h-[16px]"
+          onClick={() => setLevelMatch(false)}
+          title={title}
+          aria-pressed
+          aria-label="IGUALAR ligado"
+        >
+          <span className="console-led is-on-green" />
+        </button>
+        {progress ? (
+          <span className="console-readout console-glow text-logic-lcd-green" title={title}>
+            {`${progress.done}/${progress.total}`}
+          </span>
+        ) : (
+          <button
+            className="console-readout console-glow text-logic-lcd-green whitespace-nowrap hover:brightness-125 transition"
+            onClick={() => { setDraft(String(target)); setEditing(true); }}
+            title={`Volume da banda em todas as músicas: ${targetText}. Clique para digitar outro (${TARGET_LUFS_MIN} a ${TARGET_LUFS_MAX} LUFS).`}
+          >
+            {target}<span className="ml-[2px] text-[7px] opacity-70">LUFS</span>
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -1201,7 +1233,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
 
           {/* Mesma altura das teclas M/S dos canais: o IGUALAR fica embaixo do ANTI-CLIP. */}
           <div className="flex gap-1 h-[18px] items-center justify-center">
-            <LevelMatchButton />
+            <LevelMatchButton row />
           </div>
 
           </div>

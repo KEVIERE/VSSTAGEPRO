@@ -51,7 +51,7 @@ test('saída do Master: calado apagado, com "?" vermelho', () => {
 
 test('display de roteamento: classe de estado, 20 px mantidos e o "+M" no canto', () => {
   const menu = read('../src/components/OutputMenu.tsx');
-  assert.match(menu, /className=\{`vs-route \$\{ROUTE_LOOK_CLASS\[look\]\} w-full flex items-center justify-center gap-\[3px\] text-2xs /);
+  assert.match(menu, /className=\{`vs-route \$\{ROUTE_LOOK_CLASS\[look\]\} relative w-full flex items-center justify-center gap-\[3px\] text-2xs /);
   // altura: 2xs (14 px de linha) + py-0.5 + borda = 20 px, como antes
   assert.match(menu, /\} border rounded-sm px-1 py-0\.5 text-center hover:border-logic-accent transition-colors`\}/);
   assert.doesNotMatch(menu, /bg-logic-lcd-bg|text-logic-lcd-red border|cellTone|tone=\{/, 'a cor de cada estado agora fica no index.css');
@@ -73,7 +73,10 @@ test('display de roteamento: classe de estado, 20 px mantidos e o "+M" no canto'
   assert.match(section, /button\.vs-route\.is-bad \{[^}]*\n\s+color: rgb\(var\(--lg-lcd-red\)\);/);
   assert.match(section, /button\.vs-route\.is-pending \{[^}]*\n\s+color: rgb\(var\(--lg-lcd-amber\)\);/);
   assert.match(section, /button\.vs-route\.is-tc \{\s*color: rgb\(var\(--lg-lcd-green\)\);/);
-  assert.match(section, /\.vs-route-m \{[\s\S]{0,300}background: #ffbf5c;/, '+M aceso em âmbar');
+  assert.match(section, /\.vs-route-m \{[\s\S]{0,500}background: #ffbf5c;/, '+M aceso em âmbar');
+  // +M no canto, por cima: dentro do texto "Saída 1 +M" não cabia e virava "Saída…" (dono, 04/12)
+  assert.match(section, /\.vs-route-m \{\s*position: absolute;\s*top: -4px;\s*right: -4px;/, '+M fora do texto');
+  assert.match(menu, /className=\{`vs-route \$\{ROUTE_LOOK_CLASS\[look\]\} relative /, 'display é a referência do +M');
   // passar o mouse acende a borda, depois dos estados (mesmo peso de seletor)
   const hover = section.indexOf('button.vs-route:hover {');
   assert.ok(hover > section.indexOf('button.vs-route.is-tc {'));

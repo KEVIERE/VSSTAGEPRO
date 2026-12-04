@@ -311,3 +311,14 @@ test('Oficina: a pílula de saída volta a ter a cor do canal; só os estados tr
   assert.ok(weight(`${sel}:hover`) > weight(":root[data-skin='oficina'] .of-top > button:hover"), 'mais forte que o hover antigo');
   assert.ok(weight(`${sel}.is-bad`) > weight(':root .console-strip button.vs-route.is-bad'));
 });
+
+test('Analógica: IGUALAR ligado fica lado a lado na linha de 18 px, sem subir no ANTI-CLIP (dono, 04/12)', () => {
+  const mixer = readFileSync(new URL('../src/components/MixerPanel.tsx', import.meta.url), 'utf8');
+  assert.match(mixer, /<div className="flex gap-1 h-\[18px\] items-center justify-center">\s*<LevelMatchButton row \/>/);
+  const row = mixer.slice(mixer.indexOf('if (on && row) {'), mixer.indexOf('// Ligado: "IGUALAR" vira o botão'));
+  assert.match(row, /<div className="flex items-center justify-center gap-1">/, 'lado a lado');
+  assert.match(row, /w-\[18px\] h-\[16px\]/, 'tecla do LED na altura das teclas');
+  assert.match(row, /progress\.done\}\/\$\{progress\.total\}/, 'andamento no mostrador');
+  assert.doesNotMatch(row, /flex-col/, 'nada empilhado');
+  assert.equal((mixer.match(/<LevelMatchButton row \/>/g) || []).length, 1, 'só no master da Analógica');
+});
