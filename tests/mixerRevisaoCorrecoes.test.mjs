@@ -318,7 +318,10 @@ test('Analógica: IGUALAR ligado fica lado a lado na linha de 18 px, sem subir n
   const row = mixer.slice(mixer.indexOf('if (on && row) {'), mixer.indexOf('// Ligado: "IGUALAR" vira o botão'));
   assert.match(row, /<div className="flex items-center justify-center gap-1">/, 'lado a lado');
   assert.match(row, /w-\[18px\] h-\[16px\]/, 'tecla do LED na altura das teclas');
-  assert.match(row, /progress\.done\}\/\$\{progress\.total\}/, 'andamento no mostrador');
+  // o volume desejado fica sempre clicável, mesmo medindo (antes virava "0/28" e não dava para escolher)
+  assert.match(row, /onClick=\{\(\) => \{ setDraft\(String\(target\)\); setEditing\(true\); \}\}/);
+  assert.doesNotMatch(row, /progress \? \(\s*<span className="console-readout/, 'o andamento não toma o lugar do volume');
+  assert.match(row, /vs-level-progress[\s\S]{0,200}progress\.done\) \/ Math\.max\(1, progress\.total\)/, 'andamento num fio no pé do mostrador');
   assert.doesNotMatch(row, /flex-col/, 'nada empilhado');
   assert.equal((mixer.match(/<LevelMatchButton row \/>/g) || []).length, 1, 'só no master da Analógica');
 });
@@ -336,4 +339,10 @@ test('fadeIn não mexe no transform: a janela da contagem não abre fora do luga
   const dlg = readFileSync(new URL('../src/components/CountInDialog.tsx', import.meta.url), 'utf8');
   assert.match(dlg, /animate-\[fadeIn_120ms_ease-out\]/);
   assert.match(dlg, /transform: `translateX\(-50%\) scale\(\$\{fit\.scale\}\)`/);
+});
+
+test('Maestro IA sem tecla M própria; só aparece se o projeto ficou com as falas mudas (dono, 04/12)', () => {
+  const tl = readFileSync(new URL('../src/components/TimelinePanel.tsx', import.meta.url), 'utf8');
+  assert.match(tl, /\{iaTrack\?\.mute && \(\s*<button/);
+  assert.doesNotMatch(tl, /Deixar as falas do Maestro IA mudas/);
 });

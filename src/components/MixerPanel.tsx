@@ -83,7 +83,8 @@ function LevelMatchButton({ row = false }: { row?: boolean }) {
 
   // Master da Analógica: a linha tem a altura das teclas M/S (18 px), e um embaixo do outro subia
   // por cima do ANTI-CLIP (dono, 04/12). Ligado, fica lado a lado: tecla só com o LED (desliga) e o
-  // mostrador com o volume desejado (clicável) ou o andamento da medição.
+  // mostrador com o volume desejado, sempre clicável para escolher outro. Medindo as músicas, o LED
+  // pisca e um fio no pé do mostrador enche com o andamento (antes o número sumia durante a medição).
   if (on && row) {
     return (
       <div className="flex items-center justify-center gap-1">
@@ -94,21 +95,23 @@ function LevelMatchButton({ row = false }: { row?: boolean }) {
           aria-pressed
           aria-label="IGUALAR ligado"
         >
-          <span className="console-led is-on-green" />
+          <span className={`console-led is-on-green ${progress ? 'animate-pulse' : ''}`} />
         </button>
-        {progress ? (
-          <span className="console-readout console-glow text-logic-lcd-green" title={title}>
-            {`${progress.done}/${progress.total}`}
-          </span>
-        ) : (
-          <button
-            className="console-readout console-glow text-logic-lcd-green whitespace-nowrap hover:brightness-125 transition"
-            onClick={() => { setDraft(String(target)); setEditing(true); }}
-            title={`Volume da banda em todas as músicas: ${targetText}. Clique para digitar outro (${TARGET_LUFS_MIN} a ${TARGET_LUFS_MAX} LUFS).`}
-          >
-            {target}<span className="ml-[2px] text-[7px] opacity-70">LUFS</span>
-          </button>
-        )}
+        <button
+          className="console-readout console-glow relative overflow-hidden text-logic-lcd-green whitespace-nowrap hover:brightness-125 transition"
+          onClick={() => { setDraft(String(target)); setEditing(true); }}
+          title={`Volume da banda em todas as músicas: ${targetText}. Clique para digitar outro (${TARGET_LUFS_MIN} a ${TARGET_LUFS_MAX} LUFS).`
+            + (progress ? ` Medindo as músicas: ${progress.done} de ${progress.total}.` : '')}
+          aria-label={`Volume da banda: ${targetText}`}
+        >
+          {target}<span className="ml-[2px] text-[7px] opacity-70">LUFS</span>
+          {progress && (
+            <span
+              className="vs-level-progress absolute left-0 bottom-0 h-[2px] bg-logic-lcd-green/80 pointer-events-none"
+              style={{ width: `${Math.round((100 * progress.done) / Math.max(1, progress.total))}%` }}
+            />
+          )}
+        </button>
       </div>
     );
   }

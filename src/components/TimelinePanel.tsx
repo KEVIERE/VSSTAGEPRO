@@ -360,12 +360,14 @@ const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd, onCount }
       >
         {consolidating ? <Loader2 size={11} className="animate-spin" /> : <Combine size={11} />}
       </button>
-      {iaTrack && (
+      {/* Sem tecla M própria: o M do Maestro já cala as falas da IA (dono, 04/12). Só aparece
+          em projeto antigo que ficou com as falas mudas, para dar para ligar de novo. */}
+      {iaTrack?.mute && (
         <button
-          className={`h-5 w-5 rounded border text-[9px] font-bold shrink-0 ${iaTrack.mute ? 'bg-logic-lcd-amber/30 border-logic-lcd-amber text-logic-lcd-amber' : 'border-logic-border-light text-logic-text-muted hover:text-logic-text'}`}
+          className="h-5 w-5 rounded border text-[9px] font-bold shrink-0 bg-logic-lcd-amber/30 border-logic-lcd-amber text-logic-lcd-amber"
           onClick={(e) => { e.stopPropagation(); toggleMute(iaTrack.id); }}
-          title={iaTrack.mute ? 'Falas do Maestro IA mudas: clique para ligar' : 'Deixar as falas do Maestro IA mudas'}
-          aria-pressed={iaTrack.mute}
+          title="Falas do Maestro IA mudas: clique para ligar. Para calar o Maestro, use o M da faixa Maestro."
+          aria-pressed
         >
           M
         </button>
