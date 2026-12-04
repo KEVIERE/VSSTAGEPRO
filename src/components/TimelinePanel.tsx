@@ -3544,6 +3544,10 @@ function TimelinePanel() {
             {/* Coluna da esquerda (Tracks): LARGURA FIXA, 100% IMÓVEL HORIZONTALMENTE */}
             <div
               ref={trackHeadersRef}
+              // Com a rolagem pelo CSS a coluna é overflow hidden e segue a grade sozinha. Rolagem feita
+              // por código (scrollIntoView, foco num campo lá embaixo) a deixava presa fora do lugar:
+              // a primeira faixa visível virava a Percussão, sem como subir até a Guia (dono, 04/12).
+              onScroll={FOLLOW_SCROLL_CSS ? (e) => { if (e.currentTarget.scrollTop !== 0) e.currentTarget.scrollTop = 0; } : undefined}
               onContextMenu={(e) => {
                 // as linhas das faixas abrem o menu delas (e param o clique aqui)
                 if (e.defaultPrevented) return;

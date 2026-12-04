@@ -322,3 +322,8 @@ test('Analógica: IGUALAR ligado fica lado a lado na linha de 18 px, sem subir n
   assert.doesNotMatch(row, /flex-col/, 'nada empilhado');
   assert.equal((mixer.match(/<LevelMatchButton row \/>/g) || []).length, 1, 'só no master da Analógica');
 });
+
+test('timeline: a coluna das faixas não fica presa rolada por código no modo de rolagem pelo CSS (dono, 04/12)', () => {
+  const tl = readFileSync(new URL('../src/components/TimelinePanel.tsx', import.meta.url), 'utf8');
+  assert.match(tl, /ref=\{trackHeadersRef\}[\s\S]{0,600}onScroll=\{FOLLOW_SCROLL_CSS \? \(e\) => \{ if \(e\.currentTarget\.scrollTop !== 0\) e\.currentTarget\.scrollTop = 0; \} : undefined\}/);
+});
