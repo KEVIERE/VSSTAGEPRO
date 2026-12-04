@@ -2,6 +2,7 @@
 // saída, nunca mistura com o timecode, e projeto antigo continua na 1/2.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { masterReservedOutputs, normalizeMasterOutput, resolveMasterOutput } from '../src/lib/outputRoute.ts';
 import { masterHitsTimecode, masterOutputOptions, masterSilenced, outputOptions, usedOutputs, TIMECODE_TRACK_ID } from '../src/lib/timecode.ts';
 import { routeByName } from '../src/lib/nameRouter.ts';
@@ -103,4 +104,12 @@ test('nomes comuns de instrumento são reconhecidos pelo roteamento', () => {
     assert.ok(r, `${name} não foi reconhecido`);
     if (want[name]) assert.equal(r.target, want[name], name);
   }
+});
+
+test('lista do canal: "Master L/R" é só o Master; a tecla + MASTER é saída própria e também o Master', () => {
+  const t = track('a', 3);
+  const opts = outputOptions(t, [t], 8, false);
+  assert.deepEqual([opts[0].value, opts[0].label, opts[0].hint], [0, 'Master L/R', 'só']);
+  const menu = readFileSync(new URL('../src/components/OutputMenu.tsx', import.meta.url), 'utf8');
+  assert.match(menu, /<span className=\{`console-led [^\n]*\n\s*\+ MASTER/);
 });

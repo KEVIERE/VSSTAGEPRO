@@ -97,7 +97,9 @@ export function outputOptions(track: Track, tracks: Track[], count: number, ster
   }
   const tcOut = tracks.find((t) => t.id === TIMECODE_TRACK_ID)?.outputChannel ?? NO_OUTPUT;
   return [
-    { value: 0, stereo: false, label: outputLabel(0), disabled: false },
+    // "só": o canal vai apenas ao Master. A tecla + MASTER da lista é outra coisa: saída própria
+    // e também o Master (dono achou que era a mesma, 04/12).
+    { value: 0, stereo: false, label: outputLabel(0), disabled: false, hint: 'só' },
     { value: NO_OUTPUT, stereo: false, label: OFF_LABEL, disabled: false },
     ...(stereo ? outs(count - 1).filter(isPairStart) : outs(count)).map((n) => {
       const hitsTc = tcOut > 0 && trackOutputs({ outputChannel: n, outputStereo: stereo }).includes(tcOut);

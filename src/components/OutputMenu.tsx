@@ -193,7 +193,7 @@ function OutputPicker({ label, title, look, plusMaster = false, plainText = fals
                         : 'MASTER desligado: o canal sai só na saída dele. Clique para mandar também para o Master.'}
                     >
                       <span className={`console-led ${alsoMaster.on ? 'is-on-amber' : ''}`} />
-                      MASTER
+                      + MASTER
                     </button>
                   </div>
                 )}

@@ -541,7 +541,7 @@ test('tela: chave MASTER na lista de saída, só com saída própria e fora do t
   assert.match(menu, /alsoMaster=\{alsoMaster\}/);
   // tecla de mesa com LED, acesa em âmbar; não fecha a lista
   assert.match(menu, /className=\{`console-key vs-also-master [^`]*\$\{alsoMaster\.on \? 'is-lit-amber' : ''\}`\}/);
-  assert.match(menu, /<span className=\{`console-led \$\{alsoMaster\.on \? 'is-on-amber' : ''\}`\} \/>\s*MASTER/);
+  assert.match(menu, /<span className=\{`console-led \$\{alsoMaster\.on \? 'is-on-amber' : ''\}`\} \/>\s*\+ MASTER/);
   assert.match(menu, /onClick=\{\(e\) => \{ e\.stopPropagation\(\); alsoMaster\.onToggle\(\); \}\}/);
   assert.match(menu, /aria-pressed=\{alsoMaster\.on\}/);
   // o Master não tem a chave
