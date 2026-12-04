@@ -67,9 +67,29 @@ export function hash(text: string): string {
   return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
+// Áudio que o Controle de volume com limitador gravou (uma versão do original) tem o mesmo tamanho
+// do original quando os dois são WAV de 24 bits, e um pedaço do pacote não tem data: sem marca, a
+// versão e o original dividiriam as cópias prontas. A marca entra na identidade só de quem tem
+// marca (o resto continua com as cópias de sempre). Quem não marcou a Blob (um pedaço religado
+// depois de salvar) é achado pelo resolvedor, que olha o clipe.
+const sourceTags = new WeakMap<Blob, string>();
+let tagResolver: ((songId: string, clipId: string, source: Blob) => string | null) | null = null;
+
+/** Marca a Blob de uma versão (a chave dela entra na identidade das cópias prontas). */
+export function tagSource(source: Blob, tag: string): void {
+  sourceTags.set(source, tag);
+}
+
+/** Resolvedor da marca para Blobs sem marca (o Controle de volume olha a versão do clipe). */
+export function setSourceTagResolver(fn: ((songId: string, clipId: string, source: Blob) => string | null) | null): void {
+  tagResolver = fn;
+}
+
 export function sourceIdentity(songId: string, clipId: string, source: Blob): string {
   const modified = source instanceof File ? source.lastModified : 0;
-  return `${songId}|${clipId}|${source.size}|${modified}`;
+  const base = `${songId}|${clipId}|${source.size}|${modified}`;
+  const tag = sourceTags.get(source) ?? tagResolver?.(songId, clipId, source) ?? null;
+  return tag ? `${base}|cv:${tag}` : base;
 }
 
 export function fullCopyName(songId: string, clipId: string, source: Blob, sampleRate: number): string {

@@ -87,6 +87,11 @@ const TOTAL_MEMORY_ARG = '--vs-total-memory=';
 const hasSingleInstance = app.requestSingleInstanceLock();
 const webRoot = app.isPackaged ? path.join(process.resourcesPath, 'web') : path.join(__dirname, '..', 'dist');
 
+// Memória compartilhada (SharedArrayBuffer) entre a tela e a thread de áudio: o áudio das faixas
+// chega aos reprodutores sem fila de mensagens (ver src/lib/sharedClipStore.ts). Precisa vir antes
+// do app ficar pronto.
+app.commandLine?.appendSwitch('enable-features', 'SharedArrayBuffer');
+
 // Origem fixa para o app guardar preferências e sessão entre aberturas.
 protocol.registerSchemesAsPrivileged([
   // codeCache guarda o código já compilado pelo V8 dos arquivos servidos por este esquema: nas
@@ -267,7 +272,10 @@ function queueProjectPath(filePath) {
   if (!filePath) return;
   if (win && !win.isDestroyed()) {
     if (win.isMinimized()) win.restore();
-    if (!win.isVisible() && !splash) win.show();
+    if (!win.isVisible() && !splash) {
+      if (!mainShownOnce) { mainShownOnce = true; win.maximize(); }
+      win.show();
+    }
     win.focus();
   }
   // Pedir e já abrir o mesmo arquivo (menu "Abrir com" + aviso de instância): abre uma vez só.
@@ -331,8 +339,16 @@ let splashShownAt = 0;
 let appReady = false;
 let splashLeaving = false;
 
+// A janela principal abre grande (maximizada, ocupando a tela toda), em Mac e Windows. Só na
+// primeira vez: se a pessoa diminuir depois, o programa não fica forçando de volta.
+let mainShownOnce = false;
+
 function showMain() {
-  if (win && !win.isDestroyed() && !win.isVisible()) { win.show(); win.focus(); }
+  if (win && !win.isDestroyed() && !win.isVisible()) {
+    if (!mainShownOnce) { mainShownOnce = true; win.maximize(); }
+    win.show();
+    win.focus();
+  }
   deliverPendingProject();
 }
 

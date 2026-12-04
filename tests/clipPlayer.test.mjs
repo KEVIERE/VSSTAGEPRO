@@ -17,7 +17,7 @@ function loadProcessorClass() {
   const sandbox = {
     currentTime: 0,
     sampleRate: SR,
-    Float32Array, Int16Array, Math, Number, console,
+    Float32Array, Int16Array, Int32Array, Math, Number, Atomics, console,
   };
   sandbox.AudioWorkletProcessor = class {
     constructor() {
@@ -323,4 +323,68 @@ test('salto de loop que chega atrasado entra adiantado e com rampa (sem estalo)'
   assert.ok(close(pl.left[swap], val(oldPos, 5), 1e-3), 'a voz nova entra com rampa, sem degrau');
   const k = swap + 2000;
   assert.ok(close(pl.left[k], val(SR / 2 + (k - 10 * Q), 5)), 'e na posição certa, descontado o atraso');
+});
+
+test('memória compartilhada: o reprodutor lê o que a tela escreveu, sem mensagem de áudio', () => {
+  const rig = makeRig();
+  const SLOT = 1 << 14;
+  const total = SLOT * 3 + 500;
+  const full = ramp(total);
+  const left = new Int16Array(new SharedArrayBuffer(total * 2));
+  const slots = Math.ceil(total / SLOT);
+  const ready = new Int32Array(new SharedArrayBuffer((slots + 1) * 4));
+  const pl = rig.create({ totalFrames: total });
+  pl.send({ type: 'stream', total, stereo: false, shared: { left, right: left, ready } });
+  // só o primeiro pedaço escrito
+  left.set(full.subarray(0, SLOT));
+  Atomics.store(ready, 0, 1);
+  pl.send({ startTime: 0 });
+  rig.run(Math.ceil((SLOT + 2000) / Q));
+  assert.ok(close(pl.left[100], val(100)));
+  assert.equal(pl.left[SLOT + 1000], 0, 'pedaço ainda não escrito toca como silêncio');
+  assert.ok(types(pl).includes('underrun'));
+  // a tela escreve o resto direto na memória: a faixa segue no tempo do relógio
+  left.set(full.subarray(SLOT), SLOT);
+  for (let c = 1; c < slots; c++) Atomics.store(ready, c, 1);
+  Atomics.store(ready, slots, 1);
+  rig.run(Math.ceil(SLOT / Q));
+  const k = Math.ceil((SLOT + 2000) / Q) * Q + 300;
+  assert.ok(close(pl.left[k], val(k)), 'continua alinhada ao relógio');
+  assert.ok(types(pl).includes('recovered'));
+  rig.run(Math.ceil(SLOT * 2 / Q));
+  assert.equal(types(pl).filter((t) => t === 'ended').length, 1, 'fim real do clipe');
+});
+
+test('memória compartilhada em estéreo: lida direto do bloco (sem tabela por pedaço), nos dois canais e com SoundTouch', () => {
+  const SLOT = 1 << 14;
+  const total = SLOT * 2 + 300;
+  const fullL = ramp(total);
+  const fullR = ramp(total, 7);
+  const mk = () => {
+    const left = new Int16Array(new SharedArrayBuffer(total * 2));
+    const right = new Int16Array(new SharedArrayBuffer(total * 2));
+    const ready = new Int32Array(new SharedArrayBuffer((Math.ceil(total / SLOT) + 1) * 4));
+    left.set(fullL); right.set(fullR);
+    for (let c = 0; c <= Math.ceil(total / SLOT); c++) Atomics.store(ready, c, 1);
+    return { left, right, ready };
+  };
+  // sem processamento: cada canal sai do seu bloco, amostra por amostra
+  const rig = makeRig();
+  const pl = rig.create({ totalFrames: total });
+  pl.send({ type: 'stream', total, stereo: true, shared: mk() });
+  pl.send({ startTime: 0 });
+  rig.run(Math.ceil((SLOT + 1000) / Q));
+  for (const k of [10, 5000, SLOT - 1, SLOT, SLOT + 700]) {
+    assert.ok(close(pl.left[k], val(k)), `esquerdo no quadro ${k}`);
+    assert.ok(close(pl.right[k], val(k, 7)), `direito no quadro ${k}`);
+  }
+  // com BPM mudado (SoundTouch lê intercalado do mesmo bloco): som contínuo, sem NaN
+  const rig2 = makeRig();
+  const p2 = rig2.create({ totalFrames: total, tempo: 1.1 });
+  p2.send({ type: 'stream', total, stereo: true, shared: mk() });
+  p2.send({ startTime: 0.01 });
+  rig2.run(80);
+  const tail = p2.left.slice(4000, 9000);
+  assert.ok(tail.every((x) => Number.isFinite(x)), 'sem NaN');
+  assert.ok(tail.filter((x) => x !== 0).length > 4000, 'tocando');
 });

@@ -68,6 +68,7 @@ import ImportDuplicateDialog from '@/components/ImportDuplicateDialog';
 import MidiImportDialog from '@/components/MidiImportDialog';
 import RouteReviewDialog from '@/components/RouteReviewDialog';
 import UserGroupDialog from '@/components/UserGroupDialog';
+import VolumeControlDialog from '@/components/VolumeControlDialog';
 import { confirmLeaveProject, watchUnsavedChanges } from '@/lib/unsavedChanges';
 import { installShortcuts, shortcutsDialogBusy } from '@/lib/shortcuts/runtime';
 import { registerAppCommands } from '@/lib/shortcuts/appCommands';
@@ -712,7 +713,8 @@ export function DirectorApp({ license }: { license: License }) {
         const anchor = playingId ?? selId;
         const nextId = st.transport.nextSongId
           ?? (anchor ? computeNextSongId(anchor, st.playlist, st.playlistOrder, st.transport.playFlow) : null);
-        const keep = [playingId, selId, nextId];
+        // a música que o motor está largando (ou que está no ar) fica, mesmo que a tela já aponte outra
+        const keep = [playingId, selId, nextId, ...audioEngine.heldSongIds()];
         const { pastStates, futureStates } = useStore.temporal.getState();
         if (needsPrune({ clips: st.clips, past: pastStates, future: futureStates, loading: st.loadingSongIds.length > 0 })) {
           const historyIds = new Set<string>();
@@ -884,6 +886,7 @@ export function DirectorApp({ license }: { license: License }) {
         <MidiImportDialog />
         <RouteReviewDialog />
         <UserGroupDialog />
+        <VolumeControlDialog />
       </div>
     </ErrorBoundary>
   );

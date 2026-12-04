@@ -24,7 +24,7 @@ const stubs = {
   '@/lib/audioEngine': 'export const audioEngine = { isRunning: () => !!globalThis.__engine.running, isSettling: () => !!globalThis.__engine.settling };',
   '@/lib/audioLibrary': 'const ls = new Set(); export const onAudioLibraryCleared = (fn) => { ls.add(fn); return () => ls.delete(fn); }; export const clearAudioLibrary = () => ls.forEach((f) => f());',
   '@/lib/bounceEngine': 'export const detectSongKey = (...a) => globalThis.__detect(...a); export const measureSongLoudness = (...a) => globalThis.__measure(...a);',
-  '@/lib/songLevel': "export const loudnessSignature = (id) => 'sig-' + id; export const validLoudness = (st, id) => st.songLoudness?.[id]?.sig === 'sig-' + id;",
+  '@/lib/songLevel': "export const RENDER_VERSION = 2; export const loudnessSignature = (id) => 'sig-' + id; export const loudnessStructure = (id) => 'est-' + id; export const validLoudness = (st, id) => st.songLoudness?.[id]?.sig === 'sig-' + id;",
 };
 const reals = { '@/lib/yieldToUi': ${JSON.stringify(real('yieldToUi'))}, '@/lib/backgroundGate': ${JSON.stringify(real('backgroundGate'))} };
 export async function resolve(spec, ctx, next) {
@@ -113,7 +113,8 @@ test('volume igual: tocando (já assentado) não mede; parou, mede; Play no meio
     assert.ok(await until(() => calls.length === 2), 'parou de novo: mede de novo a mesma música');
     calls[1].d.resolve({ lufs: -14, peak: -1 });
     assert.ok(await until(() => levelProgress() === null), 'terminou');
-    assert.deepEqual(useStore.getState().songLoudness.a, { lufs: -14, peak: -1, sig: 'sig-a' });
+    // a estrutura (sem o ganho dos clipes) e a versão da mixagem vão junto
+    assert.deepEqual(useStore.getState().songLoudness.a, { lufs: -14, peak: -1, sig: 'sig-a', struct: 'est-a', render: 2 });
   } finally {
     off();
     console.warn = warn;

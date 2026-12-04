@@ -5,7 +5,7 @@ import { meterLevel, meterMaskCover, subscribeMeters } from '@/lib/meterBus';
  * Parte apagada do medidor, por cima do degradê. O nível chega umas 30 vezes por segundo com o
  * programa tocando. Antes cada chegada redesenhava pelo React e mudava a altura, o que refaz
  * layout e pintura da coluna (e do que está embaixo dela) o show inteiro. Agora o medidor ouve
- * o meterBus direto e só muda o transform: a placa de vídeo aplica, sem repintar nada. O desenho
+ * o meterBus direto e só muda o transform (sem camada própria: repinta só o retângulo dele). O desenho
  * é o mesmo (a máscara é uma cor lisa).
  * `smooth` (VS Stage Remote, poucos níveis por segundo): continua mudando a altura, com a transição.
  */
@@ -38,7 +38,12 @@ export default function MeterMask({ id, className, horizontal = false, smooth = 
   if (smooth) {
     return <div ref={ref} className={`absolute ${horizontal ? 'top-0 bottom-0 right-0' : 'top-0 left-0 right-0'} ${className}`} />;
   }
-  return <div ref={ref} className={`absolute inset-0 will-change-transform ${horizontal ? 'origin-right' : 'origin-top'} ${className}`} />;
+  // Sem will-change: cada máscara com camada própria fazia também da grade de LEDs por cima dela
+  // uma camada (sobreposição). Medido em 04/12 com a música tocando (51 máscaras na tela): com
+  // will-change, 180 camadas, Layerize 507 ms por segundo e a thread da tela (a mesma que trata o
+  // clique e lê o disco) 70% ocupada; sem ele, 57 camadas, Layerize 140 ms por segundo e 30 a 37%
+  // ocupada. A mudança repinta só o retângulo do medidor (a rasterização fica fora da thread da tela).
+  return <div ref={ref} className={`absolute inset-0 ${horizontal ? 'origin-right' : 'origin-top'} ${className}`} />;
 }
 
 // Medidor de LEDs (dBFS) do mixer: degradê verde → amarelo → vermelho, recortado em segmentos.

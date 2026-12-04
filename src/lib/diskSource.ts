@@ -152,6 +152,29 @@ async function openBase(clip: AudioClip): Promise<BaseReader | null> {
   });
 }
 
+/**
+ * Leitor de um clipe já aberto antes (sem consultar o disco nem esperar nada), ou null. O Play usa
+ * para largar no mesmo instante do clique quando o setlist já foi aberto (começos prontos).
+ */
+export function cachedRangeReader(clip: AudioClip): RangeReader | null {
+  const source = getClipSource(clip.id);
+  if (!source) return null;
+  const base = cachedBase(source, fullCopyName(clip.songId, clip.id, source, deviceSampleRate()));
+  return base && windowed(base, clip);
+}
+
+/** Leitores de todos os clipes, só se todos já estavam abertos (null se faltar algum). */
+export function cachedRangeReaders(clips: AudioClip[]): Map<string, RangeReader> | null {
+  if (clips.length === 0) return null;
+  const out = new Map<string, RangeReader>();
+  for (const c of clips) {
+    const r = cachedRangeReader(c);
+    if (!r) return null;
+    out.set(c.id, r);
+  }
+  return out;
+}
+
 /** Leitores para todas as faixas, ou null se alguma ainda não puder ser lida em trechos. */
 export async function openRangeReaders(clips: AudioClip[]): Promise<Map<string, RangeReader> | null> {
   if (clips.length === 0) return null;

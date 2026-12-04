@@ -6,9 +6,13 @@ import { getClipPlayerWorkletUrl } from '@/lib/clipPlayerWorklet';
 import { clipPlayLength, ensureSongLoaded, getClipAudio, onAudioLibraryCleared, getClipPlayAudio, getClipSource, isSongLoaded, loadFailure, missingClipIds, openClipAudio, putClipAudio, retainSongs } from '@/lib/audioLibrary';
 import { deviceSampleRate } from '@/lib/audioDecoder';
 import { loadHeads, loadStretchedHeads, wantsStretchedHead } from '@/lib/instantStart';
+import { releaseSharedStore, setReuseCap, setSharedTransport, sharedTransportOn } from '@/lib/sharedClipStore';
+import { clearStartCache, configureStartCache, getStart, hasStart, putStart, rankByOrder, startCacheEpoch, startCachePlan, startCacheSeconds, startCacheStats, startKey, startSlice, type StartRank } from '@/lib/startCache';
+import { ClipHandle, ClipGainShim, ClipPanShim, readTrackPlayerKey, setTrackPlayerOffHandler, TrackPlayerPool, type LaunchInfo } from '@/lib/trackPlayer';
+import { armDelayFor, dropIfOwned, emptyRelaunch, LAUNCH_CAP_MS, outputTimeOf, sameLane, splitReusable, STARTED_CHECK_MS, waitArmed, type LaneSnapshot } from '@/lib/songSwitch';
 import { audioStreamer, diskStreamer, DISK_CHUNK_FRAMES, PRIORITY_NEXT, PRIORITY_ON_AIR } from '@/lib/audioStreamer';
 import type { DiskHandle, InitialWindow, RangeReader, StreamHandle } from '@/lib/audioStreamer';
-import { openRangeReader, openRangeReaders } from '@/lib/diskSource';
+import { cachedRangeReader, cachedRangeReaders, openRangeReader, openRangeReaders } from '@/lib/diskSource';
 import type { HeadAudio, StretchedHead } from '@/lib/instantStart';
 import { entryExists, markUsed, readEntry, readyDir, renderedName, writeEntry } from '@/lib/readyStore';
 import { sortedRegions } from '@/lib/regions';
@@ -21,7 +25,7 @@ import { TimecodePlayer } from '@/lib/timecodePlayer';
 import { LoudnessWindow, kWeightingNodes } from '@/lib/loudnessMeter';
 import { AntiClipInsert, antiClipActive, loadPeakLimiter } from '@/lib/antiClip';
 import { isUserInteracting } from '@/lib/interactionTracker';
-import { iniciarAudioDiag, registrarDiag } from '@/lib/audioDiag';
+import { iniciarAudioDiag, registrarDiag, tomarToque } from '@/lib/audioDiag';
 import { AudioClockWatch, WATCH_MS } from '@/lib/audioClockWatch';
 import { PlayerCheck, type CheckVerdict } from '@/lib/playerCheck';
 import { reportAppError, secondsSinceAiJob } from '@/lib/appErrorReport';
@@ -91,6 +95,16 @@ const HANDOFF_MARGIN_SECONDS = 4;
 const HANDOFF_LEAD = 0.2;
 // Depois de um Play, por quanto tempo as análises de fundo esperam (ver isSettling).
 const SETTLE_MS = 5000;
+// Começos prontos do setlist (startCache): uma música a cada WARM_TICK_MS com a tela livre; a que não
+// abriu tenta de novo depois de WARM_RETRY_MS.
+const WARM_TICK_MS = 1500;
+const WARM_RETRY_MS = 60_000;
+// Diário 'som': a hora de saída pelo relógio da placa (getOutputTimestamp) só vale quando concorda
+// com a do relógio do contexto mais a latência informada. Na Scarlett 18i20 (04/12) ele marcava
+// a saída ~1,5 s depois, com a latência informada em 67 ms: todo 'som' vinha 1,5 s maior.
+const SOUND_TS_TOLERANCE_MS = 80;
+// Começos guardados depois de uma largada a frio: quanto copiar por volta da tela, antes de dar a vez.
+const KEEP_SLICE_MS = 4;
 // Depois da troca cruzada do LR mágico (rampa de 15 ms), quando a entrada do caminho fechado sai.
 const PATH_PARK_MS = 50;
 
@@ -196,6 +210,27 @@ const CLICK_SWAP_GUARD = 0.03;
 /** Play com BPM/tom alterados espera até isto pelo click remontado, para a primeira batida não passar pelo SoundTouch. */
 const CLICK_STOCK_WAIT_MS = 450;
 
+/**
+ * Click remontado guardado em memória compartilhada (quando o programa usa: sharedTransportOn),
+ * copiado uma vez quando fica pronto. Antes cada Play com BPM/tom mudados copiava o click da
+ * música inteira (24 MB por canal numa música de 4,5 min) na thread da tela, dentro do clique:
+ * cerca de 130 ms por troca (perfil de 04/12). Sem memória compartilhada fica como veio.
+ */
+export function shareClickRemount(r: ClickRemount): ClickRemount {
+  if (!sharedTransportOn() || typeof SharedArrayBuffer === 'undefined' || isSharedClick(r)) return r;
+  const copy = (a: Int16Array) => {
+    const s = new Int16Array(new SharedArrayBuffer(a.byteLength));
+    s.set(a);
+    return s;
+  };
+  const left = copy(r.left);
+  return { ...r, left, right: r.right === r.left ? left : copy(r.right) };
+}
+
+export function isSharedClick(r: ClickRemount): boolean {
+  return typeof SharedArrayBuffer !== 'undefined' && r.left.buffer instanceof SharedArrayBuffer;
+}
+
 export function channelGainFor(track: Track, allTracks: Track[], volume: number): number {
   // o timecode só obedece ao próprio mudo: solo e mudo das outras faixas não o calam
   if (isTimecodeTrackId(track.id)) return track.mute ? 0 : faderToGain(volume);
@@ -221,6 +256,11 @@ export function clipGainFor(clip: AudioClip, songClips: AudioClip[]): number {
   const anySolo = songClips.some((c) => c.solo);
   if (anySolo && !clip.solo) return 0;
   return clip.gain ?? 1;
+}
+
+/** "Contexto" parado em `t` para o scheduleClipFade (ele só lê currentTime): marcação no relógio provisório. */
+function clockAt(t: number): BaseAudioContext {
+  return { currentTime: t } as unknown as BaseAudioContext;
 }
 
 // Agenda a rampa de fade in/out do clipe no próprio clipGain, por cima do ganho base
@@ -405,6 +445,14 @@ interface ChannelNode {
   meterR: AnalyserNode;
 }
 
+/** Quanto antes do começo do clipe o reprodutor volta ao circuito (o SoundTouch precisa pré-aquecer). */
+const GATE_AHEAD_S = 4;
+/** Depois do fim do clipe (cauda, fade) ainda ligado. */
+const GATE_TAIL_S = 1.5;
+const GATE_TICK_MS = 150;
+/** Depois de uma largada, quanto a preparação da próxima música espera (ver prepareSong). */
+const PREPARE_AFTER_START_MS = 3000;
+
 interface ActiveClip {
   node: AudioWorkletNode;
   clipStartTime: number;
@@ -415,6 +463,12 @@ interface ActiveClip {
   clipGain: GainNode;
   clipPanner: StereoPannerNode | null;
   trackId: string;
+}
+
+/** Pista armada numa largada: quem a thread de áudio espera confirmar. */
+interface ArmedLane {
+  clipId: string;
+  node: AudioWorkletNode;
 }
 
 interface PreparedPending {
@@ -438,6 +492,28 @@ interface PreparedBundle {
   pending: PreparedPending[];
   /** Estado e identidade da fonte na criação do reprodutor. */
   snapshots: Map<string, { audio: ReturnType<typeof getClipAudio>; trimStart: number; duration: number; trackId: string }>;
+  /**
+   * Largada (arm) que está armando estas pistas (reprodutor por faixa); 0 ou ausente: nenhuma. O
+   * silêncio atrasado do Stop não mexe nelas, e só o dono desiste (um Play mais velho não solta o
+   * preparo que um mais novo pegou).
+   */
+  claimed?: number;
+}
+
+/** Como makeClipPlayer monta o reprodutor de um clipe (ver lá). */
+interface ClipPlayerSetup {
+  /** Entrega o áudio ao reprodutor (e o que precisa chegar a ele antes do áudio). */
+  feed: (node: AudioWorkletNode) => void;
+  /** Volume inicial do ganho do clipe; sem ele o ganho fica como nasceu (a rampa cuida). */
+  gain?: number;
+  /** Desligado do circuito (parkNode) em vez de ligado ao ganho do clipe já. */
+  park?: boolean;
+  /** Abre o canal antes do pan do clipe; sem isso, só na hora de ligar a ele. */
+  channelFirst?: boolean;
+  /** Acerta fader e pan do canal: só quando ele acabou de nascer, ou sempre. */
+  channelLevels?: 'fresh' | 'always';
+  /** Música do clipe: escolhe entre clip-player e reprodutor por faixa (chave vs_track_player). */
+  songId: string;
 }
 
 function effectivePan(trackId: string, trackPan: number, lrActive: boolean): number {
@@ -452,6 +528,16 @@ function songNeedsProcessing(song: Song | undefined): boolean {
   if (!song) return false;
   if ((song.bpmAdjust ?? 0) !== 0 || song.tuner !== 0) return true;
   return !!song.medley?.some((p) => (p.bpmAdjust ?? 0) !== 0 || (p.tuner ?? 0) !== 0);
+}
+
+/**
+ * SoundTouch nas pistas a partir de um ponto: só onde o trecho tem BPM ou tom fora do original.
+ * Todas as faixas seguem juntas (mesmo atraso) e a troca de trecho (retimeLive) liga ou desliga
+ * todas no mesmo instante, com cruzamento. Antes a música inteira processava se UM trecho do
+ * medley mudava o tom: 80 pistas pré-aquecendo SoundTouch no mesmo bloco paravam a thread de áudio.
+ */
+function processFor(params: { bpmAdjust: number; tuner: number }): boolean {
+  return params.bpmAdjust !== 0 || params.tuner !== 0;
 }
 
 /** O que muda o som de uma música ao vivo: BPM e tom dela e de cada fatia do medley. */
@@ -517,6 +603,8 @@ class AudioEngine {
   private playbackCents = 0;
   private playGeneration = 0;
   private workletReady: Promise<void> | null = null;
+  /** O módulo do worklet já carregou neste contexto: a largada não precisa ceder a vez para ele. */
+  private workletLoaded = false;
   private seekLock: { active: boolean; targetTime: number } = { active: false, targetTime: 0 };
   private seekRequest = 0;
   private prepared: Map<string, PreparedBundle> = new Map();
@@ -567,6 +655,609 @@ class AudioEngine {
     return node;
   }
 
+  /**
+   * Cria o reprodutor de um clipe e a corrente dele até o canal: reprodutor, ganho do clipe e,
+   * na faixa dentro de pasta, o pan dela, ligados ao canal da pasta (ou da própria faixa).
+   * Cada caminho (preparo da memória, preparo do disco, largada e entrada no ar) mantém a ordem
+   * e os ajustes que já tinha: as opções só escolhem entre eles. O registro nos mapas, a escuta
+   * do reprodutor e a largada ficam com quem chama.
+   */
+  private makeClipPlayer(
+    ctx: AudioContext,
+    track: Track,
+    target: Track,
+    tracks: Track[],
+    lr: boolean,
+    totalFrames: number,
+    options: Record<string, unknown>,
+    o: ClipPlayerSetup,
+  ): { node: AudioWorkletNode; clipGain: GainNode; clipPan: StereoPannerNode | null } {
+    if (this.trackModeFor(o.songId)) return this.makeTrackClip(ctx, track, target, tracks, lr, totalFrames, options, o);
+    const node = this.createPlayer(ctx, totalFrames, options);
+    o.feed(node);
+    const clipGain = ctx.createGain();
+    if (o.gain !== undefined) clipGain.gain.value = o.gain;
+    if (o.park) this.parkNode(node, clipGain);
+    else node.connect(clipGain);
+    const openChannel = (): ChannelNode => {
+      const freshChannel = !this.channels.has(target.id);
+      const channel = this.ensureChannel(target.id);
+      if (o.channelLevels === 'always' || (o.channelLevels === 'fresh' && freshChannel)) {
+        channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
+        channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
+      }
+      return channel;
+    };
+    const early = o.channelFirst ? openChannel() : null;
+    let clipPan: StereoPannerNode | null = null;
+    if (track.parentId) {
+      clipPan = ctx.createStereoPanner();
+      clipPan.pan.value = effectivePan(track.id, track.pan, lr);
+      clipGain.connect(clipPan);
+      clipPan.connect((early ?? openChannel()).gain);
+    } else {
+      clipGain.connect((early ?? openChannel()).gain);
+    }
+    return { node, clipGain, clipPan };
+  }
+
+  // ---------- Reprodutor por faixa (chave vs_track_player, teste interno) ----------
+  //
+  // Com a chave ligada, o clipe vira uma pista no nó 'track-player' da faixa (trackPlayer.ts). A
+  // ClipHandle tem a cara de um AudioWorkletNode e o ganho do clipe é um GainShim: o resto do
+  // motor (feeds, listen, gate, conferência, fades, Stop) segue o mesmo nos dois caminhos.
+  private trackPool: TrackPlayerPool | null = null;
+  /** Caminho escolhido por música: lido uma vez por música tocada, nunca no meio dela. */
+  private trackMode = new Map<string, boolean>();
+
+  private trackModeFor(songId: string): boolean {
+    let on = this.trackMode.get(songId);
+    if (on === undefined) {
+      on = readTrackPlayerKey();
+      this.trackMode.set(songId, on);
+    }
+    return on;
+  }
+
+  /** Solta os nós 'track-player' sem pista das faixas que não existem mais no projeto. */
+  private releaseIdleTrackNodes() {
+    if (!this.trackPool) return;
+    const keep = new Set(useStore.getState().tracks.map((t) => t.id));
+    this.trackPool.releaseIdle(keep, 30);
+  }
+
+  /** Lê a chave de novo para a música que vai largar (não no meio dela); preparo do outro caminho cai. */
+  private refreshTrackMode(songId: string) {
+    if (this.isPlaying && this.currentSongId === songId) return;
+    const was = this.trackMode.get(songId);
+    const on = readTrackPlayerKey();
+    this.trackMode.set(songId, on);
+    if (was !== undefined && was !== on) this.invalidatePrepared(songId, true);
+  }
+
+  /** Preparo feito pelo outro caminho (a chave mudou entre o preparo e o Play): não é usado. */
+  private bundleOtherMode(songId: string, bundle: PreparedBundle): boolean {
+    const on = this.trackModeFor(songId);
+    return bundle.pending.some((p) => (p.node instanceof ClipHandle) !== on);
+  }
+
+  private makeTrackClip(
+    ctx: AudioContext,
+    track: Track,
+    target: Track,
+    tracks: Track[],
+    lr: boolean,
+    totalFrames: number,
+    options: Record<string, unknown>,
+    o: ClipPlayerSetup,
+  ): { node: AudioWorkletNode; clipGain: GainNode; clipPan: StereoPannerNode | null } {
+    const pool = this.ensureTrackPool(ctx);
+    const freshChannel = !this.channels.has(target.id);
+    const channel = this.ensureChannel(target.id);
+    if (o.channelLevels === 'always' || (o.channelLevels === 'fresh' && freshChannel)) {
+      channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
+      channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
+    }
+    const { player, panner } = pool.ensure(track.id, channel.gain, !!track.parentId);
+    // laneError (ou o nó da faixa caiu): o mesmo tratamento do clip-player que parou com erro
+    const handle = player.addClip({ totalFrames, ...options }, (h) => this.handleDeadPlayer(h as unknown as AudioWorkletNode));
+    const node = handle as unknown as AudioWorkletNode;
+    o.feed(node);
+    // envClock: "agora" da marcação no relógio provisório de uma largada (provisionalEnv)
+    const shim = handle.makeGain(() => this.envClock ?? ctx.currentTime);
+    const clipGain = shim as unknown as GainNode;
+    if (o.gain !== undefined) shim.gain.value = o.gain;
+    if (o.park) this.parkNode(node, clipGain);
+    else node.connect(clipGain);
+    let clipPan: StereoPannerNode | null = null;
+    if (panner) {
+      panner.pan.value = effectivePan(track.id, track.pan, lr);
+      clipPan = new ClipPanShim(panner.pan) as unknown as StereoPannerNode;
+    }
+    return { node, clipGain, clipPan };
+  }
+
+  private ensureTrackPool(ctx: AudioContext): TrackPlayerPool {
+    if (!this.trackPool || this.trackPool.ctx !== ctx) {
+      setTrackPlayerOffHandler((reason) => reportAppError('reprodutor_caiu', 'O motor novo (reprodutor por faixa) caiu com erro interno. As próximas músicas tocam no motor anterior até o programa abrir de novo.', { reason }, 'track-player-off'));
+      this.trackPool = new TrackPlayerPool(ctx);
+      this.trackPool.onLaunched = (arm, at, _asked, info) => this.noteLaunched(arm, at, info);
+    }
+    return this.trackPool;
+  }
+
+  /** "Agora" dos envelopes marcados no relógio provisório de uma largada (null: o do contexto). */
+  private envClock: number | null = null;
+
+  /**
+   * Envelopes marcados em `fn` no relógio provisório da largada `arm`, decidida na thread de áudio
+   * (a hora real ainda não voltou): saem com a largada e o "agora" deles é `at`, a hora pedida. A
+   * pista guarda e aplica na hora real, deslocados pela diferença (clipPlayerProcessor.js,
+   * settleEnv). Antes eles valiam na hora em que chegavam, e o ponto novo tocava com o envelope do
+   * ponto antigo até a tela tratar o 'launched'. arm 0: relógio real, como sempre.
+   */
+  private provisionalEnv<T>(arm: number, at: number | null, fn: () => T): T {
+    const pool = this.trackPool;
+    if (!pool || !arm) return fn();
+    const prevClock = this.envClock;
+    if (at !== null) this.envClock = at;
+    try {
+      return pool.withEnvArm(arm, fn);
+    } finally {
+      this.envClock = prevClock;
+    }
+  }
+
+  /**
+   * Largada decidida no áudio desta música (ou de qualquer uma, sem songId) ainda sem a hora real
+   * ('launched'): o relógio da música é provisório. A hora real sempre volta em até LAUNCH_CAP_MS
+   * (prazo da thread de áudio); passado bem disso, não segura mais nada.
+   */
+  private clockProvisional(songId?: string | null): boolean {
+    const p = this.launchPending;
+    if (!p || !p.asap || p.gen !== this.playGeneration) return false;
+    if (songId && p.songId !== songId) return false;
+    return performance.now() - p.sentAt < LAUNCH_CAP_MS + 1000;
+  }
+
+  /** Largada pendente em cujo relógio provisório os envelopes de agora são marcados (0: nenhuma). */
+  private pendingEnvArm(): number {
+    return this.clockProvisional() ? this.launchPending!.arm : 0;
+  }
+
+  // ---------- Troca de música armada (reprodutor por faixa, songSwitch.ts) ----------
+  //
+  // A hora da largada só é marcada depois que todas as pistas da música confirmam ('armed') que o
+  // áudio do ponto de largada já está nelas. A ordem vai a todos os nós no mesmo bloco (relógio
+  // compartilhado, ou uma mensagem por nó sem ele), e nenhuma pista pula áudio para alcançar as
+  // outras: o catchUpLateStart fica só para a busca e como rede de segurança.
+
+  /** Geração de cada largada armada (única no motor; o processador compara com a da pista). */
+  private launchGen = 0;
+  /** Cada playSong conta um: arma em andamento de um Play anterior desiste. */
+  private startRequest = 0;
+  private armWaiters = new WeakMap<AudioWorkletNode, { arm: number; resolve: () => void }>();
+  /** Pistas que já soaram depois de uma largada armada (aviso 'started'). */
+  private startedLanes = new WeakSet<AudioWorkletNode>();
+  private startedTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Pistas de preparos derrubados (edição, preparo incompleto) que ainda tocam o mesmo áudio: por
+   * música e clipe, com o que tocavam. O próximo preparo ou Play usa estas em vez de criar outra.
+   */
+  private spareLanes = new Map<string, Map<string, { p: PreparedPending; snap: LaneSnapshot }>>();
+
+  /**
+   * Largada armada nesta música? Com a chave ligada, sempre: também na busca rápida (cursor na
+   * régua que precisa remontar os reprodutores), que antes marcava a hora sem esperar as pistas e
+   * pulava o áudio de quem recebia a ordem tarde.
+   */
+  private armsLaunch(songId: string, _fastSeek: boolean): boolean {
+    return this.trackModeFor(songId);
+  }
+
+  /** Espera o 'armed' desta pista para a largada `arm`. */
+  private armLane(node: AudioWorkletNode, arm: number): Promise<void> {
+    return new Promise<void>((resolve) => this.armWaiters.set(node, { arm, resolve }));
+  }
+
+  private noteArmed(node: AudioWorkletNode, arm: unknown) {
+    const w = this.armWaiters.get(node);
+    if (!w || w.arm !== arm) return;
+    this.armWaiters.delete(node);
+    w.resolve();
+  }
+
+  /** Para o diário e o painel do dono: quanto a troca esperou e quem não ficou pronto a tempo. */
+  private noteArmWait(songId: string, clipIds: string[], late: number[], waitedMs: number) {
+    registrarDiag({ tipo: 'largada-armada', duracaoMs: waitedMs, faixa: `${clipIds.length - late.length}/${clipIds.length}` });
+    if (late.length === 0) return;
+    const store = useStore.getState();
+    const names: string[] = [];
+    for (const i of late) {
+      registrarDiag({ tipo: 'pista-sem-largada', faixa: clipIds[i] });
+      const clip = store.clips.find((c) => c.id === clipIds[i]);
+      if (clip) names.push(clip.name);
+    }
+    const song = store.songs.find((s) => s.id === songId);
+    console.warn('[audioEngine] faixas sem o começo pronto na largada; entram alinhadas quando o áudio chegar', names);
+    reportAppError('largada_pista_atrasada', `Na troca para "${song?.name ?? 'música'}", ${late.length === 1 ? '1 faixa não ficou pronta' : `${late.length} faixas não ficaram prontas`} em ${LAUNCH_CAP_MS / 1000} s e ${late.length === 1 ? 'entrou' : 'entraram'} depois, no tempo certo: ${names.slice(0, 6).join(', ')}.`, {
+      faixas: late.length, total: clipIds.length, esperaMs: Math.round(waitedMs),
+    }, songId);
+  }
+
+  /** Largada armada que chegou atrasada a uma pista: só acontece se a thread de áudio parou. */
+  private noteLateLaunch(songId: string, clipId: string, ms: unknown) {
+    const song = useStore.getState().songs.find((s) => s.id === songId);
+    reportAppError('largada_atrasada', `A largada de "${song?.name ?? 'música'}" chegou ${typeof ms === 'number' ? ms : '?'} ms atrasada a uma faixa (o som do computador parou nesse instante).`, {
+      ms, tocando: this.isPlaying,
+    }, `${songId}|${clipId}`);
+  }
+
+  /** A preparada desta música vale para o Play agora (mesma conta do startSong). */
+  private bundleUsable(songId: string, bundle: PreparedBundle): boolean {
+    const expectedSig = this.bundleSignature(songId, bundle);
+    return !!(expectedSig && bundle.signature === expectedSig && !this.hasDeadNode(bundle)
+      && this.coversAllClips(songId, bundle.pending.map((p) => p.clipId)) && !this.bundleOtherMode(songId, bundle));
+  }
+
+  /**
+   * Arma as pistas de uma música preparada no ponto de largada (cada nó recebe uma mensagem só) e
+   * espera todas confirmarem, com teto. A música no ar segue tocando enquanto isso. null: outro
+   * Play ou um Stop chegou no meio. 'stale': o preparo saiu de uso na espera (edição, pista com
+   * erro); quem chamou segue pelo caminho frio na hora, sem esperar o teto.
+   */
+  /**
+   * armBundle sem nenhum await (contexto andando, worklet carregado e a thread de áudio decide a
+   * largada): manda a armação e volta na hora.
+   */
+  private armBundleNow(songId: string, bundle: PreparedBundle, startOffset: number): { arm: number; lanes: ArmedLane[] } {
+    return this.armBundleSend(songId, bundle, startOffset, this.getContext()).got;
+  }
+
+  private async armBundle(songId: string, bundle: PreparedBundle, startOffset: number): Promise<{ arm: number; lanes: ArmedLane[] } | 'stale' | null> {
+    const gen = this.playGeneration;
+    const req = this.startRequest;
+    const ctx = this.getContext();
+    await this.wake(ctx);
+    await this.ensureWorklet();
+    if (gen !== this.playGeneration || req !== this.startRequest) return null;
+    const { got, waits, ids, decided } = this.armBundleSend(songId, bundle, startOffset, ctx);
+    // A thread de áudio decide a largada (relógio de 48 bytes): a tela não espera as pistas. A
+    // música no ar sai e a nova entra quando todas confirmarem, sem ida e volta pela tela.
+    if (decided) return got;
+    const { arm, lanes } = got;
+    const stale = () => this.prepared.get(songId) !== bundle;
+    const { late, aborted, waitedMs } = await waitArmed(waits, LAUNCH_CAP_MS, () => gen !== this.playGeneration || req !== this.startRequest || stale());
+    if (aborted) {
+      // preparo derrubado na espera: o shelveLanes/dispose já calou as pistas
+      if (stale() && gen === this.playGeneration && req === this.startRequest) {
+        if (bundle.claimed === arm) bundle.claimed = 0;
+        return 'stale';
+      }
+      this.releaseArm(songId, bundle, arm);
+      return null;
+    }
+    this.noteArmWait(songId, ids, late, waitedMs);
+    return { arm, lanes };
+  }
+
+  /** Parte síncrona do armBundle: ganhos, escuta e a busca armada de cada pista, num lote por nó. */
+  private armBundleSend(songId: string, bundle: PreparedBundle, startOffset: number, ctx: AudioContext): {
+    got: { arm: number; lanes: ArmedLane[] }; waits: Promise<void>[]; ids: string[]; decided: boolean;
+  } {
+    const store = useStore.getState();
+    const song = store.songs.find((s) => s.id === songId);
+    const clipsNow = store.clips.filter((c) => c.songId === songId && isStemClip(c));
+    const params = song ? paramsAt(song, startOffset) : { bpmAdjust: 0, tuner: 0 };
+    const alpha = bpmAdjustToAlpha(params.bpmAdjust);
+    const cents = params.tuner * 100;
+    const tracks = store.tracks;
+    const arm = ++this.launchGen;
+    bundle.claimed = arm;
+    const waits: Promise<void>[] = [];
+    const ids: string[] = [];
+    const lanes: ArmedLane[] = [];
+    const send = () => {
+      for (const p of bundle.pending) {
+        const track = tracks.find((t) => t.id === p.trackId);
+        if (!track) continue;
+        const clip = clipsNow.find((c) => c.id === p.clipId);
+        const local = startOffset - p.clipStartTime;
+        const offsetSamples = local > 0 ? Math.min(p.bufferLength, Math.floor(local * p.sampleRate)) : 0;
+        // ganho certo já, com a pista calada e sem hora: o fade do Stop tinha deixado em 0. O fade
+        // do clipe é marcado de novo na largada.
+        const gTarget = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * (clip ? clipGainFor(clip, clipsNow) : 1);
+        try {
+          p.clipGain.gain.cancelScheduledValues(ctx.currentTime);
+          p.clipGain.gain.setValueAtTime(gTarget, ctx.currentTime);
+        } catch { p.clipGain.gain.value = gTarget; }
+        this.listen(p.node, songId, p.clipId);
+        waits.push(this.armLane(p.node, arm));
+        ids.push(p.clipId);
+        lanes.push({ clipId: p.clipId, node: p.node });
+        try {
+          p.node.port.postMessage({
+            type: 'seek', offsetSamples, fadeInFrames: entryFadeFrames(track, offsetSamples > 0 ? 512 : 1, offsetSamples > 0),
+            tempo: tempoFromBpm(params.bpmAdjust), pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
+            process: processFor(params), dropPartial: true, arm, armDelay: armDelayFor(p.clipStartTime, startOffset, alpha),
+          });
+        } catch { /* ignore */ }
+        this.focusFeed(p.node, offsetSamples, PRIORITY_ON_AIR, armDelayFor(p.clipStartTime, startOffset, alpha));
+      }
+    };
+    const pool = this.ensureTrackPool(ctx);
+    // a conta das confirmadas passa a ser desta largada antes de qualquer pista receber a ordem
+    pool.openLaunch(arm);
+    pool.batch(send);
+    return { got: { arm, lanes }, waits, ids, decided: pool.decidesLaunch };
+  }
+
+  /**
+   * Largada armada que não vai acontecer (outro Play, Stop): as pistas desarmam, caladas, e a
+   * leitura delas sai da frente da música no ar. Só mexe se esta largada ainda é a dona do preparo.
+   */
+  private releaseArm(songId: string, bundle: PreparedBundle, arm: number) {
+    if (bundle.claimed !== arm) return;
+    bundle.claimed = 0;
+    if (this.prepared.get(songId) !== bundle) return;
+    for (const p of bundle.pending) {
+      this.hushLane(p.node);
+      this.focusFeed(p.node, 0, PRIORITY_NEXT);
+      const w = this.armWaiters.get(p.node);
+      if (w && w.arm === arm) this.armWaiters.delete(p.node);
+    }
+  }
+
+  /**
+   * Larga as pistas armadas com `arm` em `at`, todas juntas, e marca a conferência de 2 s. Com
+   * `lanes` e o relógio de 48 bytes, a largada sai na thread de áudio assim que todas confirmarem
+   * (nunca antes de `at`); o timecode entra na hora real ('launched').
+   */
+  private launchArmed(songId: string, arm: number, at: number, gen: number, kind: 'troca' | 'busca' = 'troca', lanes?: ArmedLane[], timecode?: { remind: boolean }) {
+    const pool = this.trackPool;
+    const asap = !!(lanes && pool?.decidesLaunch);
+    this.launchPending = { arm, at, gen, songId, epoch: this.transportEpoch, songPos: this.playbackOffset, kind, asap, lanes: lanes ?? null, timecode: timecode ?? null, sentAt: performance.now() };
+    if (asap && lanes && pool) pool.launchWhenArmed(arm, lanes.length, at, at + LAUNCH_CAP_MS / 1000);
+    else pool?.launch(arm, at);
+    this.scheduleStartedCheck(songId, gen);
+  }
+
+  /** A thread de áudio decide a largada desta música (sem a tela esperar as pistas)? */
+  private launchDecided(songId: string, fastSeek: boolean): boolean {
+    return this.armsLaunch(songId, fastSeek) && this.ensureTrackPool(this.getContext()).decidesLaunch;
+  }
+
+  /** Última largada armada enviada: a thread de áudio diz a hora real dela ('launched'). */
+  private launchPending: {
+    arm: number; at: number; gen: number; songId: string; epoch: number; songPos: number; kind: 'troca' | 'busca';
+    /** decidida na thread de áudio: a hora real quase sempre é outra (não é atraso) */
+    asap: boolean;
+    lanes: ArmedLane[] | null;
+    /** timecode que entra na hora real */
+    timecode: { remind: boolean } | null;
+    sentAt: number;
+  } | null = null;
+
+  /**
+   * Diário 'som': do clique/tecla do dono até a largada sair na caixa. Conta pelo relógio do
+   * contexto (a largada em `ctxTime` sai da thread de áudio em ctxTime - currentTime) mais a
+   * latência que a placa informa (baseLatency + outputLatency). O relógio da placa
+   * (getOutputTimestamp) só substitui essa conta quando concorda com ela: na Scarlett 18i20 ele
+   * marcava a saída ~1,5 s depois (latência informada de 67 ms), e todo 'som' vinha 1,5 s maior.
+   */
+  private noteSound(kind: 'troca' | 'busca', ctxTime: number) {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = performance.now();
+    const toque = tomarToque(now);
+    if (toque === null) return;
+    const saida = outputTimeOf(ctxTime, now, ctx.currentTime, (ctx.baseLatency || 0) + (ctx.outputLatency || 0), (() => {
+      try { return ctx.getOutputTimestamp(); } catch { return null; }
+    })(), SOUND_TS_TOLERANCE_MS);
+    registrarDiag({ tipo: 'som', faixa: kind, duracaoMs: Math.round(saida - toque) });
+  }
+
+  /**
+   * A thread de áudio adiou a largada (ela parou e, quando viu a ordem, a hora já tinha passado).
+   * As pistas entraram juntas na hora nova, sem pular áudio: o relógio da música, os fades, o
+   * timecode, o loop e o fim da música passam para a mesma hora.
+   */
+  private noteLaunched(arm: number, at: number, info?: LaunchInfo) {
+    const p = this.launchPending;
+    if (!p || p.arm !== arm) return;
+    this.launchPending = null;
+    // click remontado que ficou pronto com o relógio ainda provisório: troca depois do acerto
+    const clickLater = this.clickAfterLaunch.delete(p.songId);
+    if (p.gen === this.playGeneration) this.noteSound(p.kind, at);
+    const ctx = this.ctx;
+    // outro Play, Stop ou busca já remarcou o relógio
+    const current = !!ctx && p.gen === this.playGeneration && p.epoch === this.transportEpoch && this.isPlayingSong(p.songId);
+    if (p.asap && p.lanes) {
+      // quanto a largada esperou as pistas (da ordem à decisão) e quem não confirmou até o prazo
+      const late: number[] = [];
+      p.lanes.forEach((l, i) => {
+        const w = this.armWaiters.get(l.node);
+        if (w && w.arm === arm) { late.push(i); this.armWaiters.delete(l.node); }
+      });
+      if (info?.deadline) registrarDiag({ tipo: 'largada-lenta', faixa: `${info.armed}/${info.expected}` });
+      // espera medida no relógio do áudio: da ordem (p.at, "agora" na tela) até a hora decidida
+      if (current) this.noteArmWait(p.songId, p.lanes.map((l) => l.clipId), info?.deadline ? late : [], Math.max(0, (at - p.at) * 1000));
+    }
+    const d = at - p.at;
+    if (current && p.timecode) this.startTimecode(p.songId, p.songPos, at, p.timecode.remind);
+    // decidida no áudio: o acerto vale sempre (a busca deixou fades, loop e fim para esta hora)
+    if (!(d > 0.002) && !p.asap) return;
+    if (!p.asap) registrarDiag({ tipo: 'largada-adiada', duracaoMs: Math.round(d * 1000) });
+    if (!current || !ctx) return;
+    this.playbackStartTime += d;
+    for (const a of this.activeClips.values()) a.scheduledStartWall += d;
+    if (this.armedLoop) this.disarmLoop(true);
+    // As pistas já aplicaram na hora real o envelope marcado no relógio provisório (settleEnv no
+    // processador). Este acerto, a partir da largada (nunca antes: o fade-out da voz trocada ainda
+    // pode estar soando), alinha a cópia do envelope do lado da tela e quem não é pista.
+    this.refreshClipFades(Math.max(ctx.currentTime, at), this.playbackStartTime, this.playbackAlpha || 1);
+    if (!p.timecode) this.startTimecode(p.songId, p.songPos, at, false);
+    this.rearmLoop();
+    if (!this.armedLoop) {
+      const song = useStore.getState().songs.find((s) => s.id === p.songId);
+      if (song) this.scheduleSongEnd(song.duration);
+    }
+    // faixa que ficou de fora (pista que caiu, clipe novo) entra agora, no relógio certo: com o
+    // relógio provisório ela entrava adiantada pela diferença até a música acabar
+    if (p.asap) this.scheduleLiveAttach();
+    if (clickLater) void this.ensureClickRemounts(p.songId);
+  }
+
+  /**
+   * Músicas cujo click remontado ficou pronto entre a ordem de largada e o 'launched' (relógio da
+   * música ainda provisório): a troca para o remontado espera o acerto do relógio (noteLaunched).
+   */
+  private clickAfterLaunch = new Set<string>();
+
+  /**
+   * Em até 2 s depois da largada: a pista que já devia estar tocando e não andou (o aviso 'started'
+   * não veio) recebe uma busca nova no ponto de agora. Não para a música.
+   */
+  private scheduleStartedCheck(songId: string, gen: number) {
+    if (this.startedTimer) clearTimeout(this.startedTimer);
+    const epoch = this.transportEpoch;
+    const watch = new Map<string, AudioWorkletNode>();
+    for (const [clipId, a] of this.activeClips) {
+      if (!(a.node instanceof ClipHandle)) continue;
+      watch.set(clipId, a.node);
+      // pista reaproveitada: o 'started' da largada anterior não vale para esta (o desta chega depois)
+      this.startedLanes.delete(a.node);
+    }
+    this.startedTimer = setTimeout(() => {
+      this.startedTimer = null;
+      const ctx = this.ctx;
+      // outro Play, Stop ou busca no meio: as pistas já receberam outra ordem
+      if (!ctx || gen !== this.playGeneration || epoch !== this.transportEpoch || !this.isPlayingSong(songId)) return;
+      const store = useStore.getState();
+      const song = store.songs.find((s) => s.id === songId);
+      const tracks = store.tracks;
+      const stuck: string[] = [];
+      for (const [clipId, node] of watch) {
+        const a = this.activeClips.get(clipId);
+        if (!a || a.node !== node || this.startedLanes.has(node) || this.endedClips.has(clipId)) continue;
+        // ainda não era a hora dela
+        if (a.scheduledStartWall > ctx.currentTime - 0.25) continue;
+        const clip = store.clips.find((c) => c.id === clipId);
+        if (!clip) continue;
+        const at = ctx.currentTime + this.startLead(0.05);
+        const time = (at - this.playbackStartTime) / (this.playbackAlpha || 1);
+        const local = time - clip.startTime;
+        if (local < 0) continue;
+        const offsetSamples = Math.floor(local * a.sampleRate);
+        if (offsetSamples >= a.bufferLength) continue;
+        const params = song ? paramsAt(song, time) : { bpmAdjust: 0, tuner: 0 };
+        const track = tracks.find((t) => t.id === clip.trackId);
+        try {
+          node.port.postMessage({
+            type: 'seek', offsetSamples, startTime: at, fadeInFrames: entryFadeFrames(track, 1024, true), dropPartial: true,
+            tempo: tempoFromBpm(params.bpmAdjust), pitch: track && isMelodicTrack(track, tracks) ? pitchFromCents(params.tuner * 100) : 1,
+            process: processFor(params),
+          });
+        } catch { /* ignore */ }
+        a.scheduledStartWall = at;
+        this.focusFeed(node, offsetSamples, PRIORITY_ON_AIR, 0);
+        registrarDiag({ tipo: 'pista-parada', faixa: clipId });
+        stuck.push(clip.name);
+      }
+      if (stuck.length > 0) {
+        console.warn('[audioEngine] faixas que não andaram depois da largada; recebem busca nova', stuck);
+        reportAppError('pista_parada', `Em "${song?.name ?? 'música'}", ${stuck.length === 1 ? '1 faixa não andou' : `${stuck.length} faixas não andaram`} depois da largada e ${stuck.length === 1 ? 'foi religada' : 'foram religadas'}: ${stuck.slice(0, 6).join(', ')}.`, { faixas: stuck.length }, songId);
+      }
+    }, STARTED_CHECK_MS);
+  }
+
+  private laneBroken(node: AudioWorkletNode): boolean {
+    return this.deadNodes.has(node) || this.failedFeeds.has(node) || (node instanceof ClipHandle && node.dead);
+  }
+
+  /**
+   * Pistas de um preparo que saiu de uso: com a chave ligada, as que ainda tocam o mesmo áudio
+   * (songSwitch.splitReusable) ficam guardadas, caladas, para o próximo preparo ou Play; o resto é
+   * solto. Sem a chave (clip-player) tudo é solto, como antes.
+   */
+  private shelveLanes(songId: string, pending: PreparedPending[], before: PreparedBundle['snapshots']) {
+    const handles = pending.filter((p) => p.node instanceof ClipHandle);
+    const out: PreparedPending[] = pending.filter((p) => !(p.node instanceof ClipHandle));
+    const usable = this.trackMode.get(songId) === true && this.isWanted(songId);
+    const { keep, drop } = usable
+      ? splitReusable(handles, before, this.preparedSnapshots(songId), (p) => this.laneBroken(p.node))
+      : { keep: [] as PreparedPending[], drop: handles };
+    out.push(...drop);
+    let shelf = this.spareLanes.get(songId);
+    for (const p of keep) {
+      if (!shelf) {
+        shelf = new Map();
+        this.spareLanes.set(songId, shelf);
+      }
+      const old = shelf.get(p.clipId);
+      if (old && old.p.node !== p.node) out.push(old.p);
+      shelf.set(p.clipId, { p, snap: before.get(p.clipId)! });
+      // calada, sem hora, e fora da frente da fila de leitura
+      this.hushLane(p.node);
+      this.focusFeed(p.node, 0, PRIORITY_NEXT);
+    }
+    if (out.length > 0) this.disposePreparedBundle({ songId, signature: '', pending: out, snapshots: new Map() });
+  }
+
+  /** Pista guardada deste clipe, se ainda toca o mesmo áudio (senão ela é solta aqui). */
+  private takeSpare(songId: string, clipId: string, now: LaneSnapshot | undefined): PreparedPending | null {
+    const shelf = this.spareLanes.get(songId);
+    const s = shelf?.get(clipId);
+    if (!shelf || !s) return null;
+    shelf.delete(clipId);
+    if (shelf.size === 0) this.spareLanes.delete(songId);
+    if (!this.trackModeFor(songId) || this.laneBroken(s.p.node) || !sameLane(s.snap, now)) {
+      this.disposePreparedBundle({ songId, signature: '', pending: [s.p], snapshots: new Map() });
+      return null;
+    }
+    return s.p;
+  }
+
+  /**
+   * Põe a pista guardada de volta no circuito da faixa (canal, pan da filha, ganho do clipe).
+   * null: o nó da faixa mudou (a pista ficou num nó que saiu de uso); ela é solta.
+   */
+  private reviveLane(ctx: AudioContext, p: PreparedPending, track: Track, target: Track, tracks: Track[], lr: boolean, gain: number, channelLevels: 'fresh' | 'always'): PreparedPending | null {
+    const handle = p.node as unknown as ClipHandle;
+    const freshChannel = !this.channels.has(target.id);
+    const channel = this.ensureChannel(target.id);
+    if (channelLevels === 'always' || freshChannel) {
+      channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
+      channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
+    }
+    const { player, panner } = this.ensureTrackPool(ctx).ensure(track.id, channel.gain, !!track.parentId);
+    if (!handle.ownedBy(player)) {
+      this.disposePreparedBundle({ songId: '', signature: '', pending: [p], snapshots: new Map() });
+      return null;
+    }
+    try {
+      p.clipGain.gain.cancelScheduledValues(ctx.currentTime);
+      p.clipGain.gain.setValueAtTime(gain, ctx.currentTime);
+    } catch { p.clipGain.gain.value = gain; }
+    let clipPanner: StereoPannerNode | null = null;
+    if (panner) {
+      panner.pan.value = effectivePan(track.id, track.pan, lr);
+      clipPanner = new ClipPanShim(panner.pan) as unknown as StereoPannerNode;
+    }
+    return { ...p, clipPanner, trackId: track.id };
+  }
+
+  /** Solta as pistas guardadas de uma música (ou de todas). */
+  private dropSpares(songId?: string) {
+    const ids = songId ? [songId] : Array.from(this.spareLanes.keys());
+    for (const id of ids) {
+      const shelf = this.spareLanes.get(id);
+      if (!shelf) continue;
+      this.spareLanes.delete(id);
+      this.disposePreparedBundle({ songId: id, signature: '', pending: Array.from(shelf.values()).map((s) => s.p), snapshots: new Map() });
+    }
+  }
+
   /** Passa a entregar o áudio ao reprodutor em trechos, começando por `fromFrame`. */
   private feed(node: AudioWorkletNode, audio: ClipAudio, fromFrame: number, priority: number, options?: { totalFrames?: number; availableFrames?: number }): StreamHandle {
     this.feeds.get(node)?.cancel();
@@ -581,9 +1272,9 @@ class AudioEngine {
   private diskSongs = new Set<string>();
   private onAirDiskDone: { songId: string; done: Promise<void> } | null = null;
 
-  private feedDisk(node: AudioWorkletNode, reader: RangeReader, fromFrame: number, priority: number, initial?: InitialWindow[], have?: Array<[number, number]>): DiskHandle {
+  private feedDisk(node: AudioWorkletNode, reader: RangeReader, fromFrame: number, priority: number, initial?: InitialWindow[], have?: Array<[number, number]>, leadS?: number): DiskHandle {
     this.feeds.get(node)?.cancel();
-    const handle = diskStreamer.start(node.port, reader, { from: fromFrame, priority, initial, have });
+    const handle = diskStreamer.start(node.port, reader, { from: fromFrame, priority, initial, have, leadS });
     this.feeds.set(node, handle);
     this.failedFeeds.delete(node);
     void handle.done.then(() => {
@@ -720,7 +1411,7 @@ class AudioEngine {
     let missing = this.bundleStartMissing(bundle, startOffset);
     if (missing.length === 0) return { ok: true, promoted: [] };
     const promoted = missing.map((p) => p.node);
-    for (const p of missing) this.focusFeed(p.node, Math.floor(Math.max(0, startOffset - p.clipStartTime) * p.sampleRate), PRIORITY_ON_AIR);
+    for (const p of missing) this.focusFeed(p.node, Math.floor(Math.max(0, startOffset - p.clipStartTime) * p.sampleRate), PRIORITY_ON_AIR, Math.max(0, p.clipStartTime - startOffset));
     const until = performance.now() + BUNDLE_START_WAIT_MS;
     while (performance.now() < until) {
       await new Promise((r) => setTimeout(r, 20));
@@ -809,8 +1500,8 @@ class AudioEngine {
     this.feeds.delete(node);
   }
 
-  private focusFeed(node: AudioWorkletNode, fromFrame: number, priority?: number) {
-    this.feeds.get(node)?.focus(fromFrame, priority);
+  private focusFeed(node: AudioWorkletNode, fromFrame: number, priority?: number, leadS?: number) {
+    this.feeds.get(node)?.focus(fromFrame, priority, leadS);
   }
 
   private listen(node: AudioWorkletNode, songId: string, clipId: string, onReady?: () => void) {
@@ -818,6 +1509,8 @@ class AudioEngine {
       const type = ev.data?.type;
       if (type === 'pong') this.notePong(ev.data);
       else if (type === 'ready') onReady?.();
+      else if (type === 'armed') this.noteArmed(node, ev.data.arm);
+      else if (type === 'started') this.startedLanes.add(node);
       else if (type === 'ended') this.handleClipEnded(songId, clipId);
       else if (type === 'underrun') {
         // vai para o diário (window.__vsAudioDiag) antes do aviso da tela, que filtra atraso curto
@@ -831,6 +1524,8 @@ class AudioEngine {
       } else if (type === 'late') {
         // ordem de largada chegou atrasada; o reprodutor já entrou adiantado pelo atraso
         registrarDiag({ tipo: 'largada-atrasada', faixa: clipId, duracaoMs: ev.data.ms });
+        // largada armada que mesmo assim chegou atrasada: só se a thread de áudio parou (é erro)
+        if (ev.data.launch === true) this.noteLateLaunch(songId, clipId, ev.data.ms);
       }
     };
   }
@@ -1011,7 +1706,10 @@ class AudioEngine {
   private recoveries: number[] = [];
   private checkReported = new Set<string>();
 
+  private lastPongAt = 0;
+
   private notePong(d: Record<string, unknown>) {
+    this.lastPongAt = performance.now();
     if (d.round !== this.checkRound) return;
     this.checkPongs.push({ ...d, peak: typeof d.peak === 'number' ? d.peak : 0 });
   }
@@ -1032,7 +1730,108 @@ class AudioEngine {
     return true;
   }
 
+  // ---------- Reprodutores fora do circuito quando longe de tocar ----------
+  //
+  // Cada reprodutor ligado custa tempo da thread de áudio a cada bloco, mesmo calado. Com 85 faixas no
+  // ar e 133 das próximas músicas já preparadas, o Mac Intel não dava conta: o relógio do som andava
+  // 0,7 s por segundo (estalos, "acelera e volta", mudo). Como no Reaper, só fica ligado o que está
+  // tocando ou vai tocar em breve; as próximas músicas ficam prontas, mas desligadas até o Play.
+  private parked = new WeakMap<AudioWorkletNode, AudioNode>();
+  private gateTimer: number | null = null;
+
+  /**
+   * Pista guardada fica calada, sem hora. No reprodutor por faixa ela solta as vozes ('park') e
+   * não roda até a próxima busca; o clip-player (nó próprio, roda sempre) recebe a busca silenciosa.
+   */
+  private hushLane(node: AudioWorkletNode) {
+    const msg = node instanceof ClipHandle
+      ? { type: 'park', dropPartial: true }
+      : { type: 'seek', offsetSamples: 0, silent: true, dropPartial: true };
+    try { node.port.postMessage(msg); } catch { /* ignore */ }
+  }
+
+  private parkNode(node: AudioWorkletNode, to: AudioNode) {
+    if (this.parked.has(node)) return;
+    try { node.disconnect(to); } catch { /* ainda não ligado: só marca */ }
+    this.parked.set(node, to);
+  }
+
+  private unparkNode(node: AudioWorkletNode) {
+    const to = this.parked.get(node);
+    if (!to) return;
+    this.parked.delete(node);
+    try { node.connect(to); } catch { /* nó já solto */ }
+  }
+
+  /** Liga quem toca agora ou nos próximos segundos (e o destino de um loop armado); desliga o resto. */
+  // force: chamado no fim da largada, quando o relógio da música nova já vale (startsInFlight ainda > 0).
+  // Antes, durante toda a largada, todos os reprodutores eram religados de uma vez e o relógio do som
+  // caía para 0,7x nos primeiros segundos de cada música.
+  private gateClips(force = false) {
+    const ctx = this.ctx;
+    if (!ctx || !this.isPlaying) {
+      for (const a of this.activeClips.values()) this.unparkNode(a.node);
+      return;
+    }
+    if (this.startsInFlight > 0 && !force) return;
+    const alpha = this.playbackAlpha || 1;
+    const pos = (ctx.currentTime - this.playbackStartTime) / alpha;
+    const loopTo = this.armedLoop ? this.armedLoop.start : null;
+    const near = (start: number, len: number, at: number) => at >= start - GATE_AHEAD_S && at <= start + len + GATE_TAIL_S;
+    for (const a of this.activeClips.values()) {
+      const on = near(a.clipStartTime, a.durationSeconds, pos) || (loopTo !== null && near(a.clipStartTime, a.durationSeconds, loopTo));
+      if (on) this.unparkNode(a.node);
+      else this.parkNode(a.node, a.clipGain);
+    }
+  }
+
+  private startGate() {
+    if (this.gateTimer !== null) return;
+    this.gateTimer = window.setInterval(() => this.gateClips(), GATE_TICK_MS);
+  }
+
+  // Rede da largada vazia (P1): tocando, sem largada em andamento, nenhuma pista no ar e a música
+  // tem faixas tocáveis. A conferência abaixo não olha esse caso (ela pergunta às pistas, e não há
+  // nenhuma): a música seguia muda até o fim. Em duas voltas seguidas do vigia (1 s), registra
+  // 'som-mudo' e larga de novo do ponto atual (o playSong refaz as pistas; o motor de som fica).
+  // No máximo EMPTY_RELAUNCH_MAX vezes em 30 s por música (emptyRelaunch): se as pistas caem sempre
+  // (memória cheia, arquivo quebrado), relargar a cada segundo só piorava a memória e ocupava a
+  // tela o show inteiro. Aí para, avisa na tela e registra uma vez.
+  private emptyTicks = 0;
+  private emptyReported = new Set<string>();
+  private emptyRelaunches = new Map<string, number[]>();
+  private checkEmptyLaunch() {
+    const songId = this.currentSongId;
+    if (!this.ctx || !this.isPlaying || !songId || this.startsInFlight > 0 || this.activeClips.size > 0 || this.launchPending) {
+      this.emptyTicks = 0;
+      return;
+    }
+    if (++this.emptyTicks < 2) return;
+    this.emptyTicks = 0;
+    if (this.playableClipIds(songId).length === 0) return;
+    const pos = this.getCurrentTime();
+    const song = useStore.getState().songs.find((s) => s.id === songId);
+    const verdict = emptyRelaunch(this.emptyRelaunches.get(songId) ?? [], performance.now());
+    this.emptyRelaunches.set(songId, verdict.history);
+    if (!verdict.relaunch) {
+      registrarDiag({ tipo: 'som-mudo', faixa: 'desistiu' });
+      reportAppError('som_mudo_desistiu', `Tocando "${song?.name ?? 'música'}" com nenhuma faixa no ar, mesmo depois de largar de novo: a música foi parada.`, { pos: Math.round(pos * 10) / 10 }, songId);
+      const st = useStore.getState();
+      this.stopAll();
+      st.stop(pos);
+      st.setPlaybackError(`"${song?.name ?? 'A música'}" ficou sem nenhuma faixa tocando, mesmo depois de tentar de novo. Confira se os arquivos dela continuam na pasta do projeto e dê Play de novo.`);
+      return;
+    }
+    registrarDiag({ tipo: 'som-mudo', faixa: '0 pistas' });
+    if (!this.emptyReported.has(songId)) {
+      this.emptyReported.add(songId);
+      reportAppError('som_mudo', `Tocando "${song?.name ?? 'música'}" com nenhuma faixa no ar: a música foi largada de novo do ponto atual.`, { pos: Math.round(pos * 10) / 10 });
+    }
+    void this.playSong(songId, pos).catch(() => { /* a próxima volta do vigia tenta de novo */ });
+  }
+
   private checkPlayers() {
+    this.checkEmptyLaunch();
     const ctx = this.ctx;
     if (!ctx || !this.isPlaying || this.startsInFlight > 0 || this.activeClips.size === 0 || this.currentSongId !== this.checkSong) {
       this.checkSong = this.isPlaying ? this.currentSongId : null;
@@ -1046,7 +1845,13 @@ class AudioEngine {
     // relógio parado: é o caso do vigia do relógio (reinicia o serviço de som), não desta conferência
     const clockMoved = ctx.currentTime > this.checkClock + 1;
     this.checkClock = ctx.currentTime;
-    if (this.checkAsked > 0 && clockMoved) {
+    // Resposta atrasada (de outra rodada) ainda prova que os reprodutores vivem. No Mac Intel, ao trocar de
+    // música, o 'pong' chegava depois do prazo, contava como morto e o motor era religado: a música ficava muda.
+    // Rodada assim não é julgada (nem como morta, nem como parada).
+    const latePongOnly = this.checkPongs.length === 0 && performance.now() - this.lastPongAt < 4000;
+    if (this.checkAsked > 0 && clockMoved && latePongOnly) {
+      registrarDiag({ tipo: 'pong-atrasado' });
+    } else if (this.checkAsked > 0 && clockMoved) {
       const pongs = this.checkPongs;
       const verdict = this.playerCheck.judge({
         asked: this.checkAsked,
@@ -1064,14 +1869,23 @@ class AudioEngine {
     this.checkPongs = [];
     this.checkAsked = 0;
     for (const a of this.activeClips.values()) {
+      // fora do circuito (longe de tocar) não roda: não entra na conferência
+      if (this.parked.has(a.node)) continue;
       try { a.node.port.postMessage({ type: 'ping', round: this.checkRound }); this.checkAsked++; } catch { /* nó já solto */ }
     }
   }
 
   private onPlayersVerdict(verdict: Exclude<CheckVerdict, 'ok'>, pongs: Array<Record<string, unknown>>) {
     const ctx = this.ctx;
+    // Som saindo no master (acima de -60 dB) prova que os reprodutores tocam: a falta de resposta é atraso da
+    // fila, não motor morto. Religar aqui deixava a música muda (Mac Intel, troca de música e cursor).
+    if (verdict !== 'quiet' && this.getMasterPrePeak() > 0.001) {
+      console.warn('[audioEngine] vigia: sem resposta dos reprodutores, mas o master tem som; não religou');
+      registrarDiag({ tipo: 'pong-atrasado' });
+      return;
+    }
     const messages: Record<typeof verdict, string> = {
-      'players-dead': 'Tocando sem som: os reprodutores das faixas não respondem. O motor de som foi religado.',
+      'players-dead': 'Os reprodutores das faixas não responderam à conferência (motor não religado).',
       'players-stalled': 'Tocando sem som: os reprodutores respondem, mas o som não os executa. O motor de som foi religado.',
       quiet: 'Tocando sem som: os reprodutores respondem, mas nenhum entrega som.',
     };
@@ -1079,7 +1893,10 @@ class AudioEngine {
     registrarDiag({ tipo: 'som-mudo' });
     const now = performance.now();
     this.recoveries = this.recoveries.filter((t) => now - t < 10 * 60_000);
-    const recover = verdict !== 'quiet' && this.recoveries.length < 3;
+    // Só religa quando os reprodutores responderam e disseram que o som não os executa ('players-stalled').
+    // Falta de resposta ('players-dead') não prova silêncio: com 85 a 108 clipes no Mac Intel a música tocava
+    // e o ping ficava sem resposta; religar ali é que deixava a música muda por vários segundos.
+    const recover = verdict === 'players-stalled' && this.recoveries.length < 3;
     if (!this.checkReported.has(verdict)) {
       this.checkReported.add(verdict);
       const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
@@ -1155,6 +1972,9 @@ class AudioEngine {
     this.masterSplitter = null;
     this.masterRouteKey = null;
     this.workletReady = null;
+    this.workletLoaded = false;
+    // nós por faixa morrem com o contexto antigo; o novo cria os dele sob demanda
+    this.trackPool = null;
     this.ctx = null;
     this.defaultSinkId = null;
     this.masterGain = null;
@@ -1254,7 +2074,9 @@ class AudioEngine {
   private lateAttachMissingClips(songId: string, gen: number, attempt: number) {
     const LATE_ATTACH_MAX_ATTEMPTS = 20;
     window.setTimeout(() => {
-      if (gen !== this.playGeneration || !this.isPlayingSong(songId) || !this.ctx) return;
+      // no ar, mesmo sem nenhuma faixa ainda (isPlayingSong pede ao menos uma, e era justo a música
+      // inteira faltando que ficava sem tentar de novo)
+      if (gen !== this.playGeneration || !(this.isPlaying && this.currentSongId === songId) || !this.ctx) return;
       const { attachedAny, stillLeft } = this.attachLiveAndRearm(songId);
       if (stillLeft && attempt < LATE_ATTACH_MAX_ATTEMPTS) {
         this.lateAttachMissingClips(songId, gen, attempt + 1);
@@ -1279,8 +2101,9 @@ class AudioEngine {
     this.liveAttachTimer = window.setTimeout(() => {
       this.liveAttachTimer = null;
       const songId = this.currentSongId;
-      // largada em andamento: os reprodutores dela ainda nem estão em activeClips
-      if (!songId || !this.isPlayingSong(songId) || this.startsInFlight > 0 || !this.ctx) return;
+      // largada em andamento: os reprodutores dela ainda nem estão em activeClips. Largada decidida
+      // no áudio sem a hora real ainda: o noteLaunched chama de novo, com o relógio certo.
+      if (!songId || !this.isPlayingSong(songId) || this.startsInFlight > 0 || !this.ctx || this.clockProvisional(songId)) return;
       this.attachLiveAndRearm(songId);
     }, 0);
   }
@@ -1295,7 +2118,12 @@ class AudioEngine {
     return result;
   }
 
-  /** Cria agora o reprodutor de cada clipe da música no ar que tem áudio aberto e ainda não toca. */
+  /**
+   * Cria agora o reprodutor de cada clipe da música no ar que tem áudio aberto e ainda não toca:
+   * da memória ou, com a música lida do disco, pelo leitor já aberto (o mesmo da largada). Antes só
+   * da memória, e a faixa que faltava numa música lida do disco nunca entrava (P1). Clipe sem
+   * leitor aberto ainda: o leitor abre agora e a próxima tentativa (lateAttach) já o encontra.
+   */
   private attachClipsNow(songId: string): { attachedAny: boolean; stillLeft: boolean } {
     const ctx = this.ctx;
     const store = useStore.getState();
@@ -1305,6 +2133,10 @@ class AudioEngine {
     const lr = store.lrMasterActive;
     const clips = store.clips.filter((c) => c.songId === songId && isStemClip(c) && store.tracks.some((t) => t.id === c.trackId));
     if (clips.every((c) => this.activeClips.has(c.id))) return { attachedAny: false, stillLeft: false };
+    // Largada decidida no áudio ainda sem a hora real: com o relógio provisório a faixa entrava
+    // adiantada pela diferença (até o prazo de 1,5 s) e o noteLaunched não a reposiciona. Fica para
+    // depois do 'launched' (ele chama scheduleLiveAttach) ou para a próxima tentativa.
+    if (this.clockProvisional(songId)) return { attachedAny: false, stillLeft: true };
 
     // Entra um pouco à frente, com o ponto calculado para esse instante: largando "agora", a
     // ordem chegava depois do horário e a faixa ficava atrasada em relação às outras.
@@ -1322,53 +2154,45 @@ class AudioEngine {
       songId,
       new Set([...this.activeClips.keys(), ...this.exhaustedClips()]),
       new Set(tracks.map((t) => t.id)),
-      (id) => { const c = clips.find((x) => x.id === id); return !!c && getClipPlayAudio(c) !== null; },
+      (id) => { const c = clips.find((x) => x.id === id); return !!c && (getClipPlayAudio(c) !== null || cachedRangeReader(c) !== null); },
       nowPos,
     );
     let attachedAny = false;
     for (const info of toAttach) {
       const clip = clips.find((c) => c.id === info.id)!;
       const buffer = getClipPlayAudio(clip);
+      const reader = buffer ? null : cachedRangeReader(clip);
       const track = tracks.find((t) => t.id === clip.trackId);
-      if (!buffer || !track) continue;
+      if ((!buffer && !reader) || !track) continue;
       attachedAny = true;
+      const frames = buffer ? buffer.length : reader!.length;
 
       const target = track.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
       const melodic = isMelodicTrack(track, tracks);
-      const sampleRate = buffer.sampleRate;
+      const sampleRate = buffer ? buffer.sampleRate : reader!.sampleRate;
       const pitch = melodic ? pitchFromCents(cents) : 1;
       const local = Math.max(0, nowPos - clip.startTime);
       const offsetSamples = Math.floor(local * sampleRate);
       const whenWall = at + Math.max(0, clip.startTime - nowPos) * alpha;
 
-      const node = this.createPlayer(ctx, buffer.length, {
+      const gTarget = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
+      const { node, clipGain, clipPan } = this.makeClipPlayer(ctx, track, target, tracks, lr, frames, {
         sampleRate,
         offsetSamples,
         tempo, pitch,
-        process: songNeedsProcessing(song),
+        process: processFor(params),
         primeTargetFrames: 1024,
         fadeInFrames: entryFadeFrames(track, 512, offsetSamples > 0),
+      }, {
+        feed: (n) => {
+          if (buffer) this.feed(n, buffer, offsetSamples, PRIORITY_ON_AIR);
+          else this.feedDisk(n, reader!, offsetSamples, PRIORITY_ON_AIR);
+        },
+        // canal que ainda não existia (primeira fala na faixa Maestro): nasce com o fader e o pan dele
+        channelFirst: true,
+        channelLevels: 'fresh',
+        songId,
       });
-      this.feed(node, buffer, offsetSamples, PRIORITY_ON_AIR);
-      const clipGain = ctx.createGain();
-      const gTarget = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
-      node.connect(clipGain);
-      // canal que ainda não existia (primeira fala na faixa Maestro): nasce com o fader e o pan dele
-      const freshChannel = !this.channels.has(target.id);
-      const channel = this.ensureChannel(target.id);
-      if (freshChannel) {
-        channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
-        channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
-      }
-      let clipPan: StereoPannerNode | null = null;
-      if (track.parentId) {
-        clipPan = ctx.createStereoPanner();
-        clipPan.pan.value = effectivePan(track.id, track.pan, lr);
-        clipGain.connect(clipPan);
-        clipPan.connect(channel.gain);
-      } else {
-        clipGain.connect(channel.gain);
-      }
       scheduleClipFade(clipGain, ctx, gTarget, clip, clipPlayLength(clip), this.playbackStartTime, alpha);
       try { node.port.postMessage({ startTime: whenWall }); } catch { /* ignore */ }
       this.clipGains.set(clip.id, clipGain);
@@ -1381,7 +2205,7 @@ class AudioEngine {
         scheduledStartWall: whenWall,
         durationSeconds: clipPlayLength(clip),
         sampleRate,
-        bufferLength: buffer.length,
+        bufferLength: frames,
         clipGain,
         clipPanner: clipPan,
         trackId: clip.trackId,
@@ -1389,8 +2213,10 @@ class AudioEngine {
     }
 
     if (attachedAny) void this.ensureClickRemounts(songId);
-    const stillLeft = clips.some((c) => !this.activeClips.has(c.id) && getClipPlayAudio(c) === null);
-    return { attachedAny, stillLeft };
+    const left = clips.filter((c) => !this.activeClips.has(c.id) && getClipPlayAudio(c) === null && cachedRangeReader(c) === null);
+    // sem leitor aberto ainda: abre agora, para a próxima tentativa
+    for (const c of left) void openRangeReader(c).catch(() => null);
+    return { attachedAny, stillLeft: left.length > 0 };
   }
 
   // Reprodutores cujo processador parou com erro na thread de áudio (memória cheia, por exemplo):
@@ -1403,6 +2229,8 @@ class AudioEngine {
   private handleDeadPlayer(node: AudioWorkletNode) {
     if (this.deadNodes.has(node)) return;
     this.deadNodes.add(node);
+    // largada armada esperando por ele: não segura as outras pistas até o teto
+    this.noteArmed(node, this.armWaiters.get(node)?.arm);
     console.warn('[audioEngine] um reprodutor parou com erro; ele é recriado');
     {
       const clipId = [...this.activeClips.entries()].find(([, a]) => a.node === node)?.[0];
@@ -1486,24 +2314,33 @@ class AudioEngine {
     for (const p of bundle.pending) {
       this.unfeed(p.node);
       try { p.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+      releaseSharedStore(p.node.port);
       try { p.node.disconnect(); } catch { /* ignore */ }
       try { p.clipGain.disconnect(); } catch { /* ignore */ }
       if (p.clipPanner) { try { p.clipPanner.disconnect(); } catch { /* ignore */ } }
     }
   }
 
-  invalidatePrepared(songId?: string) {
+  /**
+   * O preparo da música deixa de valer. Com a chave do reprodutor por faixa, só cai a pista cujo
+   * áudio, corte, duração ou faixa mudou; as outras ficam guardadas (shelveLanes) para o próximo
+   * preparo ou Play. full: solta tudo, inclusive as guardadas (música fora de uso, troca de chave).
+   */
+  invalidatePrepared(songId?: string, full = false) {
     if (songId) {
       const b = this.prepared.get(songId);
       if (b) {
-        this.disposePreparedBundle(b);
         this.prepared.delete(songId);
+        if (full) this.disposePreparedBundle(b);
+        else this.shelveLanes(songId, b.pending, b.snapshots);
       }
+      if (full) this.dropSpares(songId);
       if (!this.isPlayingSong(songId)) this.diskSongs.delete(songId);
       return;
     }
     this.prepared.forEach((b) => this.disposePreparedBundle(b));
     this.prepared.clear();
+    this.dropSpares();
     this.clickStock.clear();
   }
 
@@ -1516,12 +2353,17 @@ class AudioEngine {
 
   /** Libera os pré-carregamentos das músicas que não estão mais em uso. */
   releaseUnretained(keepSongIds: Array<string | null | undefined>) {
-    const keep = new Set(keepSongIds.filter((id): id is string => !!id));
+    // a música largando ou no ar nunca sai, mesmo fora da lista de quem chamou (ver heldSongIds)
+    const keep = new Set([...keepSongIds, ...this.heldSongIds()].filter((id): id is string => !!id));
+    // pistas guardadas (reprodutor por faixa) das músicas que saíram de uso
+    for (const songId of Array.from(this.spareLanes.keys())) {
+      if (!keep.has(songId)) this.dropSpares(songId);
+    }
     // Um preparo que ainda estava esperando (música no ar chegando do disco) não fica na memória
     // de uma música que o operador só clicou de passagem.
     this.wanted = keep;
     for (const songId of Array.from(this.prepared.keys())) {
-      if (!keep.has(songId)) this.invalidatePrepared(songId);
+      if (!keep.has(songId)) this.invalidatePrepared(songId, true);
     }
     this.retainTimecodes();
   }
@@ -1570,12 +2412,58 @@ class AudioEngine {
     return true;
   }
 
+  /**
+   * A música larga na hora pelo começo guardado (ou já aberta na memória), sem preparo: preparar
+   * criava todas as pistas dela (com o bloco de áudio de cada uma) bem no clique que a seleciona,
+   * disputando a tela com o Play. Com a largada decidida no áudio, preparar não adianta mais nada.
+   */
+  private startsReady(songId: string): boolean {
+    if (!this.trackPool?.decidesLaunch || !this.armsLaunch(songId, false)) return false;
+    const song = useStore.getState().songs.find((x) => x.id === songId);
+    if (!song) return false;
+    const path = this.startSteps.path;
+    const ok = this.coldSourcesNow(songId, entryPoint(song)) !== null;
+    this.startSteps.path = path;
+    return ok;
+  }
+
+  /** Espera do prepareSideAudio por música (uma por vez). */
+  private sideTimers = new Map<string, number>();
+
+  /**
+   * O que o Play ainda pede além das faixas, numa música que larga pelo começo guardado (sem
+   * preparo): o LTC aberto e montado e, com BPM ou tom mudado, o click remontado. Antes o
+   * startsReady saía antes dos dois: o timecode entrava centenas de ms atrasado (abria e convertia
+   * o arquivo na largada, com a tela travando) e o click largava pelo SoundTouch ao vivo. Com uma
+   * largada assentando, espera (não disputa a tela e o disco com a música que está entrando).
+   */
+  private prepareSideAudio(songId: string) {
+    if (this.sideTimers.has(songId) || !this.isWanted(songId)) return;
+    if (this.isSettling(PREPARE_AFTER_START_MS)) {
+      const wait = this.startsInFlight > 0 ? 250 : Math.max(50, PREPARE_AFTER_START_MS - (performance.now() - this.lastStartAt) + 20);
+      this.sideTimers.set(songId, window.setTimeout(() => {
+        this.sideTimers.delete(songId);
+        this.prepareSideAudio(songId);
+      }, wait));
+      return;
+    }
+    void this.preloadTimecode(songId);
+    const song = useStore.getState().songs.find((s) => s.id === songId);
+    if (song && songNeedsProcessing(song)) void this.ensureClickRemounts(songId);
+  }
+
   async prepareSong(songId: string): Promise<void> {
+    if (this.startsReady(songId)) {
+      this.prepareSideAudio(songId);
+      return;
+    }
     // A música no ar já tem os reprodutores dela; ao parar eles são guardados para o próximo Play.
     if (this.isPlayingSong(songId)) return;
     // Já preparada e sem mudança (ou preparando): não espera nada nem prepara de novo.
     const ready = this.prepared.get(songId);
-    if (ready && !this.hasDeadNode(ready) && ready.signature === this.bundleSignature(songId, ready)) {
+    // (a guardada no Stop pelo reprodutor por faixa pode não cobrir todos os clipes: completa aqui)
+    if (ready && !this.hasDeadNode(ready) && ready.signature === this.bundleSignature(songId, ready)
+      && this.coversAllClips(songId, ready.pending.map((p) => p.clipId))) {
       void this.preloadTimecode(songId);
       return;
     }
@@ -1595,6 +2483,10 @@ class AudioEngine {
       // memória era ler e converter a música no ar inteira, no começo dela)
       else if (this.diskSongs.has(onAir) && !this.headOnly) await this.onAirFeedsDone();
       else if (!isSongLoaded(onAir)) await ensureSongLoaded(onAir).catch(() => { /* avisado pela música no ar */ });
+      // Montar a próxima logo depois do Play (um reprodutor por clipe, cada um nasce na thread de
+      // áudio) segurava o som no instante da largada: as faixas entravam até 0,5 s atrasadas e a
+      // contagem do Maestro começava no "três". A próxima espera a música no ar assentar.
+      while (this.isSettling(PREPARE_AFTER_START_MS)) await new Promise((r) => setTimeout(r, 250));
     }
     if (this.isPlayingSong(songId) || !this.isWanted(songId)) return;
     // a próxima pode ter mudado durante a espera
@@ -1610,15 +2502,16 @@ class AudioEngine {
     const sig = this.computePrepareSignature(songId);
     if (!sig) return;
     const existing = this.prepared.get(songId);
-    if (existing && existing.signature === sig) return;
+    if (existing && existing.signature === sig && this.coversAllClips(songId, existing.pending.map((p) => p.clipId))) return;
     const inflight = this.preparing.get(songId);
     if (inflight) return inflight;
 
     const snapshots = this.preparedSnapshots(songId);
     const task = (async () => {
       if (existing) {
-        this.disposePreparedBundle(existing);
-        this.prepared.delete(songId);
+        // com a chave do reprodutor por faixa, as pistas que não mudaram ficam guardadas e voltam abaixo
+        if (this.prepared.get(songId) === existing) this.prepared.delete(songId);
+        this.shelveLanes(songId, existing.pending, existing.snapshots);
       }
       const ctx = this.getContext();
       if (ctx.state === 'suspended') return;
@@ -1651,37 +2544,41 @@ class AudioEngine {
         const melodic = isMelodicTrack(track, tracks);
         const sampleRate = buffer.sampleRate;
         if (this.isPlayingSong(songId) || this.computePrepareSignature(songId) !== sig) {
-          this.disposePreparedBundle({ songId, signature: sig, pending, snapshots });
+          if (this.isPlayingSong(songId)) this.disposePreparedBundle({ songId, signature: sig, pending, snapshots });
+          else this.shelveLanes(songId, pending, snapshots);
           return;
         }
 
-        const node = this.createPlayer(ctx, buffer.length, {
+        // pista guardada deste clipe (reprodutor por faixa): volta sem criar outra nem ler o áudio de novo
+        const gain = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
+        const spare = this.takeSpare(songId, clip.id, snapshots.get(clip.id));
+        const revived = spare ? this.reviveLane(ctx, spare, track, target, tracks, lr, gain, 'fresh') : null;
+        if (revived) {
+          try {
+            this.hushLane(revived.node);
+          } catch { /* ignore */ }
+          this.parkNode(revived.node, revived.clipGain);
+          this.listen(revived.node, songId, clip.id);
+          pending.push({ ...revived, clipStartTime: clip.startTime, clipDuration: clipPlayLength(clip), ready: Promise.resolve() });
+          continue;
+        }
+
+        const { node, clipGain, clipPan: clipPanner } = this.makeClipPlayer(ctx, track, target, tracks, lr, buffer.length, {
           sampleRate,
           offsetSamples: 0,
           tempo,
           pitch: melodic ? pitchFromCents(cents) : 1,
-          process: songNeedsProcessing(song),
+          process: processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner }),
           primeTargetFrames: 2048,
           fadeInFrames: 0,
+        }, {
+          // O áudio vai em trechos, atrás da música no ar, sem cópia grande na thread principal.
+          feed: (n) => { this.feed(n, buffer, 0, PRIORITY_NEXT); },
+          gain: (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips),
+          // fora do circuito até a música entrar no ar (ver gateClips)
+          park: true,
+          songId,
         });
-        // O áudio vai em trechos, atrás da música no ar, sem cópia grande na thread principal.
-        this.feed(node, buffer, 0, PRIORITY_NEXT);
-
-        const clipGain = ctx.createGain();
-        clipGain.gain.value = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
-        node.connect(clipGain);
-
-        let clipPanner: StereoPannerNode | null = null;
-        if (track.parentId) {
-          clipPanner = ctx.createStereoPanner();
-          clipPanner.pan.value = effectivePan(track.id, track.pan, lr);
-          clipGain.connect(clipPanner);
-          const channel = this.ensureChannel(target.id);
-          clipPanner.connect(channel.gain);
-        } else {
-          const channel = this.ensureChannel(target.id);
-          clipGain.connect(channel.gain);
-        }
 
         const ready = new Promise<void>((resolve) => this.listen(node, songId, clip.id, resolve));
 
@@ -1710,7 +2607,8 @@ class AudioEngine {
       const currentSig = this.computePrepareSignature(songId);
       // Se a música começou a tocar com outros reprodutores, este preparo seria uma cópia a mais na memória.
       if (currentSig !== sig || this.isPlayingSong(songId) || !this.isWanted(songId) || !this.coversAllClips(songId, pending.map((p) => p.clipId))) {
-        this.disposePreparedBundle(bundle);
+        if (this.isPlayingSong(songId)) this.disposePreparedBundle(bundle);
+        else this.shelveLanes(songId, pending, snapshots);
         return;
       }
       this.prepared.set(songId, bundle);
@@ -1727,13 +2625,14 @@ class AudioEngine {
     const sig = this.diskSignature(songId);
     if (!sig) return Promise.resolve();
     const existing = this.prepared.get(songId);
-    if (existing && existing.disk && existing.signature === sig) return Promise.resolve();
+    if (existing && existing.disk && existing.signature === sig && this.coversAllClips(songId, existing.pending.map((p) => p.clipId))) return Promise.resolve();
     const inflight = this.preparing.get(songId);
     if (inflight) return inflight;
     const task = (async () => {
       if (existing) {
-        this.disposePreparedBundle(existing);
-        this.prepared.delete(songId);
+        // com a chave do reprodutor por faixa, as pistas que não mudaram ficam guardadas e voltam abaixo
+        if (this.prepared.get(songId) === existing) this.prepared.delete(songId);
+        this.shelveLanes(songId, existing.pending, existing.snapshots);
       }
       const ctx = this.getContext();
       if (ctx.state === 'suspended') return;
@@ -1757,43 +2656,54 @@ class AudioEngine {
         const sampleRate = reader ? reader.sampleRate : buffer!.sampleRate;
         const length = reader ? reader.length : buffer!.length;
         const target = track.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
-        const node = this.createPlayer(ctx, length, {
+        // pista guardada deste clipe (reprodutor por faixa): volta sem criar outra nem ler o disco de novo
+        const spare = this.takeSpare(songId, clip.id, snapshots.get(clip.id));
+        const revived = spare
+          ? this.reviveLane(ctx, spare, track, target, tracks, lr, (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips), 'fresh')
+          : null;
+        if (revived) {
+          try {
+            this.hushLane(revived.node);
+          } catch { /* ignore */ }
+          this.parkNode(revived.node, revived.clipGain);
+          this.listen(revived.node, songId, clip.id);
+          pending.push({ ...revived, clipStartTime: clip.startTime, clipDuration: clipPlayLength(clip), ready: Promise.resolve() });
+          continue;
+        }
+        const { node, clipGain, clipPan: clipPanner } = this.makeClipPlayer(ctx, track, target, tracks, lr, length, {
           sampleRate,
           offsetSamples: 0,
           tempo,
           pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
-          process: songNeedsProcessing(song),
+          process: processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner }),
           primeTargetFrames: 2048,
           fadeInFrames: 0,
+        }, {
+          feed: (n) => {
+            if (reader) this.feedDisk(n, reader, 0, PRIORITY_NEXT);
+            else this.feed(n, buffer!, 0, PRIORITY_NEXT);
+          },
+          gain: (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips),
+          // fora do circuito até a música entrar no ar (ver gateClips)
+          park: true,
+          channelFirst: true,
+          songId,
         });
-        if (reader) this.feedDisk(node, reader, 0, PRIORITY_NEXT);
-        else this.feed(node, buffer!, 0, PRIORITY_NEXT);
-        const clipGain = ctx.createGain();
-        clipGain.gain.value = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
-        node.connect(clipGain);
-        let clipPanner: StereoPannerNode | null = null;
-        const channel = this.ensureChannel(target.id);
-        if (track.parentId) {
-          clipPanner = ctx.createStereoPanner();
-          clipPanner.pan.value = effectivePan(track.id, track.pan, lr);
-          clipGain.connect(clipPanner);
-          clipPanner.connect(channel.gain);
-        } else {
-          clipGain.connect(channel.gain);
-        }
         const ready = new Promise<void>((resolve) => this.listen(node, songId, clip.id, resolve));
         pending.push({ clipId: clip.id, node, clipStartTime: clip.startTime, clipDuration: clipPlayLength(clip), ready, sampleRate, bufferLength: length, clipGain, clipPanner, trackId: clip.trackId });
         // Um reprodutor por vez (cada construtor roda na thread de áudio), como no caminho da
         // memória; e se a música deixou de interessar no meio, para logo em vez de criar o resto.
         await new Promise((r) => setTimeout(r, 0));
         if (this.isPlayingSong(songId) || !this.isWanted(songId) || this.skipWhilePlaying(songId)) {
-          this.disposePreparedBundle({ songId, signature: sig, pending, snapshots, disk: true });
+          if (this.isPlayingSong(songId)) this.disposePreparedBundle({ songId, signature: sig, pending, snapshots, disk: true });
+          else this.shelveLanes(songId, pending, snapshots);
           return;
         }
       }
       const bundle: PreparedBundle = { songId, signature: sig, pending, snapshots, disk: true };
       if (this.diskSignature(songId) !== sig || this.isPlayingSong(songId) || !this.isWanted(songId) || !this.coversAllClips(songId, pending.map((p) => p.clipId))) {
-        this.disposePreparedBundle(bundle);
+        if (this.isPlayingSong(songId)) this.disposePreparedBundle(bundle);
+        else this.shelveLanes(songId, pending, snapshots);
         return;
       }
       if (this.hasDeadNode(bundle)) {
@@ -1814,7 +2724,7 @@ class AudioEngine {
   private ensureWorklet(): Promise<void> {
     if (this.workletReady) return this.workletReady;
     const ctx = this.getContext();
-    this.workletReady = ctx.audioWorklet.addModule(getClipPlayerWorkletUrl()).catch((err) => {
+    this.workletReady = ctx.audioWorklet.addModule(getClipPlayerWorkletUrl()).then(() => { this.workletLoaded = true; }, (err) => {
       this.workletReady = null;
       throw err;
     });
@@ -2113,9 +3023,30 @@ class AudioEngine {
   }
   /** Pulo pedido enquanto a largada ainda se prepara (só o último vale). */
   private pendingSeek: number | null = null;
+  /** startRequest do Play em que o pulo pendente foi pedido (o stopAll da própria troca não o apaga). */
+  private pendingSeekRequest = -1;
+  /** Música preparada armando antes do stopAll (a anterior ainda no ar): quantas e de qual Play. */
+  private switchArming = 0;
+  private armingRequest = -1;
 
   isStarting(): boolean {
     return this.startsInFlight > 0;
+  }
+
+  /** Música que o Play mais recente está largando (null: nenhuma largada em andamento). */
+  private startingSongId: string | null = null;
+
+  /**
+   * Músicas que o motor segura enquanto estão em uso: a que está largando e a que está no ar. O
+   * App soma estas à lista do que fica na memória, e releaseUnretained nunca as solta. Sem isso,
+   * no fim de uma música com a playlist contínua a próxima saía da lista no meio da largada: o
+   * preparo dela era desmontado e ela tocava sem nenhuma faixa (03:16, "DAMA DE VERMELHO").
+   */
+  heldSongIds(): string[] {
+    const out: string[] = [];
+    if (this.startingSongId) out.push(this.startingSongId);
+    if (this.isPlaying && this.currentSongId && this.currentSongId !== this.startingSongId) out.push(this.currentSongId);
+    return out;
   }
 
   // Quando o último Play terminou de largar. Nos segundos seguintes o disco ainda está entregando
@@ -2138,15 +3069,268 @@ class AudioEngine {
     return Math.max(min, Math.min(0.2, 2 * block));
   }
 
+  /**
+   * Contexto andando e worklet carregado: a largada segue sem nenhum await. Cada await no caminho
+   * do Play deixava o React redesenhar a tela inteira no meio da largada (o st.play() e o stopAll
+   * mudam o store), e o clique esperava esse redesenho para soar.
+   */
+  private engineHot(ctx: AudioContext): boolean {
+    return ctx.state === 'running' && this.workletLoaded && ctx === this.ctx;
+  }
+
+  private startKeyOf(clip: AudioClip, reader: RangeReader, from: number): string {
+    return startKey(clip.id, getClipSource(clip.id), reader.sampleRate, clip.trimStart ?? 0, from);
+  }
+
+  /**
+   * Fontes da largada sem esperar nada: música aberta na memória, ou leitores já abertos e o
+   * começo de cada faixa já guardado (startCache). null: falta algo, vai pelo openColdSources.
+   */
+  private coldSourcesNow(songId: string, startOffset: number): { disk: Map<string, RangeReader> | null; initial: Map<string, InitialWindow[]> | null; heads: null } | null {
+    if (isSongLoaded(songId)) return { disk: null, initial: null, heads: null };
+    if (!sharedTransportOn()) return null;
+    const withSource = this.clipsWithSource(songId);
+    const disk = cachedRangeReaders(withSource);
+    if (!disk) return null;
+    const initial = new Map<string, InitialWindow[]>();
+    for (const clip of withSource) {
+      const r = disk.get(clip.id)!;
+      if (clip.startTime - startOffset > START_SKIP_AHEAD_S) continue;
+      const from = Math.min(r.length, Math.floor(Math.max(0, startOffset - clip.startTime) * r.sampleRate));
+      if (from >= r.length) continue;
+      const w = getStart(this.startKeyOf(clip, r, from));
+      // trecho transferido (caminho sem memória compartilhada) fica vazio: não serve
+      if (!w || !w.every((x) => x.channels.length > 0 && x.channels.every((c) => c.length > 0))) return null;
+      initial.set(clip.id, w);
+    }
+    this.startSteps.path = 'disco, começo pronto';
+    return { disk, initial, heads: null };
+  }
+
+  /** Cópias de começos lidos a frio, esperando a ordem de largada sair (flushKeeps). */
+  private keepQueue: Array<() => void> = [];
+
+  /**
+   * Guarda os começos lidos por uma largada a frio (a próxima vez dessa música larga na hora). Só
+   * com o reprodutor por faixa (o único caminho que lê o guardado) e só startCacheSeconds() por
+   * clipe. A cópia sai depois da ordem de largada (flushKeeps, no fim do playSong), em fatias:
+   * antes ela copiava até 4 s de cada clipe (~67 MB numa música de 87 clipes) entre o clique e o som.
+   * Começo que não é o da entrada da música (busca, Play do meio) entra só no espaço livre: com a
+   * prioridade da selecionada, uma sequência de buscas tirava a próxima música do guardado.
+   */
+  private keepStarts(songId: string, disk: Map<string, RangeReader>, initial: Map<string, InitialWindow[]> | null) {
+    if (!initial || initial.size === 0 || !this.startCacheOn || !this.trackModeFor(songId)) return;
+    const items = Array.from(initial.entries());
+    let next = 0;
+    const run = () => {
+      const t0 = performance.now();
+      const store = useStore.getState();
+      const rank = rankByOrder(this.warmOrder());
+      const song = store.songs.find((s) => s.id === songId);
+      const entry = song ? entryPoint(song) : null;
+      while (next < items.length) {
+        const [clipId, windows] = items[next++];
+        const clip = store.clips.find((c) => c.id === clipId);
+        const r = disk.get(clipId);
+        if (!clip || !r || windows.length === 0) continue;
+        const key = this.startKeyOf(clip, r, windows[0].start);
+        if (hasStart(key)) continue;
+        // trecho já transferido para a pista (envio sem memória compartilhada) volta vazio: não entra
+        const copy = startSlice(windows, Math.max(1, Math.round(startCacheSeconds() * r.sampleRate)));
+        if (!copy) continue;
+        // mesmo quadro que o aquecimento guarda para a entrada da música (warmStep)
+        const entryFrom = entry === null ? -1 : Math.min(r.length, Math.floor(Math.max(0, entry - clip.startTime) * r.sampleRate));
+        // teto cheio de músicas mais importantes: o resto desta também não cabe
+        if (!putStart(key, songId, copy, rank, windows[0].start !== entryFrom)) return;
+        if (performance.now() - t0 > KEEP_SLICE_MS) {
+          window.setTimeout(run, 0);
+          return;
+        }
+      }
+    };
+    this.keepQueue.push(run);
+  }
+
+  /** Começos da largada a frio: copiados depois da ordem de largada (o caminho do clique fica livre). */
+  private flushKeeps() {
+    if (this.keepQueue.length === 0) return;
+    const jobs = this.keepQueue.splice(0);
+    window.setTimeout(() => { for (const job of jobs) job(); }, 0);
+  }
+
+  // Começos prontos do setlist (passo 9): com a tela livre, uma música por vez, a selecionada e a
+  // próxima primeiro. Para enquanto uma largada assenta (o disco é das faixas no ar). Só com a
+  // chave do reprodutor por faixa: é o único caminho que lê o guardado (coldSourcesNow), e sem ela
+  // eram leituras de disco e até 768 MB de memória presos sem uso.
+  private warmTimer: number | null = null;
+  private warming = false;
+  /** Música cujo começo não abriu: tenta de novo só depois de um tempo. */
+  private warmFailedAt = new Map<string, number>();
+  /** Teto e segundos por clipe desta máquina (pela memória); vale só com a chave ligada. */
+  private startPlan = startCachePlan(undefined);
+  private startCacheOn = false;
+  /**
+   * Músicas com o começo de todas as faixas já guardado: o tick não confere de novo (antes ele
+   * varria o setlist inteiro a cada 1,5 s, com um leitor e uma chave por clipe). Vale enquanto nada
+   * saiu do guardado (startCacheEpoch) e os clipes não mudaram.
+   */
+  private warmDone = new Set<string>();
+  private warmDoneClips: unknown = null;
+  private warmDoneEpoch = -1;
+  /** Teto cheio: músicas de prioridade igual ou menor que esta não tentam até algo sair do guardado. */
+  private warmFull: { epoch: number; rank: number } | null = null;
+
+  private startWarm() {
+    if (this.warmTimer !== null || typeof window === 'undefined') return;
+    const desktop = (window as unknown as { vsDesktop?: { totalMemory?: number } }).vsDesktop;
+    this.startPlan = startCachePlan(desktop?.totalMemory);
+    // o reaproveitamento dos blocos compartilhados vale para os dois caminhos (com e sem a chave)
+    setReuseCap(desktop?.totalMemory);
+    this.syncStartCache();
+    this.warmTimer = window.setInterval(() => { void this.warmStep(); }, WARM_TICK_MS);
+  }
+
+  /** Liga ou desliga o guardado pela chave (relida a cada tick): desligada, solta tudo. */
+  private syncStartCache(): boolean {
+    const on = readTrackPlayerKey() && sharedTransportOn();
+    if (on !== this.startCacheOn) {
+      this.startCacheOn = on;
+      configureStartCache(on ? this.startPlan : { seconds: this.startPlan.seconds, bytes: 0 });
+      this.resetWarm();
+    }
+    return on;
+  }
+
+  private resetWarm() {
+    this.warmDone.clear();
+    this.warmDoneClips = null;
+    this.warmFull = null;
+    this.warmFailedAt.clear();
+  }
+
+  /** A música no ar já recebeu todo o áudio dela (o disco está livre para o aquecimento). */
+  private onAirFeedsIdle(): boolean {
+    for (const a of this.activeClips.values()) {
+      const h = this.feeds.get(a.node);
+      if (h && !h.finished) return false;
+    }
+    return true;
+  }
+
+  private warmOrder(): string[] {
+    const st = useStore.getState();
+    const ids: string[] = [];
+    const add = (id: string | null | undefined) => { if (id && !ids.includes(id)) ids.push(id); };
+    add(st.selectedSongId);
+    add(st.transport.nextSongId);
+    for (const pid of st.playlistOrder) add(st.playlist.find((p) => p.id === pid)?.songId ?? null);
+    for (const p of st.playlist) add(p.songId);
+    return ids;
+  }
+
+  private async warmStep() {
+    if (!this.syncStartCache()) return;
+    if (this.warming || this.isSettling() || this.waking > 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    // Tocando: só depois de a música no ar ter recebido todo o áudio dela, e uma leitura por vez
+    // (as leituras daqui não passam pelo ritmo contido do diskStreamer).
+    const playing = this.isPlaying;
+    if (playing && !this.onAirFeedsIdle()) return;
+    const st = useStore.getState();
+    const epoch = startCacheEpoch();
+    if (st.clips !== this.warmDoneClips || epoch !== this.warmDoneEpoch) {
+      this.warmDone.clear();
+      this.warmDoneClips = st.clips;
+      this.warmDoneEpoch = epoch;
+    }
+    if (this.warmFull && this.warmFull.epoch !== epoch) this.warmFull = null;
+    const order = this.warmOrder();
+    const rank = rankByOrder(order);
+    for (let pos = 0; pos < order.length; pos++) {
+      const songId = order[pos];
+      if (this.warmDone.has(songId)) continue;
+      // teto cheio de músicas mais importantes: esta e as de baixo esperam algo sair do guardado
+      if (this.warmFull && pos >= this.warmFull.rank) break;
+      const failed = this.warmFailedAt.get(songId);
+      if (failed !== undefined && performance.now() - failed < WARM_RETRY_MS) continue;
+      const song = st.songs.find((x) => x.id === songId);
+      if (!song) continue;
+      const offset = entryPoint(song);
+      // leitores de TODOS os clipes (a largada monta uma pista por clipe); começo só dos que entram logo
+      const all = this.clipsWithSource(songId);
+      const clips = all.filter((c) => c.startTime - offset <= START_SKIP_AHEAD_S);
+      if (all.length === 0) continue;
+      const known = cachedRangeReaders(all);
+      // conferência sem mexer na fila do guardado (hasStart): com getStart a selecionada e a
+      // próxima viravam as mais antigas da volta e eram as primeiras a sair pelo teto
+      if (known && clips.every((c) => {
+        const r = known.get(c.id)!;
+        const from = Math.min(r.length, Math.floor(Math.max(0, offset - c.startTime) * r.sampleRate));
+        return from >= r.length || hasStart(this.startKeyOf(c, r, from));
+      })) {
+        this.warmDone.add(songId);
+        continue;
+      }
+      this.warming = true;
+      try {
+        const readers = known ?? await openRangeReaders(all);
+        if (!readers) { this.warmFailedAt.set(songId, performance.now()); return; }
+        const todo = clips.slice();
+        let full = false;
+        const worker = async () => {
+          for (let c = todo.shift(); c; c = todo.shift()) {
+            if (this.isSettling() || !this.startCacheOn) return;
+            const r = readers.get(c.id);
+            if (!r) continue;
+            const from = Math.min(r.length, Math.floor(Math.max(0, offset - c.startTime) * r.sampleRate));
+            if (from >= r.length) continue;
+            const key = this.startKeyOf(c, r, from);
+            if (hasStart(key)) continue;
+            const want = Math.min(r.length - from, Math.max(1, Math.round(startCacheSeconds() * r.sampleRate)));
+            try {
+              const channels = await r.read(from, want);
+              if (!channels[0]?.length) continue;
+              // Teto cheio de músicas tão ou mais importantes: para (o resto do setlist larga pelo
+              // disco, como antes), sem soltar a selecionada nem a próxima para caber esta.
+              if (!putStart(key, songId, [{ start: from, channels }], rank)) {
+                todo.length = 0;
+                full = true;
+                return;
+              }
+            } catch { this.warmFailedAt.set(songId, performance.now()); }
+          }
+        };
+        await Promise.all(playing ? [worker()] : [worker(), worker(), worker()]);
+        if (full) this.warmFull = { epoch: startCacheEpoch(), rank: pos };
+      } finally {
+        this.warming = false;
+      }
+      // uma música por vez
+      return;
+    }
+  }
+
+  /** Para o diagnóstico: quanto do setlist já larga sem o disco. */
+  startCacheInfo() {
+    return startCacheStats();
+  }
+
   async playSong(songId: string, startOffset = 0, options?: { fastSeek?: boolean }) {
+    // chave do reprodutor por faixa: lida aqui, uma vez por música (a busca no meio dela não relê)
+    if (!options?.fastSeek) this.refreshTrackMode(songId);
     this.transportEpoch++;
+    const myRequest = ++this.startRequest;
+    // a música que está entrando fica presa ao motor até largar (releaseUnretained não a solta)
+    this.startingSongId = songId;
     this.startsInFlight++;
     const t0 = performance.now();
     this.startSteps = { prepareWaitMs: 0, startReadMs: 0, path: 'memória' };
+    this.startRestarts = 0;
     try {
       await this.startSong(songId, startOffset, options);
       this.noteSlowStart(songId, performance.now() - t0, !!options?.fastSeek);
     } finally {
+      if (this.startRequest === myRequest) this.startingSongId = null;
       this.startsInFlight--;
       this.lastStartAt = performance.now();
       // faixa cujo áudio falhou entre a criação do reprodutor e a largada
@@ -2154,13 +3338,86 @@ class AudioEngine {
       if (this.isPlaying) this.prepareRetries.delete(songId);
       // clipe que entrou na música enquanto ela largava (a largada leu a lista antes dele)
       if (this.startsInFlight === 0 && this.isPlaying) this.scheduleLiveAttach();
+      // pistas guardadas que a largada não usou: a música no ar já tem as dela
+      if (this.isPlayingSong(songId)) this.dropSpares(songId);
+      // começos lidos a frio: guardados agora, com a ordem de largada já dada
+      this.flushKeeps();
     }
   }
 
+  // Largadas recomeçadas no Play atual porque o preparo caiu no meio. Depois da segunda, o preparo
+  // é deixado de lado e a música larga a frio: nunca fica girando sem tocar.
+  private startRestarts = 0;
+
+  private restartStart(songId: string, startOffset: number, options?: { fastSeek?: boolean }): Promise<void> {
+    if (++this.startRestarts > 2) this.invalidatePrepared(songId);
+    return this.startSong(songId, startOffset, options);
+  }
+
+  /**
+   * Fontes da largada sem preparo que sirva: leitor do disco a partir do ponto de largada com o
+   * trecho do começo já lido, ou as cabeças prontas, ou a música aberta inteira. A música no ar
+   * segue tocando enquanto isso. null: outro Play ou um Stop chegou no meio.
+   */
+  private async openColdSources(songId: string, startOffset: number): Promise<{
+    disk: Map<string, RangeReader> | null;
+    initial: Map<string, InitialWindow[]> | null;
+    heads: Map<string, HeadAudio> | null;
+  } | null> {
+    const out: {
+      disk: Map<string, RangeReader> | null;
+      initial: Map<string, InitialWindow[]> | null;
+      heads: Map<string, HeadAudio> | null;
+    } = { disk: null, initial: null, heads: null };
+    if (isSongLoaded(songId)) return out;
+    const loadGen = this.playGeneration;
+    const req = this.startRequest;
+    const gone = () => loadGen !== this.playGeneration || req !== this.startRequest;
+    // Como nos programas de gravação: cada faixa lê do disco a partir do ponto de largada,
+    // sem abrir nem converter o arquivo inteiro. A música anterior segue até o trecho chegar.
+    const withSource = this.clipsWithSource(songId);
+    const r0 = performance.now();
+    out.disk = await openRangeReaders(withSource);
+    if (gone()) return null;
+    this.startSteps.path = out.disk ? 'disco, a frio' : 'memória, a frio';
+    if (out.disk) {
+      out.initial = await this.readStartWindows(withSource, out.disk, startOffset);
+      this.startSteps.startReadMs += Math.round(performance.now() - r0);
+      if (gone()) return null;
+      this.keepStarts(songId, out.disk, out.initial);
+      return out;
+    }
+    // Começo pronto no disco: a música larga na hora e o resto abre enquanto ela toca.
+    out.heads = await loadHeads(withSource, startOffset);
+    if (gone()) return null;
+    if (out.heads) {
+      ensureSongLoaded(songId).catch(() => { /* avisado ao terminar */ });
+      return out;
+    }
+    await ensureSongLoaded(songId);
+    if (gone()) return null;
+    if (!isSongLoaded(songId)) {
+      // libera tudo que não é esta música e tenta mais uma vez antes de desistir
+      this.releaseUnretained([songId]);
+      retainSongs([songId], { strict: true });
+      await ensureSongLoaded(songId);
+      if (gone()) return null;
+    }
+    // Mesmo que alguma faixa não tenha aberto, a música sempre vai ao ar com o que
+    // já carregou: nenhuma falha de carregamento impede o Play. Só avisa, sem travar.
+    if (!isSongLoaded(songId)) this.warnIncompleteSong(songId);
+    return out;
+  }
+
   private async startSong(songId: string, startOffset = 0, options?: { fastSeek?: boolean }): Promise<void> {
+    // A thread de áudio decide a largada (reprodutor por faixa com relógio de 48 bytes): nenhuma
+    // espera da tela no caminho do clique. As pistas armam quando o áudio delas chega e a música
+    // larga quando todas confirmarem, sem pular o começo (teto LAUNCH_CAP_MS).
+    const decides = this.launchDecided(songId, options?.fastSeek === true);
     // Preparo desta música ainda em andamento (depois de editar): espera um pouco por ele. Largar
-    // a frio junto criava dois conjuntos de reprodutores ao mesmo tempo bem no Play.
-    const inflight = this.preparing.get(songId);
+    // a frio junto criava dois conjuntos de reprodutores ao mesmo tempo bem no Play. Com a largada
+    // decidida no áudio não espera: o preparo que terminar com a música no ar se desfaz sozinho.
+    const inflight = decides ? undefined : this.preparing.get(songId);
     if (inflight) {
       const gen = this.playGeneration;
       const w0 = performance.now();
@@ -2168,86 +3425,136 @@ class AudioEngine {
       this.startSteps.prepareWaitMs = Math.round(performance.now() - w0);
       if (gen !== this.playGeneration) return;
     }
+    const req = this.startRequest;
     let heads: Map<string, HeadAudio> | null = null;
     let disk: Map<string, RangeReader> | null = null;
     let initial: Map<string, InitialWindow[]> | null = null;
     const ready0 = this.prepared.get(songId);
-    let diskBundleReady = !!(ready0?.disk && ready0.signature === this.diskSignature(songId));
+    // Preparo pelo disco que serve para este Play (mesma conta do bundleUsable: assinatura, nó
+    // morto, todos os clipes, mesmo caminho). Antes só a assinatura era conferida: um preparo que
+    // não cobria todos os clipes pulava a abertura das fontes, e a largada saía sem faixa nenhuma.
+    let diskBundleReady = !!(ready0?.disk && this.bundleUsable(songId, ready0));
     // Preparo pelo disco recém-feito (música do meio escolhida logo depois de abrir o projeto): os reprodutores
     // existem, mas o começo de cada faixa pode não ter chegado. Largar assim tocava mudo até o áudio chegar e a
     // música entrava já no meio. Espera o trecho da largada, com a música anterior ainda tocando; sem ele a tempo,
     // vai pelo caminho que lê o começo antes de largar.
-    if (diskBundleReady && ready0) {
+    if (diskBundleReady && ready0 && decides) this.startSteps.path = 'preparada do disco';
+    if (diskBundleReady && ready0 && !decides) {
       const gen = this.playGeneration;
       const r0 = performance.now();
       const { ok, promoted } = await this.waitBundleStart(ready0, startOffset);
       this.startSteps.path = ok ? 'preparada do disco' : 'preparada do disco, sem o começo a tempo';
       this.startSteps.startReadMs = Math.round(performance.now() - r0);
-      if (gen !== this.playGeneration) {
+      if (gen !== this.playGeneration || req !== this.startRequest) {
         // não largou (Stop ou outra música): a leitura dela volta para a fila de preparo
         for (const node of promoted) this.focusFeed(node, 0, PRIORITY_NEXT);
         return;
       }
       // sem o começo a tempo, larga assim mesmo: a faixa atrasada entra quando o áudio chegar (já na frente da fila)
-      if (this.prepared.get(songId) !== ready0) diskBundleReady = false;
+      if (this.prepared.get(songId) !== ready0 || !this.bundleUsable(songId, ready0)) diskBundleReady = false;
     }
-    if (!isSongLoaded(songId) && !diskBundleReady) {
-      const loadGen = this.playGeneration;
-      // Como nos programas de gravação: cada faixa lê do disco a partir do ponto de largada,
-      // sem abrir nem converter o arquivo inteiro. A música anterior segue até o trecho chegar.
-      const withSource = this.clipsWithSource(songId);
-      const r0 = performance.now();
-      disk = await openRangeReaders(withSource);
-      if (loadGen !== this.playGeneration) return;
-      this.startSteps.path = disk ? 'disco, a frio' : 'memória, a frio';
-      if (disk) {
-        initial = await this.readStartWindows(withSource, disk, startOffset);
-        this.startSteps.startReadMs += Math.round(performance.now() - r0);
-        if (loadGen !== this.playGeneration) return;
-      }
-    }
-    if (!disk && !isSongLoaded(songId) && !diskBundleReady) {
-      const loadGen = this.playGeneration;
-      // Começo pronto no disco: a música larga na hora e o resto abre enquanto ela toca.
-      heads = await loadHeads(this.clipsWithSource(songId), startOffset);
-      if (loadGen !== this.playGeneration) return;
-      if (heads) {
-        ensureSongLoaded(songId).catch(() => { /* avisado ao terminar */ });
-      } else {
-        await ensureSongLoaded(songId);
-        if (loadGen !== this.playGeneration) return;
-        if (!isSongLoaded(songId)) {
-          // libera tudo que não é esta música e tenta mais uma vez antes de desistir
-          this.releaseUnretained([songId]);
-          retainSongs([songId], { strict: true });
-          await ensureSongLoaded(songId);
-          if (loadGen !== this.playGeneration) return;
-        }
-        // Mesmo que alguma faixa não tenha aberto, a música sempre vai ao ar com o que
-        // já carregou: nenhuma falha de carregamento impede o Play. Só avisa, sem travar.
-        if (!isSongLoaded(songId)) this.warnIncompleteSong(songId);
-      }
+    // fontes já abertas neste Play (música incompleta volta sem leitor nem cabeças: não reabre)
+    let sourcesOpened = false;
+    if (!diskBundleReady) {
+      // começo já na memória: nenhuma espera; senão lê do disco com a música anterior tocando
+      const src = (decides ? this.coldSourcesNow(songId, startOffset) : null) ?? await this.openColdSources(songId, startOffset);
+      if (!src || req !== this.startRequest) return;
+      ({ disk, initial, heads } = src);
+      sourcesOpened = true;
     }
     const fastSeek = options?.fastSeek === true;
+    // Reprodutor por faixa: a música preparada arma ANTES de parar a do ar. A do ar segue tocando
+    // enquanto as pistas confirmam o áudio da largada; a troca só acontece com todas prontas.
+    let armed: { arm: number; bundle: PreparedBundle; lanes: ArmedLane[] } | null = null;
+    if (this.armsLaunch(songId, fastSeek)) {
+      const b = this.prepared.get(songId);
+      if (b && this.bundleUsable(songId, b)) {
+        const gen = this.playGeneration;
+        // a música no ar pode acabar nesta espera: o fim dela não para nem avança a playlist (onSongEnd)
+        this.switchArming++;
+        this.armingRequest = req;
+        let got: { arm: number; lanes: ArmedLane[] } | 'stale' | null = null;
+        try {
+          got = decides && this.engineHot(this.getContext()) ? this.armBundleNow(songId, b, startOffset) : await this.armBundle(songId, b, startOffset);
+        } finally {
+          this.switchArming--;
+        }
+        if (!got) return;
+        if (got === 'stale') {
+          // Preparo derrubado na espera (edição, pista com erro): a largada recomeça do topo, que
+          // abre as fontes certas. Seguir daqui largava sem fonte nenhuma (0 faixas, música muda).
+          // A música no ar continua tocando enquanto isso.
+          if (gen !== this.playGeneration || req !== this.startRequest) return;
+          return this.restartStart(songId, startOffset, options);
+        }
+        if (gen !== this.playGeneration || req !== this.startRequest) {
+          this.releaseArm(songId, b, got.arm);
+          return;
+        }
+        if (this.prepared.get(songId) === b) armed = { arm: got.arm, bundle: b, lanes: got.lanes };
+        else {
+          if (b.claimed === got.arm) b.claimed = 0;
+          return this.restartStart(songId, startOffset, options);
+        }
+      }
+    }
+    // Fonte garantida antes de parar a do ar: sem preparo que sirva, a largada precisa de leitor do
+    // disco, das cabeças prontas ou da música aberta. Nenhuma música entra no ar sem fonte. Só
+    // quando as fontes não foram abertas acima (o preparo do disco deixou de servir no caminho):
+    // abertas e sem nada, a música está incompleta, e abrir de novo repetia leitura e aviso.
+    if (!armed && !sourcesOpened && !disk && !heads && !isSongLoaded(songId)) {
+      const b = this.prepared.get(songId);
+      if (!(b && this.bundleUsable(songId, b))) {
+        const src = (decides ? this.coldSourcesNow(songId, startOffset) : null) ?? await this.openColdSources(songId, startOffset);
+        if (!src || req !== this.startRequest) return;
+        ({ disk, initial, heads } = src);
+      }
+    }
+    // pulo pedido na música nova enquanto ela armava (seekTo): o stopAll não apaga
+    const keepSeek = this.pendingSeekRequest === req ? this.pendingSeek : null;
     this.stopAll();
+    if (keepSeek !== null) {
+      this.pendingSeek = keepSeek;
+      this.pendingSeekRequest = req;
+    }
     // O pulo do cursor continua valendo durante a troca dos reprodutores.
     if (fastSeek) this.seekLock = { active: true, targetTime: startOffset };
     this.loopPasses.clear();
     const bundle = this.prepared.get(songId) ?? null;
-    const expectedSig = this.bundleSignature(songId, bundle);
-    const useBundle = !!(bundle && expectedSig && bundle.signature === expectedSig && !this.hasDeadNode(bundle)
-      && this.coversAllClips(songId, bundle.pending.map((p) => p.clipId)));
+    const useBundle = !!(bundle && this.bundleUsable(songId, bundle));
     // preparo velho (a música foi editada): não fica ocupando memória ao lado dos novos reprodutores
     if (bundle && !useBundle) this.invalidatePrepared(songId);
+    // Sem preparo que sirva e sem fonte aberta (o preparo armado caiu no stopAll): recomeça, e o
+    // recomeço abre as fontes. Seguir daqui largava o caminho frio sem leitor: 0 faixas (P1).
+    if (!useBundle && !sourcesOpened && !disk && !heads && !isSongLoaded(songId)) return this.restartStart(songId, startOffset, options);
     if (useBundle && bundle?.disk) this.diskSongs.add(songId);
     const myGen = ++this.playGeneration;
     const ctx = this.getContext();
-    await this.wake(ctx);
-    await this.ensureWorklet();
+    // contexto andando e worklet carregado: sem await (o redesenho da tela não entra no meio)
+    if (!this.engineHot(ctx)) {
+      await this.wake(ctx);
+      await this.ensureWorklet();
+    }
     if (myGen !== this.playGeneration) return;
     // O preparo foi descartado nessa espera (reprodutor com erro, edição): os nós dele já pararam.
     // Recomeça a largada, que abre o áudio pelo caminho certo em vez de tocar com nós mudos.
-    if (useBundle && this.prepared.get(songId) !== bundle) return this.startSong(songId, startOffset, options);
+    if (useBundle && this.prepared.get(songId) !== bundle) return this.restartStart(songId, startOffset, options);
+    // Reprodutor por faixa sem armar antes (a própria música no ar, guardada agora pelo stopAll):
+    // arma aqui. Nenhuma pista recebe hora sem ter confirmado o áudio da largada.
+    let arm = useBundle && armed && armed.bundle === bundle ? armed.arm : 0;
+    let armLanes: ArmedLane[] | undefined = useBundle && armed && armed.bundle === bundle ? armed.lanes : undefined;
+    if (useBundle && bundle && !arm && this.armsLaunch(songId, fastSeek)) {
+      const got = decides && this.engineHot(ctx) ? this.armBundleNow(songId, bundle, startOffset) : await this.armBundle(songId, bundle, startOffset);
+      if (!got) return;
+      if (got === 'stale') return myGen === this.playGeneration ? this.restartStart(songId, startOffset, options) : undefined;
+      if (myGen !== this.playGeneration) {
+        this.releaseArm(songId, bundle, got.arm);
+        return;
+      }
+      if (this.prepared.get(songId) !== bundle) return this.restartStart(songId, startOffset, options);
+      arm = got.arm;
+      armLanes = got.lanes;
+    }
 
     const store = useStore.getState();
 
@@ -2271,18 +3578,28 @@ class AudioEngine {
       this.isPlaying = true;
       this.currentSongId = songId;
       this.endedClips.clear();
-      this.markOnAir(songId);
+      // o "no ar" da tela (store) vai depois da ordem de largada, logo abaixo: cada setState roda
+      // os seletores de toda a tela (uns 9 ms por troca, medido em 04/12) e atrasava o som
+      this.applySongLevel(songId);
       this.playbackOffset = startOffset;
       this.playbackAlpha = alpha;
       this.playbackCents = cents;
 
-      const scheduledStart = ctx.currentTime + this.startLead(0.05);
+      // largada decidida no áudio: pede "agora"; a hora real (o mais cedo possível com todas as
+      // pistas prontas) volta em 'launched' e acerta relógio, fades, timecode e fim da música
+      const asapBundle = !!(arm && decides && armLanes);
+      const scheduledStart = asapBundle ? ctx.currentTime : ctx.currentTime + this.startLead(0.05);
       this.playbackStartTime = scheduledStart - startOffset * alpha;
+      // decidida no áudio: os fades são marcados no relógio provisório (hora pedida) e cada pista
+      // os aplica na hora real da largada (provisionalEnv)
+      const fadeCtx: BaseAudioContext = asapBundle ? clockAt(scheduledStart) : ctx;
 
-      for (const p of bundle.pending) {
+      // armada: fades e ganhos de cada faixa saem numa mensagem por nó, e depois a largada
+      const launchLoop = () => { for (const p of bundle.pending) {
         const track = tracks.find((t) => t.id === p.trackId);
         if (!track) {
           try { p.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+          releaseSharedStore(p.node.port);
           try { p.node.disconnect(); } catch { /* ignore */ }
           try { p.clipGain.disconnect(); } catch { /* ignore */ }
           if (p.clipPanner) { try { p.clipPanner.disconnect(); } catch { /* ignore */ } }
@@ -2304,18 +3621,23 @@ class AudioEngine {
 
         const local = startOffset - p.clipStartTime;
         const whenWall = scheduledStart + Math.max(0, -local) * alpha;
-        if (clip) scheduleClipFade(p.clipGain, ctx, gTarget, clip, p.clipDuration, this.playbackStartTime, alpha);
-        else { try { p.clipGain.gain.cancelScheduledValues(ctx.currentTime); } catch { /* ignore */ } try { p.clipGain.gain.setValueAtTime(gTarget, ctx.currentTime); } catch { p.clipGain.gain.value = gTarget; } }
+        if (clip) scheduleClipFade(p.clipGain, fadeCtx, gTarget, clip, p.clipDuration, this.playbackStartTime, alpha);
+        else { try { p.clipGain.gain.cancelScheduledValues(fadeCtx.currentTime); } catch { /* ignore */ } try { p.clipGain.gain.setValueAtTime(gTarget, fadeCtx.currentTime); } catch { p.clipGain.gain.value = gTarget; } }
         const offsetSamples = local > 0 ? Math.min(p.bufferLength, Math.floor(local * p.sampleRate)) : 0;
-        try {
-          p.node.port.postMessage({ type: 'seek', offsetSamples, startTime: whenWall, fadeInFrames: entryFadeFrames(track, offsetSamples > 0 ? 512 : 1, offsetSamples > 0),
-            tempo: tempoFromBpm(bpmAdjust), pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
-            process: songNeedsProcessing(song), dropPartial: true });
-        } catch { /* ignore */ }
+        // armada: a pista já está no ponto certo e recebe a hora na largada (launchArmed, abaixo)
+        if (!arm) {
+          try {
+            p.node.port.postMessage({ type: 'seek', offsetSamples, startTime: whenWall, fadeInFrames: entryFadeFrames(track, offsetSamples > 0 ? 512 : 1, offsetSamples > 0),
+              tempo: tempoFromBpm(bpmAdjust), pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
+              process: processFor(params), dropPartial: true });
+          } catch { /* ignore */ }
+        }
 
         // o que ainda falta chegar deste reprodutor passa na frente, a partir do ponto de largada
-        this.focusFeed(p.node, offsetSamples, PRIORITY_ON_AIR);
+        this.focusFeed(p.node, offsetSamples, PRIORITY_ON_AIR, Math.max(0, -local) * alpha);
         this.listen(p.node, songId, p.clipId);
+        // só entra no circuito o que toca logo; o resto o vigia liga na hora (gateClips)
+        if (startOffset >= p.clipStartTime - GATE_AHEAD_S && startOffset <= p.clipStartTime + p.clipDuration + GATE_TAIL_S) this.unparkNode(p.node);
 
         this.activeClips.set(p.clipId, {
           node: p.node,
@@ -2328,10 +3650,21 @@ class AudioEngine {
           clipPanner: p.clipPanner,
           trackId: p.trackId,
         });
+      } };
+      if (arm) {
+        const pool = this.ensureTrackPool(ctx);
+        pool.batch(() => this.provisionalEnv(asapBundle ? arm : 0, scheduledStart, launchLoop));
+        this.launchArmed(songId, arm, scheduledStart, myGen, fastSeek ? 'busca' : 'troca', asapBundle ? armLanes : undefined, asapBundle ? { remind: true } : undefined);
+      } else {
+        launchLoop();
+        this.noteSound(fastSeek ? 'busca' : 'troca', scheduledStart);
       }
+      this.markOnAir(songId);
       // O timecode entra depois que todas as faixas já receberam o horário da largada: montar o
-      // LTC aqui no meio podia passar da folga e fazer as faixas largarem atrasadas.
-      this.startTimecode(songId, startOffset, scheduledStart, true);
+      // LTC aqui no meio podia passar da folga e fazer as faixas largarem atrasadas. Com a largada
+      // decidida no áudio ele entra na hora real ('launched').
+      if (!asapBundle) this.startTimecode(songId, startOffset, scheduledStart, true);
+      this.gateClips(true);
 
       this.startMetering();
       this.scheduleSongEnd(songDuration);
@@ -2355,7 +3688,9 @@ class AudioEngine {
     if (clips.length === 0) return;
 
     const song = store.songs.find((s) => s.id === songId);
-    if (!fastSeek && song && songNeedsProcessing(song)) {
+    // Click remontado ainda não pronto: com a largada decidida no áudio não espera (o click entra
+    // com o processamento ao vivo e passa para o remontado quando ele chegar).
+    if (!fastSeek && !decides && song && songNeedsProcessing(song)) {
       await Promise.race([this.ensureClickRemounts(songId), new Promise((r) => setTimeout(r, CLICK_STOCK_WAIT_MS))]);
       if (myGen !== this.playGeneration) return;
     }
@@ -2370,7 +3705,10 @@ class AudioEngine {
 
     // O motor só conta como tocando na hora da largada: até lá o relógio ainda é o da música
     // anterior, e o cursor fica no ponto pedido (playbackOffset).
-    this.markOnAir(songId);
+    // Largada decidida no áudio (sem espera daqui até a ordem): o "no ar" da tela vai depois da
+    // ordem de largada, como no caminho do preparo; aqui só o ganho da música.
+    if (decides) this.applySongLevel(songId);
+    else this.markOnAir(songId);
     this.playbackOffset = startOffset;
     this.headOnly = !!heads;
 
@@ -2398,36 +3736,40 @@ class AudioEngine {
       clipPan: StereoPannerNode | null;
       /** Click já remontado: a largada troca a voz inicial pela que lê o áudio remontado. */
       remounted: { offsetSamples: number; fadeInFrames: number } | null;
+      /** Largada armada (reprodutor por faixa): confirmação de que o áudio da largada está na pista. */
+      armWait: Promise<void> | null;
     };
     const pending: Pending[] = [];
+    // Reprodutor por faixa: a pista nasce armada (calada, sem hora) e a largada só sai com todas
+    // confirmadas. Sem a chave, ou na busca rápida, fica como sempre foi.
+    const armCold = this.armsLaunch(songId, fastSeek) ? ++this.launchGen : 0;
+    const snapNow = armCold ? this.preparedSnapshots(songId) : null;
+    const remountParams = params.bpmAdjust !== 0 || params.tuner !== 0;
     const purgePending = () => {
       for (const p of pending) {
         this.unfeed(p.node);
         try { p.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+        releaseSharedStore(p.node.port);
         try { p.node.disconnect(); } catch { /* ignore */ }
         try { p.clipGain.disconnect(); } catch { /* ignore */ }
         if (p.clipPan) { try { p.clipPan.disconnect(); } catch { /* ignore */ } }
-        this.clipGains.delete(p.clipId);
-        this.clipPanners.delete(p.clipId);
+        // Só a entrada desta largada: um Play novo da mesma música (Stop e Play seguidos, sem
+        // esperar esta) já pôs os nós dele nos mesmos clipes, e apagá-los deixava o fader, o mudo,
+        // o solo e o pan sem efeito na música que ficou tocando.
+        dropIfOwned(this.clipGains, p.clipId, p.clipGain);
+        dropIfOwned(this.clipPanners, p.clipId, p.clipPan);
       }
       pending.length = 0;
     };
 
     if (disk) this.diskSongs.add(songId);
-    for (const clip of clips) {
-      const reader = disk?.get(clip.id) ?? null;
-      const buffer = reader ? null : audioFor(clip);
-      if (!reader && !buffer) continue;
+    const readyFor = (nodeRef: AudioWorkletNode, clipId: string) => new Promise<void>((resolve) => this.listen(nodeRef, songId, clipId, resolve));
+    const build = () => { for (const clip of clips) {
       const track = tracks.find((t) => t.id === clip.trackId);
       if (!track) continue;
       const target = track.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
       const melodic = isMelodicTrack(track, tracks);
-
-      const sampleRate = reader ? reader.sampleRate : buffer!.sampleRate;
-
       const offsetSeconds = Math.max(0, startOffset - clip.startTime);
-      const offsetSamples = Math.floor(offsetSeconds * sampleRate);
-      const bufferLength = reader ? reader.length : heads ? heads.get(clip.id)!.fullFrames : buffer!.length;
       const pitch = melodic ? pitchFromCents(cents) : 1;
       // O começo pronto do click passou pelo SoundTouch: o click usa o áudio remontado.
       const isClick = isClickTrack(track);
@@ -2437,90 +3779,157 @@ class AudioEngine {
       // abafa a primeira sílaba: a contagem ("Um!") entrava depois da linha da grade e mais fraca.
       // Fala e click entram quase secos (0,2 ms para não estalar).
       const entryFade = entryFadeFrames(track, fastSeek ? 1024 : 512, fastSeek);
+      const clipGainValue = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
+      const armDelay = armDelayFor(clip.startTime, startOffset, alpha);
 
-      const node = this.createPlayer(ctx, bufferLength, {
+      // Pista guardada deste clipe (reprodutor por faixa): volta armada no ponto de largada, sem
+      // criar outra nem ler o áudio de novo. Não vale para o começo pronto (cabeças, começo já
+      // ajustado) nem para o click remontado, que precisam do áudio desta largada. Vem antes da
+      // fonte: a pista guardada já tem o áudio, e largar sem ela por falta de leitor deixava a
+      // faixa fora da música.
+      const spare = armCold && !heads && !ready && !(isClick && remountParams) ? this.takeSpare(songId, clip.id, snapNow?.get(clip.id)) : null;
+      const revived = spare ? this.reviveLane(ctx, spare, track, target, tracks, lr, clipGainValue, 'always') : null;
+      if (revived) {
+        const off = Math.min(revived.bufferLength, Math.floor(offsetSeconds * revived.sampleRate));
+        this.unparkNode(revived.node);
+        const armWait = this.armLane(revived.node, armCold);
+        const readyP = readyFor(revived.node, clip.id);
+        try {
+          revived.node.port.postMessage({
+            type: 'seek', offsetSamples: off, fadeInFrames: entryFade, tempo, pitch, process: processFor(params),
+            dropPartial: true, arm: armCold, armDelay,
+          });
+        } catch { /* ignore */ }
+        this.focusFeed(revived.node, off, PRIORITY_ON_AIR, armDelay);
+        if (revived.clipPanner) this.clipPanners.set(clip.id, revived.clipPanner);
+        pending.push({ clipId: clip.id, node: revived.node, clip, ready: readyP, sampleRate: revived.sampleRate, bufferLength: revived.bufferLength, clipGain: revived.clipGain, clipPan: revived.clipPanner, remounted: null, armWait });
+        this.clipGains.set(clip.id, revived.clipGain);
+        continue;
+      }
+
+      const reader = disk?.get(clip.id) ?? null;
+      const buffer = reader ? null : audioFor(clip);
+      if (!reader && !buffer) continue;
+      const sampleRate = reader ? reader.sampleRate : buffer!.sampleRate;
+      const offsetSamples = Math.floor(offsetSeconds * sampleRate);
+      const bufferLength = reader ? reader.length : heads ? heads.get(clip.id)!.fullFrames : buffer!.length;
+
+      let remounted: Pending['remounted'] = null;
+      const { node, clipGain, clipPan } = this.makeClipPlayer(ctx, track, target, tracks, lr, bufferLength, {
         sampleRate,
         offsetSamples,
         tempo,
         pitch,
-        process: songNeedsProcessing(song),
+        process: processFor(params),
         primeTargetFrames: fastSeek ? 1024 : 2048,
         fadeInFrames: entryFade,
         ...(ready ? { renderedLeft: ready.left, renderedRight: ready.right, renderedTempo: tempo, renderedPitch: pitch, renderedValidFrames: ready.validFrames, renderedLeadFrames: this.headLeadFrames(clip, tempo, pitch, sampleRate) } : {}),
+        ...(armCold ? { arm: armCold, armDelay } : {}),
+      }, {
+        feed: (n) => {
+          remounted = isClick && (params.bpmAdjust !== 0 || params.tuner !== 0) && this.handClickRemount(n, clip, tempo)
+            ? { offsetSamples, fadeInFrames: entryFade }
+            : null;
+          // Nenhuma cópia do áudio inteiro no Play: vai junto só o trecho da largada, o resto em
+          // trechos logo em seguida. Com o começo pronto do disco, só ele por enquanto.
+          if (reader) this.feedDisk(n, reader, offsetSamples, PRIORITY_ON_AIR, initial?.get(clip.id), undefined, armDelay);
+          else this.feed(n, buffer!, offsetSamples, PRIORITY_ON_AIR, heads ? { totalFrames: bufferLength, availableFrames: buffer!.length } : undefined);
+        },
+        gain: clipGainValue,
+        channelLevels: 'always',
+        songId,
       });
-      const remounted = isClick && (params.bpmAdjust !== 0 || params.tuner !== 0) && this.handClickRemount(node, clip, tempo)
-        ? { offsetSamples, fadeInFrames: entryFade }
-        : null;
-      // Nenhuma cópia do áudio inteiro no Play: vai junto só o trecho da largada, o resto em
-      // trechos logo em seguida. Com o começo pronto do disco, só ele por enquanto.
-      if (reader) this.feedDisk(node, reader, offsetSamples, PRIORITY_ON_AIR, initial?.get(clip.id));
-      else this.feed(node, buffer!, offsetSamples, PRIORITY_ON_AIR, heads ? { totalFrames: bufferLength, availableFrames: buffer!.length } : undefined);
 
-      const clipGain = ctx.createGain();
-      clipGain.gain.value = (track.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, clips);
-      node.connect(clipGain);
-
-      const readyFor = (nodeRef: AudioWorkletNode, clipId: string) => new Promise<void>((resolve) => this.listen(nodeRef, songId, clipId, resolve));
-
-      if (track.parentId) {
-        const clipPan = ctx.createStereoPanner();
-        clipPan.pan.value = effectivePan(track.id, track.pan, lr);
-        clipGain.connect(clipPan);
-        const channel = this.ensureChannel(target.id);
-        clipPan.connect(channel.gain);
-        channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
-        channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
-        this.clipPanners.set(clip.id, clipPan);
-        pending.push({ clipId: clip.id, node, clip, ready: readyFor(node, clip.id), sampleRate, bufferLength, clipGain, clipPan, remounted });
-      } else {
-        const channel = this.ensureChannel(target.id);
-        clipGain.connect(channel.gain);
-        channel.gain.gain.value = channelGainFor(target, tracks, target.volume);
-        channel.panner.pan.value = effectivePan(target.id, target.pan, lr);
-        pending.push({ clipId: clip.id, node, clip, ready: readyFor(node, clip.id), sampleRate, bufferLength, clipGain, clipPan: null, remounted });
+      const readyP = readyFor(node, clip.id);
+      let armWait: Promise<void> | null = null;
+      if (armCold) {
+        armWait = this.armLane(node, armCold);
+        // click remontado: a voz que lê o áudio remontado nasce já armada (antes era trocada na largada)
+        if (remounted) {
+          const r: { offsetSamples: number; fadeInFrames: number } = remounted;
+          try { node.port.postMessage({ type: 'seek', offsetSamples: r.offsetSamples, fadeInFrames: r.fadeInFrames, arm: armCold, armDelay }); } catch { /* ignore */ }
+          remounted = null;
+        }
       }
+      if (clipPan) this.clipPanners.set(clip.id, clipPan);
+      pending.push({ clipId: clip.id, node, clip, ready: readyP, sampleRate, bufferLength, clipGain, clipPan, remounted, armWait });
       this.clipGains.set(clip.id, clipGain);
+    } };
+    // armada: cada nó recebe uma mensagem só com as pistas, o áudio e a armação da faixa dele
+    if (armCold) {
+      const pool = this.ensureTrackPool(ctx);
+      // a conta das confirmadas passa a ser desta largada antes de qualquer pista nascer
+      pool.openLaunch(armCold);
+      pool.batch(build);
+    } else build();
+    if (pending.length === 0) {
+      // Nenhuma faixa com áudio para largar: não finge que está tocando (cursor andando e som mudo).
+      registrarDiag({ tipo: 'largada-vazia', faixa: `0/${clips.length}` });
+      console.warn('[audioEngine] largada sem nenhuma faixa com áudio', songId);
+      store.setPlaybackError('A música não abriu: nenhuma faixa respondeu. Confira se os arquivos dela continuam na pasta do projeto e dê Play de novo.');
+      return;
     }
 
     // Fase 2: espera todos confirmarem o pré-aquecimento. Em pulo rápido
     // (seek durante play), encurtamos drasticamente a janela para o cursor
     // reagir quase imediatamente.
-    const primeTimeout = fastSeek ? 120 : 180;
-    await Promise.race([
-      Promise.all(pending.map((p) => p.ready)),
-      new Promise<void>((resolve) => setTimeout(resolve, primeTimeout)),
-    ]);
+    // largada decidida no áudio: nada a esperar aqui (a thread de áudio espera as pistas)
+    const asapCold = !!(armCold && decides);
+    if (armCold && !asapCold) {
+      // Armada: a hora só é marcada com todas as pistas confirmando o áudio da largada (teto de
+      // 1,5 s; quem não confirmou entra depois, alinhada, sem segurar as outras).
+      const req = this.startRequest;
+      const { late, aborted, waitedMs } = await waitArmed(pending.map((p) => p.armWait ?? Promise.resolve()), LAUNCH_CAP_MS,
+        () => myGen !== this.playGeneration || req !== this.startRequest);
+      if (aborted || myGen !== this.playGeneration) {
+        purgePending();
+        return;
+      }
+      this.noteArmWait(songId, pending.map((p) => p.clipId), late, waitedMs);
+    } else if (!armCold) {
+      const primeTimeout = fastSeek ? 120 : 180;
+      await Promise.race([
+        Promise.all(pending.map((p) => p.ready)),
+        new Promise<void>((resolve) => setTimeout(resolve, primeTimeout)),
+      ]);
+    }
     if (myGen !== this.playGeneration) {
       purgePending();
       return;
     }
 
-    const scheduledStart = ctx.currentTime + this.startLead(fastSeek ? 0.03 : 0.05);
+    const scheduledStart = asapCold ? ctx.currentTime : ctx.currentTime + this.startLead(fastSeek ? 0.03 : 0.05);
+    // decidida no áudio: fades no relógio provisório, aplicados por cada pista na hora real
+    const fadeCtx: BaseAudioContext = asapCold ? clockAt(scheduledStart) : ctx;
+    // o relógio novo e o "tocando" juntos: o cursor nunca lê o relógio da música anterior
     this.playbackStartTime = scheduledStart - startOffset * alpha;
     this.isPlaying = true;
     this.currentSongId = songId;
     this.endedClips.clear();
 
-    for (const p of pending) {
+    const launchLoop = () => { for (const p of pending) {
       // Falhou durante o pré-aquecimento: fica fora de activeClips para a faixa ser recriada no
       // ponto certo pelo scheduleLiveAttach do fim da largada.
       if (this.deadNodes.has(p.node)) {
         try { p.node.disconnect(); } catch { /* ignore */ }
         try { p.clipGain.disconnect(); } catch { /* ignore */ }
         if (p.clipPan) { try { p.clipPan.disconnect(); } catch { /* ignore */ } }
-        this.clipGains.delete(p.clipId);
-        this.clipPanners.delete(p.clipId);
+        dropIfOwned(this.clipGains, p.clipId, p.clipGain);
+        dropIfOwned(this.clipPanners, p.clipId, p.clipPan);
         continue;
       }
       const whenWall = scheduledStart + Math.max(0, (p.clip.startTime - startOffset)) * alpha;
       const track = tracks.find((t) => t.id === p.clip.trackId);
       const target = track?.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
       const baseGain = (target && track?.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(p.clip, clips);
-      scheduleClipFade(p.clipGain, ctx, baseGain, p.clip, clipPlayLength(p.clip), this.playbackStartTime, alpha);
-      try {
-        if (p.remounted) p.node.port.postMessage({ type: 'seek', offsetSamples: p.remounted.offsetSamples, startTime: whenWall, fadeInFrames: p.remounted.fadeInFrames });
-        else p.node.port.postMessage({ startTime: whenWall });
-      } catch { /* ignore */ }
+      scheduleClipFade(p.clipGain, fadeCtx, baseGain, p.clip, clipPlayLength(p.clip), this.playbackStartTime, alpha);
+      // armada: a hora vai a todas juntas logo abaixo (launchArmed)
+      if (!armCold) {
+        try {
+          if (p.remounted) p.node.port.postMessage({ type: 'seek', offsetSamples: p.remounted.offsetSamples, startTime: whenWall, fadeInFrames: p.remounted.fadeInFrames });
+          else p.node.port.postMessage({ startTime: whenWall });
+        } catch { /* ignore */ }
+      }
       this.activeClips.set(p.clipId, {
         node: p.node,
         clipStartTime: p.clip.startTime,
@@ -2532,9 +3941,20 @@ class AudioEngine {
         clipPanner: p.clipPan,
         trackId: p.clip.trackId,
       });
+    } };
+    if (armCold) {
+      const pool = this.ensureTrackPool(ctx);
+      pool.batch(() => this.provisionalEnv(asapCold ? armCold : 0, scheduledStart, launchLoop));
+      const lanes = asapCold ? pending.filter((p) => !this.deadNodes.has(p.node)).map((p) => ({ clipId: p.clipId, node: p.node })) : undefined;
+      this.launchArmed(songId, armCold, scheduledStart, myGen, fastSeek ? 'busca' : 'troca', lanes, asapCold ? { remind: !fastSeek } : undefined);
+    } else {
+      launchLoop();
+      this.noteSound(fastSeek ? 'busca' : 'troca', scheduledStart);
     }
-    // depois das faixas, pelo mesmo motivo da largada pelo preparo
-    this.startTimecode(songId, startOffset, scheduledStart, !fastSeek);
+    if (decides) this.markOnAir(songId);
+    // depois das faixas, pelo mesmo motivo da largada pelo preparo (decidida no áudio: na hora real)
+    if (!asapCold) this.startTimecode(songId, startOffset, scheduledStart, !fastSeek);
+    this.gateClips(true);
 
     this.startMetering();
     this.scheduleSongEnd(songDuration);
@@ -2761,14 +4181,23 @@ class AudioEngine {
     diskStreamer.setPacing(() => this.isPlaying);
     // mesma regra para a música em memória: sem isto ela carregaria em ritmo contido mesmo parada
     audioStreamer.setPacing(() => this.isPlaying);
+    // Áudio das faixas por memória compartilhada (sharedClipStore.ts), sem fila de mensagens na
+    // thread de áudio. Sem SharedArrayBuffer (navegador), segue o envio por mensagem.
+    setSharedTransport(true);
+    if (typeof window !== 'undefined') this.startGate();
     // diário de engasgos (só memória, nada na tela): window.__vsAudioDiag.copiar()
     iniciarAudioDiag();
+    // começos prontos do setlist: guardados com a tela livre, para o Play largar sem esperar o disco
+    this.startWarm();
     // Outro projeto (ou o mesmo reaberto, com os mesmos IDs): nenhum reprodutor guardado do
     // anterior pode ser reaproveitado com áudio, tom ou BPM antigos, nem continuar soando.
     onAudioLibraryCleared(() => {
       this.stopAll();
       this.invalidatePrepared();
       this.cancelAllRenders();
+      // nós 'track-player' do projeto anterior saem da thread de áudio (parados, ainda rodavam
+      // a cada bloco); espera o fade de 12 ms do stopAll antes de desligar
+      this.trackPool?.clear(30);
       this.diskSongs.clear();
       this.onAirDiskDone = null;
       // o LTC montado do projeto anterior sai da memória e não é reaproveitado por um clipe de
@@ -2776,6 +4205,11 @@ class AudioEngine {
       this.timecode?.dispose();
       this.timecode = null;
       this.timecodeLoads.clear();
+      // começos guardados do projeto anterior: as chaves dele não servem mais (arquivos novos) e
+      // só ocupavam o teto até sair pela fila
+      clearStartCache();
+      this.keepQueue.length = 0;
+      this.resetWarm();
     });
     useStore.subscribe((s, prev) => {
       // Desfazer/Refazer (e qualquer outra mudança no estado) chega ao som: fader master e
@@ -2818,6 +4252,8 @@ class AudioEngine {
       if (s.clips !== prev.clips || s.tracks !== prev.tracks) this.rerouteMovedClips();
       if (s.tracks !== prev.tracks) this.channels.forEach((_, id) => this.routeChannel(id));
       if (s.tracks !== prev.tracks) this.syncAntiClip(s.tracks);
+      // faixa apagada: o nó 'track-player' dela sai, se já não tem pista (a que toca sai no Stop)
+      if (s.tracks !== prev.tracks) this.releaseIdleTrackNodes();
       // Se clipes foram apagados, divididos ou cortados enquanto toca, recalcula o fim da música
       if (s.clips !== prev.clips && this.isPlaying && this.currentSongId) {
         this.scheduleSongEnd();
@@ -2835,11 +4271,43 @@ class AudioEngine {
     const items: [string, { trackId: string; clipGain: GainNode; clipPanner: StereoPannerNode | null }][] = [];
     this.activeClips.forEach((a, id) => items.push([id, a]));
     this.prepared.forEach((b) => b.pending.forEach((p) => items.push([p.clipId, p])));
+    // Reprodutor por faixa: a pista mora no nó da faixa antiga e não muda de nó. A tocando sai e
+    // volta pela faixa nova no ponto certo (scheduleLiveAttach); o preparo é refeito.
+    let reattach = false;
+    const stalePrepared = new Set<string>();
     for (const [clipId, item] of items) {
       const clip = clips.find((c) => c.id === clipId);
       if (!clip || clip.trackId === item.trackId) continue;
       const track = tracks.find((t) => t.id === clip.trackId);
       if (!track) continue;
+      if (item.clipGain instanceof ClipGainShim) {
+        const active = this.activeClips.get(clipId);
+        if (active && active.clipGain === item.clipGain) {
+          // Só religa pelo nó novo quem tem o áudio em memória (attachClipsNow não recria clipe
+          // lido do disco). Sem ele, a pista segue no nó da faixa antiga até o próximo Play, com o
+          // ganho e o pan dela: melhor que a faixa muda no meio do show.
+          if (getClipPlayAudio(clip) === null || this.diskSongs.has(clip.songId)) continue;
+          // fade de 12 ms antes do 'stop', como no stopAll: o corte seco estala
+          const g = item.clipGain.gain;
+          const now = ctx.currentTime;
+          const fade = 0.012;
+          try {
+            g.cancelScheduledValues(now);
+            g.setValueAtTime(g.value, now);
+            g.linearRampToValueAtTime(0, now + fade);
+          } catch { /* ignore */ }
+          this.unfeed(active.node);
+          setTimeout(() => {
+            try { active.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+            releaseSharedStore(active.node.port);
+          }, Math.ceil(fade * 1000) + 5);
+          this.activeClips.delete(clipId);
+          this.clipGains.delete(clipId);
+          this.clipPanners.delete(clipId);
+          reattach = true;
+        } else stalePrepared.add(clip.songId);
+        continue;
+      }
       const target = track.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
       const songClips = clips.filter((c) => c.songId === clip.songId);
       try { item.clipGain.disconnect(); } catch { /* ignore */ }
@@ -2865,6 +4333,8 @@ class AudioEngine {
       this.rampParam(channel.gain.gain, channelGainFor(target, tracks, target.volume));
       item.trackId = clip.trackId;
     }
+    stalePrepared.forEach((songId) => this.invalidatePrepared(songId));
+    if (reattach) this.scheduleLiveAttach();
   }
 
   private disarmLoop(notifyNodes: boolean) {
@@ -2891,13 +4361,19 @@ class AudioEngine {
     if (!ctx || this.activeClips.size === 0) return;
     const { clips, tracks } = useStore.getState();
     const songClips = clips.filter((c) => c.songId === this.currentSongId);
-    this.activeClips.forEach((active, clipId) => {
+    const run = () => this.activeClips.forEach((active, clipId) => {
       const clip = songClips.find((c) => c.id === clipId);
       if (!clip) return;
       const track = tracks.find((t) => t.id === clip.trackId);
       const base = (track?.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, songClips);
       scheduleClipFade(active.clipGain, ctx, base, { ...clip, startTime: active.clipStartTime }, active.durationSeconds, playbackStart, alpha, 0, from);
     });
+    const pool = this.trackPool;
+    // Reprodutor por faixa: uma mensagem por nó (antes era uma por clipe, logo depois de cada
+    // largada, justo quando as pistas pré-aquecem). Com a largada decidida no áudio ainda sem a
+    // hora real, os envelopes saem no relógio provisório dela (a pista desloca na hora real).
+    if (pool) pool.batch(() => this.provisionalEnv(this.pendingEnvArm(), null, run));
+    else run();
   }
 
   /** Mexeu no ganho de um clipe com um salto marcado: o trecho depois do salto volta a valer. */
@@ -3017,6 +4493,7 @@ class AudioEngine {
     this.armedLoop = { regionId: jump.sourceId, destId: target.id, start: target.start, at };
     // depois do salto vale o relógio novo: o fim de cada clipe é remarcado a partir dele
     this.reapplyArmedFades();
+    this.gateClips();
     if (this.songEndTimeout) { clearTimeout(this.songEndTimeout); this.songEndTimeout = null; }
     const delay = Math.max(0, (at - ctx.currentTime) * 1000);
     this.loopTimer = window.setTimeout(() => this.commitLoop(), delay);
@@ -3199,6 +4676,9 @@ class AudioEngine {
   private songEndGen = -1;
 
   private onSongEnd() {
+    // Troca em andamento (a música pedida arma com a anterior ainda no ar): o fim da anterior não
+    // para o palco nem chama a próxima da playlist. Ela só cala; o Play pedido larga em seguida.
+    if (this.switchArming > 0) return;
     // Dois avisos de fim (o último reprodutor esgotou e o timer do fim) chegam quase juntos. Se a
     // próxima ainda está abrindo do disco, a música que acabou continua "no ar" e o segundo aviso
     // mandava tocar a seguinte da próxima: a próxima era pulada no palco.
@@ -3233,8 +4713,9 @@ class AudioEngine {
           s.stop(s.transport.currentTime);
           s.setPlaybackError('Não foi possível tocar a próxima música. Selecione a música e dê Play.');
         });
-      const st = useStore.getState();
-      st.setNextSong(computeNextSongId(nextSongId, st.playlist, st.playlistOrder, st.transport.playFlow));
+      // A próxima da próxima é marcada pela própria largada (startSong), depois de a música
+      // entrar no ar. Marcar aqui, antes, tirava a música que estava entrando da lista do que
+      // fica na memória (App): o preparo dela era desmontado no meio da largada e ela tocava muda.
       return;
     }
 
@@ -3303,10 +4784,13 @@ class AudioEngine {
       toDisconnect.forEach(([, active]) => {
         this.unfeed(active.node);
         try { active.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+        releaseSharedStore(active.node.port);
         try { active.node.disconnect(); } catch { /* ignore */ }
       });
       gainsSnapshot.forEach((g) => { try { g.disconnect(); } catch { /* ignore */ } });
       pannersSnapshot.forEach((p) => { try { p.disconnect(); } catch { /* ignore */ } });
+      // nó de faixa apagada que ainda tocava quando ela saiu: agora, sem pista, também sai
+      this.releaseIdleTrackNodes();
     };
     if (ctx) setTimeout(disconnect, Math.ceil(fade * 1000) + 5);
     else disconnect();
@@ -3320,13 +4804,22 @@ class AudioEngine {
     const memorySig = this.computePrepareSignature(songId);
     const fromDisk = !memorySig && this.diskSongs.has(songId);
     const sig = memorySig ?? (fromDisk ? this.diskSignature(songId) : null);
-    if (!sig || this.activeClips.size === 0 || !this.coversAllClips(songId, this.activeClips.keys())) return false;
-    if (Array.from(this.activeClips.values()).some((x) => this.failedFeeds.has(x.node))) return false;
+    // Reprodutor por faixa: as pistas ficam mesmo sem cobrir todos os clipes, e a que perdeu o áudio
+    // do disco sai sozinha; o preparo completa o que falta (e uma edição só derruba a pista mudada).
+    const lanes = this.trackMode.get(songId) === true;
+    if (!sig || this.activeClips.size === 0 || (!lanes && !this.coversAllClips(songId, this.activeClips.keys()))) return false;
+    if (!lanes && Array.from(this.activeClips.values()).some((x) => this.failedFeeds.has(x.node))) return false;
+    const failed = lanes ? Array.from(this.activeClips.entries()).filter(([, x]) => this.failedFeeds.has(x.node) || this.deadNodes.has(x.node)) : [];
     const old = this.prepared.get(songId);
     if (old) this.disposePreparedBundle(old);
     const fadeEnd = (this.ctx?.currentTime ?? 0) + 0.015;
     const pending: PreparedPending[] = [];
+    const dropped: PreparedPending[] = [];
     this.activeClips.forEach((a, clipId) => {
+      if (failed.some(([id]) => id === clipId)) {
+        dropped.push({ clipId, node: a.node, clipStartTime: a.clipStartTime, clipDuration: a.durationSeconds, ready: Promise.resolve(), sampleRate: a.sampleRate, bufferLength: a.bufferLength, clipGain: a.clipGain, clipPanner: a.clipPanner, trackId: a.trackId });
+        return;
+      }
       // o que ainda faltava chegar deste reprodutor sai da frente da próxima música no ar
       this.focusFeed(a.node, 0, PRIORITY_NEXT);
       pending.push({
@@ -3346,9 +4839,12 @@ class AudioEngine {
     this.prepared.set(songId, bundle);
     // Silencia só depois do fade-out; se um Play já reaproveitou os reprodutores, não mexe.
     window.setTimeout(() => {
-      if (this.prepared.get(songId) !== bundle) return;
+      if (dropped.length > 0) this.disposePreparedBundle({ songId, signature: '', pending: dropped, snapshots: new Map() });
+      // um Play já armou estas pistas (bundle.claimed): o silêncio aqui desarmaria
+      if (this.prepared.get(songId) !== bundle || bundle.claimed) return;
       for (const p of pending) {
-        try { p.node.port.postMessage({ type: 'seek', offsetSamples: 0, silent: true, dropPartial: true }); } catch { /* ignore */ }
+        this.hushLane(p.node);
+        this.parkNode(p.node, p.clipGain);
       }
     }, Math.max(20, ((fadeEnd - (this.ctx?.currentTime ?? 0)) * 1000) + 10));
     return true;
@@ -3356,9 +4852,11 @@ class AudioEngine {
 
   seekTo(time: number) {
     this.transportEpoch++;
-    // largada em preparo: o motor ainda não toca, e o pulo vale assim que ela terminar
-    if (!this.isPlaying && this.startsInFlight > 0) {
+    // largada em preparo: o motor ainda não toca, e o pulo vale assim que ela terminar. Também na
+    // troca armada, com a anterior ainda no ar: o pulo é da música que está entrando.
+    if (this.startsInFlight > 0 && (!this.isPlaying || (this.switchArming > 0 && this.armingRequest === this.startRequest))) {
       this.pendingSeek = time;
+      this.pendingSeekRequest = this.startRequest;
       return;
     }
     if (!this.currentSongId) return;
@@ -3394,6 +4892,13 @@ class AudioEngine {
           this.seekLock.active = false;
         });
       });
+      return;
+    }
+
+    // Reprodutor por faixa: a busca também é uma largada armada. As pistas vão ao ponto novo
+    // caladas, confirmam o áudio dele e só então recebem a hora, todas juntas: nenhuma pula áudio.
+    if (this.trackModeFor(songId) && Array.from(this.activeClips.values()).every((a) => a.node instanceof ClipHandle)) {
+      void this.seekArmed(songId, time, clips);
       return;
     }
 
@@ -3436,11 +4941,11 @@ class AudioEngine {
           dropPartial: true,
           tempo: tempoFromBpm(params.bpmAdjust),
           pitch: melodic ? pitchFromCents(cents) : 1,
-          process: songNeedsProcessing(song),
+          process: processFor(params),
         });
       } catch { /* ignore */ }
       active.scheduledStartWall = whenWall;
-      this.focusFeed(active.node, offsetSamples);
+      this.focusFeed(active.node, offsetSamples, undefined, Math.max(0, whenWall - ctx!.currentTime));
 
       // Reagenda automação do fade para a nova posição do cursor em tempo real
       const target = track?.parentId ? tracks.find((tr) => tr.id === track.parentId) ?? track : track;
@@ -3448,6 +4953,7 @@ class AudioEngine {
       scheduleClipFade(active.clipGain, ctx!, baseGain, clip, active.durationSeconds, this.playbackStartTime, alpha);
     }
     this.startTimecode(songId, time, scheduledStart, false);
+    this.noteSound('busca', scheduledStart);
 
     this.disarmLoop(false);
     if (song) {
@@ -3455,6 +4961,119 @@ class AudioEngine {
     }
     useStore.getState().setCurrentTime(time);
     this.rearmLoop();
+    // o ponto novo entra no circuito já, não no próximo giro do vigia
+    this.gateClips();
+  }
+
+  /**
+   * Busca com a música tocando no reprodutor por faixa (cursor na régua, região, medley, controle
+   * remoto). Cada pista vai calada ao ponto novo e avisa 'armed' quando o áudio dele chegou; a hora
+   * sai para todas juntas pelo relógio compartilhado. Antes a hora era marcada já e a pista que
+   * recebia a ordem tarde (thread de áudio ocupada) pulava áudio para alcançar.
+   */
+  private async seekArmed(songId: string, time: number, clips: AudioClip[]) {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const epoch = this.transportEpoch;
+    const gen = this.playGeneration;
+    this.seekRequest++;
+    this.endedClips.clear();
+    this.seekLock = { active: true, targetTime: time };
+    this.launchPending = null;
+    this.disarmLoop(true);
+    if (this.songEndTimeout) { clearTimeout(this.songEndTimeout); this.songEndTimeout = null; }
+    const store = useStore.getState();
+    const tracks = store.tracks;
+    const song = store.songs.find((s) => s.id === songId);
+    const params = song ? paramsAt(song, time) : { bpmAdjust: 0, tuner: 0 };
+    const alpha = bpmAdjustToAlpha(params.bpmAdjust);
+    const cents = params.tuner * 100;
+    const tempo = tempoFromBpm(params.bpmAdjust);
+    const process = processFor(params);
+    this.playbackAlpha = alpha;
+    this.playbackCents = cents;
+    this.playbackOffset = time;
+    const pool = this.ensureTrackPool(ctx);
+    // A thread de áudio decide a hora (relógio de 48 bytes): a busca soa assim que as pistas
+    // confirmarem o áudio do ponto novo, sem a tela esperar. Pede "agora" (asked); o relógio da
+    // música, o timecode e o fim da música são acertados na hora real ('launched').
+    const decided = pool.decidesLaunch;
+    const asked = ctx.currentTime;
+    // relógio provisório enquanto as pistas armam (a hora certa sai na largada, abaixo)
+    this.playbackStartTime = (decided ? asked : asked + this.startLead(0.03)) - time * alpha;
+    const songClips = store.clips.filter((c) => c.songId === songId);
+    const arm = ++this.launchGen;
+    const waits: Promise<void>[] = [];
+    const ids: string[] = [];
+    const targets: Array<{ clip: AudioClip; active: ActiveClip }> = [];
+    const lanes: ArmedLane[] = [];
+    // a conta das confirmadas passa a ser desta busca antes de qualquer pista receber a ordem
+    pool.openLaunch(arm);
+    pool.batch(() => {
+      for (const clip of clips) {
+        const active = this.activeClips.get(clip.id);
+        if (!active) continue;
+        const local = time - clip.startTime;
+        const offsetSamples = local > 0 ? Math.min(active.bufferLength, Math.floor(local * active.sampleRate)) : 0;
+        const track = tracks.find((t) => t.id === clip.trackId);
+        const melodic = track ? isMelodicTrack(track, tracks) : true;
+        const armDelay = armDelayFor(clip.startTime, time, alpha);
+        waits.push(this.armLane(active.node, arm));
+        ids.push(clip.id);
+        targets.push({ clip, active });
+        lanes.push({ clipId: clip.id, node: active.node });
+        try {
+          active.node.port.postMessage({
+            type: 'seek', offsetSamples, fadeInFrames: entryFadeFrames(track, 1024, true), dropPartial: true,
+            tempo, pitch: melodic ? pitchFromCents(cents) : 1, process, arm, armDelay,
+          });
+        } catch { /* ignore */ }
+        this.focusFeed(active.node, offsetSamples, PRIORITY_ON_AIR, armDelay);
+        if (decided) {
+          // Envelope do ponto novo já com a ordem, no relógio provisório (a partir da hora
+          // pedida). A pista guarda e aplica na hora real da largada, deslocado: até lá vale o
+          // envelope do ponto antigo, que é o do fade-out da voz trocada. Antes ele só vinha no
+          // 'launched', e o clipe que no ponto antigo estava em ganho 0 (ainda não tinha começado,
+          // já tinha acabado) entrava mudo no ponto novo e depois com degrau, sem rampa.
+          const baseGain = (track?.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, songClips);
+          this.provisionalEnv(arm, asked, () => scheduleClipFade(active.clipGain, clockAt(asked), baseGain, clip, active.durationSeconds, this.playbackStartTime, alpha, 0, asked));
+        }
+      }
+    });
+    if (!decided) {
+      const { late, aborted, waitedMs } = await waitArmed(waits, LAUNCH_CAP_MS,
+        () => epoch !== this.transportEpoch || gen !== this.playGeneration || !this.isPlayingSong(songId));
+      // outra busca, Stop ou Play no meio: quem veio depois já deu outra ordem às pistas
+      if (aborted || epoch !== this.transportEpoch || gen !== this.playGeneration || !this.isPlayingSong(songId)) return;
+      if (late.length > 0) this.noteArmWait(songId, ids, late, waitedMs);
+      else registrarDiag({ tipo: 'busca-armada', duracaoMs: waitedMs, faixa: `${ids.length}` });
+    }
+    // decidida no áudio: a hora pedida é a mesma do envelope já marcado com a ordem (acima)
+    const at = decided ? asked : ctx.currentTime + this.startLead(0.03);
+    this.playbackStartTime = at - time * alpha;
+    this.playbackOffset = time;
+    const schedule = () => {
+      for (const { clip, active } of targets) {
+        active.scheduledStartWall = at + Math.max(0, clip.startTime - time) * alpha;
+        // decidida no áudio: o envelope foi junto com a ordem; o loop e o fim da música são
+        // marcados na hora real ('launched')
+        if (decided) continue;
+        const track = tracks.find((t) => t.id === clip.trackId);
+        const baseGain = (track?.parentId ? channelGainFor(track, tracks, track.volume) : 1) * clipGainFor(clip, songClips);
+        scheduleClipFade(active.clipGain, ctx, baseGain, clip, active.durationSeconds, this.playbackStartTime, alpha);
+      }
+    };
+    // uma mensagem por nó com os envelopes de todas as pistas dele
+    if (decided) schedule();
+    else pool.batch(schedule);
+    this.launchArmed(songId, arm, at, gen, 'busca', decided ? lanes : undefined, decided ? { remind: false } : undefined);
+    if (!decided) {
+      this.startTimecode(songId, time, at, false);
+      if (song) this.scheduleSongEnd(song.duration);
+    }
+    useStore.getState().setCurrentTime(time);
+    if (!decided) this.rearmLoop();
+    this.gateClips();
   }
 
   beginUserSeek(time: number) {
@@ -4033,7 +5652,7 @@ class AudioEngine {
       for (const p of prep.pending) {
         const t = tracks.find((tr) => tr.id === p.trackId);
         const melodic = t ? isMelodicTrack(t, tracks) : true;
-        try { p.node.port.postMessage({ tempo: baseTempo, pitch: melodic ? pitchFromCents(baseCents) : 1, process: songNeedsProcessing(song) }); } catch { /* ignore */ }
+        try { p.node.port.postMessage({ tempo: baseTempo, pitch: melodic ? pitchFromCents(baseCents) : 1, process: processFor(base) }); } catch { /* ignore */ }
       }
     }
 
@@ -4447,7 +6066,7 @@ class AudioEngine {
         if (!made) break;
         placeRemountOnGrid(source.channels[0], source.channels[1] ?? source.channels[0], made, source.sampleRate, tempo);
         this.clickStock.delete(key);
-        this.clickStock.set(key, made);
+        this.clickStock.set(key, shareClickRemount(made));
         this.trimClickStock(songId);
       }
       this.deliverClickRemount(songId, clip);
@@ -4489,10 +6108,23 @@ class AudioEngine {
     return { channels, sampleRate: reader.sampleRate };
   }
 
-  /** Manda ao reprodutor o click remontado deste andamento. Uma cópia: a guardada serve no próximo Play. */
+  /**
+   * Manda ao reprodutor o click remontado deste andamento. Em memória compartilhada vai o próprio
+   * guardado (o reprodutor só lê): nenhuma cópia no Play. Sem ela, uma cópia transferida (a
+   * guardada serve no próximo Play).
+   */
   private handClickRemount(node: AudioWorkletNode, clip: AudioClip, tempo: number): boolean {
     const stock = this.clickStock.get(this.clickStockKey(clip, tempo));
     if (!stock) return false;
+    if (isSharedClick(stock)) {
+      try {
+        node.port.postMessage({ type: 'rendered', left: stock.left, right: stock.right, tempo, pitch: 1 });
+      } catch {
+        return false;
+      }
+      this.nodeRenderKey.set(node, `${tempo}|1`);
+      return true;
+    }
     const left = stock.left.slice();
     const right = stock.right === stock.left ? left : stock.right.slice();
     try {
@@ -4511,6 +6143,13 @@ class AudioEngine {
     const ctx = this.ctx;
     if (!song || !node || !ctx) return;
     const onAir = this.isPlaying && this.currentSongId === songId;
+    // Largada decidida no áudio ainda sem a hora real: a posição e a hora da troca sairiam do
+    // relógio provisório (o click ficava fora do tempo da banda a música inteira, e o 'seek' sem
+    // armar desarmava a pista, que esperava o prazo de 1,5 s). Fica para depois do 'launched'.
+    if (onAir && this.clockProvisional(songId)) {
+      this.clickAfterLaunch.add(songId);
+      return;
+    }
     const params = onAir
       ? paramsAt(song, (ctx.currentTime - this.playbackStartTime) / (this.playbackAlpha || 1))
       : sliceParams(song, null);
@@ -4654,6 +6293,7 @@ class AudioEngine {
       if (!active) continue;
       this.unfeed(active.node);
       try { active.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
+      releaseSharedStore(active.node.port);
       try { active.node.disconnect(); } catch { /* ignore */ }
       try { active.clipGain.disconnect(); } catch { /* ignore */ }
       if (active.clipPanner) { try { active.clipPanner.disconnect(); } catch { /* ignore */ } }
@@ -4734,3 +6374,4 @@ class AudioEngine {
 }
 
 export const audioEngine = new AudioEngine();
+

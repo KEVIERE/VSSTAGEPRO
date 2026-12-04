@@ -1,4 +1,5 @@
 import type { LyricPage, LyricStyle } from '@/lib/prompterTypes';
+import type { VolumeLimitMark } from '@/lib/volumeLimitMarks';
 
 export type TrackType = 'audio' | 'midi' | 'subgroup' | 'master';
 
@@ -159,6 +160,22 @@ export interface AudioClip {
   // e na exportação — desligar o DAW só esconde os controles, não desfaz o ajuste.
   /** Multiplicador de ganho do clipe (1 = original). Ex.: 0.5 = -6dB. */
   gain?: number;
+  /**
+   * Controle de volume da trilha: o ganho que a pessoa tinha antes do primeiro ajuste (voltar ao
+   * original grava este número de volta). Só vale junto com `volumeUnits`.
+   */
+  volumeBase?: number;
+  /**
+   * Controle de volume da trilha: o fator de cada unidade que mexeu no clipe (a pasta, ou uma filha
+   * no modo "só esta"). gain = volumeBase × fatores. O motor e a exportação só leem `gain`.
+   */
+  volumeUnits?: Record<string, number>;
+  /**
+   * Controle de volume com limitador: o áudio que toca é uma versão (o original × a redução de cada
+   * unidade que precisou limitar só os picos). O original fica guardado e volta no Desfazer e no
+   * "voltar ao original". Sem a marca, o clipe toca o próprio arquivo.
+   */
+  volumeLimit?: VolumeLimitMark;
   mute?: boolean;
   solo?: boolean;
   /** Segundos de fade de entrada/saída, a partir do início/fim do áudio tocável. */
@@ -446,8 +463,93 @@ export interface ProjectState {
   levelMatchLufs?: number;
   /** Medida da banda de cada música (LUFS integrado e true peak, faders em 0 dB). */
   songLoudness?: Record<string, SongLoudness>;
+  /**
+   * Controle de volume: medida de cada unidade (pasta, ou filha no modo "só esta") em cada música.
+   * Não entra no Desfazer, mas conta no aviso de "não salvo" (medir de novo leva tempo). A medida
+   * de cada arquivo inteiro fica fora do projeto (trackLevelFileCache, neste computador).
+   */
+  trackLoudness?: Record<string, Record<string, TrackLevelEntry>>;
+  /** Controle de volume: o último alvo aplicado em cada unidade. */
+  trackLevelTargets?: Record<string, TrackLevelTarget>;
+  /**
+   * Controle de volume com limitador: a medida do original (antes da redução) de cada unidade em
+   * cada música limitada. É o "antes" da janela e o ponto de partida de outro alvo (nunca limitar
+   * duas vezes). Fora do Desfazer, como as medidas; conta no "não salvo".
+   */
+  trackLevelOriginals?: Record<string, Record<string, TrackLevelEntry>>;
   /** Tom detectado pela IA em cada música (cifra curta) e o que foi analisado. */
   songKeys?: Record<string, { key: string; sig: string }>;
+}
+
+/**
+ * Medida de uma unidade numa música (Controle de volume): a saída do canal da pasta, com o ganho
+ * dos clipes, o fader e o mudo das filhas e os pans, medida em estéreo e em mono 0,5·(L+R).
+ */
+export interface TrackLevelEntry {
+  v: 3;
+  /**
+   * Assinatura do que foi medido (conteúdo dos arquivos, cortes, fades, pans, taxa, LR): mudou,
+   * mede de novo.
+   */
+  sig: string;
+  /** Ganho de cada clipe da unidade na medida (clipe × fader e mudo da filha). */
+  gains: Record<string, number>;
+  /**
+   * Modo "só esta" (uma filha): o ganho de cada clipe das outras trilhas da pasta na medida, e o
+   * pico real da saída da pasta (a filha mais o resto) e do resto sozinho. O teto de -1 dBTP vale
+   * para a saída da pasta. Na pasta inteira não há resto: a saída é a própria medida.
+   */
+  restGains?: Record<string, number>;
+  outPeak?: number;
+  outPeakM?: number;
+  restPeak?: number;
+  restPeakM?: number;
+  /** LUFS integrado (BS.1770-4) na saída estéreo e na mono; null: nada passou dos portões. */
+  lufsS: number | null;
+  lufsM: number | null;
+  /** Pico real (linear) de L e R e da soma mono. */
+  peak: number;
+  peakM: number;
+  /** Segundos da música onde fica o maior pico (estéreo e mono). */
+  peakAt: number;
+  peakAtM: number;
+  /** Segundos que passaram pelos portões (o trecho em que a trilha toca). */
+  activeSec: number;
+  /** Menos de 400 ms de áudio: um bloco só. */
+  short?: boolean;
+}
+
+/**
+ * Medida de um arquivo inteiro, com ganho 1 e pan 0 (atalho do Controle de volume). Fica neste
+ * computador, pela identidade do conteúdo: vale em qualquer projeto.
+ */
+export interface FileLevel {
+  v: 1;
+  rate: number;
+  /** Quadros medidos (o arquivo inteiro, na taxa `rate`): outro tamanho não usa esta medida. */
+  frames: number;
+  lufsS: number | null;
+  lufsM: number | null;
+  peak: number;
+  peakM: number;
+  /** Segundos desde o começo do arquivo. */
+  peakAt: number;
+  peakAtM: number;
+  activeSec: number;
+  short?: boolean;
+  /** Quando foi medido (ms): no limite de entradas, saem as mais antigas. */
+  at: number;
+}
+
+/** Último alvo aplicado numa unidade do Controle de volume. */
+export interface TrackLevelTarget {
+  value: number;
+  mode: 'lufs' | 'peak';
+  /** Formato da saída na hora de aplicar (a medida muda 3 dB entre mono e estéreo). */
+  format: 'mono' | 'stereo';
+  at: number;
+  /** Músicas com "IGUALAR MESMO ASSIM" (sem o teto da redução do limitador): a escolha fica guardada. */
+  forced?: string[];
 }
 
 export interface SongLoudness {
@@ -456,4 +558,11 @@ export interface SongLoudness {
   peak: number;
   /** o que foi medido (clipes, cortes, ganhos): mudou, mede de novo */
   sig: string;
+  /**
+   * O mesmo sem o ganho dos clipes. Mudou só o ganho (o Controle de volume, um ajuste de clipe):
+   * a medida antiga segura o IGUALAR até a nova chegar, em vez de ele sumir de repente.
+   */
+  struct?: string;
+  /** Versão da mixagem da medida (songLevel.RENDER_VERSION); sem ela, mede de novo. */
+  render?: number;
 }

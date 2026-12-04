@@ -145,6 +145,36 @@ export const tpKernel: Float32Array[] = (() => {
   return phases;
 })();
 
+/**
+ * Núcleo de sobreamostragem por fases (sinc com janela de Kaiser, soma 1 em cada fase), com o
+ * tamanho escolhido. O medidor do Controle de volume usa 8 fases de 64 taps (beta 10) e refino em
+ * 64 fases perto do maior pico (streamLoudness.ts): a 44,1 kHz, em ruído com conteúdo até 20 kHz,
+ * fica a 0,04 dB de uma referência fina, contra 0,5 dB do tpKernel acima, que continua como está
+ * para o IGUALAR. Fase p: valor entre a amostra i e i+1, na fração p/fases, a partir de
+ * x[i - taps/2 + 1 .. i + taps/2].
+ */
+export function makeTpKernel(taps: number, phases: number, beta: number): Float64Array[] {
+  const bessel = (x: number) => { let s = 1, t = 1; for (let k = 1; k < 40; k++) { t *= (x / (2 * k)) ** 2; s += t; } return s; };
+  const half = taps / 2;
+  const norm = bessel(beta);
+  const out: Float64Array[] = [];
+  for (let p = 0; p < phases; p++) {
+    const h = new Float64Array(taps);
+    let sum = 0;
+    for (let k = 0; k < taps; k++) {
+      const x = k - half + 1 - p / phases;
+      const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+      const r = x / half;
+      const w = Math.abs(r) >= 1 ? 0 : bessel(beta * Math.sqrt(1 - r * r)) / norm;
+      h[k] = sinc * w;
+      sum += h[k];
+    }
+    for (let k = 0; k < taps; k++) h[k] /= sum;
+    out.push(h);
+  }
+  return out;
+}
+
 /** Pico real entre amostras (linear). */
 export function truePeak(channels: Channels): number {
   let peak = 0;

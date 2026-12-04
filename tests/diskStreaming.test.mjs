@@ -194,3 +194,23 @@ test('leitor do disco: show com 12 faixas e disco lento (5 ms por leitura) chega
   console.log(`[medida] 12 faixas × 4 min lidas do disco simulado (5 ms/leitura): ${ms.toFixed(0)} ms (tempo real: 240000 ms)`);
   assert.ok(ms < 240000 / 10, 'pelo menos 10× mais rápido que o tempo real');
 });
+
+test('leitor do disco: entre as faixas no ar, lê primeiro o trecho que toca antes (não rodízio)', async () => {
+  const total = SR * 20;
+  const log = [];
+  const near = fakeReader(total);
+  const far = fakeReader(total);
+  near.read = ((orig) => (s, n) => { log.push(['near', s]); return orig(s, n); })(near.read.bind(near));
+  far.read = ((orig) => (s, n) => { log.push(['far', s]); return orig(s, n); })(far.read.bind(far));
+  const pNear = new Proc({ processorOptions: { sampleRate: SR, totalFrames: total } });
+  const pFar = new Proc({ processorOptions: { sampleRate: SR, totalFrames: total } });
+  const ds = new DiskStreamer({ concurrency: 1 });
+  // o clipe longe entra daqui a 60 s; o perto toca já
+  const hFar = ds.start({ postMessage: (m) => pFar.handleMessage(m) }, far, { from: 0, priority: PRIORITY_ON_AIR, leadS: 60 });
+  const hNear = ds.start({ postMessage: (m) => pNear.handleMessage(m) }, near, { from: 0, priority: PRIORITY_ON_AIR, leadS: 0 });
+  await hNear.done;
+  await hFar.done;
+  const firstFar = log.findIndex((x) => x[0] === 'far' && x[1] > 0);
+  const lastNear = log.map((x) => x[0]).lastIndexOf('near');
+  assert.ok(firstFar > lastNear, `o clipe longe só passa do 1º trecho depois do perto inteiro (${JSON.stringify(log.slice(0, 8))})`);
+});

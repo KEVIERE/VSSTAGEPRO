@@ -5,7 +5,7 @@
 // parada e nada abrindo, e para no próximo clipe se o Play vier no meio (mede de novo depois).
 import { useStore } from '@/store';
 import { measureSongLoudness } from '@/lib/bounceEngine';
-import { loudnessSignature, validLoudness } from '@/lib/songLevel';
+import { RENDER_VERSION, loudnessSignature, loudnessStructure, validLoudness } from '@/lib/songLevel';
 import { acquireBackgroundTurn } from '@/lib/backgroundGate';
 
 const isAbort = (err: unknown) => (err as { name?: string } | null)?.name === 'AbortError';
@@ -57,7 +57,8 @@ async function run() {
           if (failed.get(id) === sig) { done++; continue; }
           try {
             const m = await measureSongLoudness(song, st, turn.shouldStop);
-            if (!turn.stale()) useStore.getState().setSongLoudness(id, { ...m, sig });
+            // struct: só o ganho mudando depois, esta medida segura o IGUALAR até a próxima
+            if (!turn.stale()) useStore.getState().setSongLoudness(id, { ...m, sig, struct: loudnessStructure(id, st.clips, st.tracks), render: RENDER_VERSION });
           } catch (err) {
             if (turn.stale() || (isAbort(err) && turn.shouldStop())) {
               // o Play veio no meio (ou o projeto trocou): não é falha, mede de novo depois

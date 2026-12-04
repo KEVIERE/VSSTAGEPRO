@@ -20,6 +20,7 @@ import { openRouteReviewForSong } from '@/lib/routeReviewActions';
 import { SKINS, chooseSkin, currentSkin, subscribeSkin, type SkinId } from '@/lib/skins';
 
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
+import { openVolumeControl } from '@/lib/volumeControlDialog';
 import { getBindings, openKeyCommands, shortcutLabel, subscribeBindings, useCommand } from '@/lib/shortcuts/runtime';
 
 interface MenuItem {
@@ -259,6 +260,14 @@ function MenuBar({ onOpenShowManager, onOpenPrompter, onOpenLocal, broadcast, lo
             const st = useStore.getState();
             openRouteReviewForSong(st.selectedSongId ?? st.playlist[0]?.songId);
             setOpenMenu(null);
+          },
+        },
+        {
+          // botão geral: sem trilha pedida, a janela abre na pasta da trilha selecionada
+          label: 'Controle de volume das trilhas...',
+          action: () => {
+            setOpenMenu(null);
+            openVolumeControl({});
           },
         },
         { label: 'Duplicar Música', shortcut: sc('playlist.duplicateSong'), action: () => { if (selectedSongId) duplicatePlaylistEntry(selectedSongId); setOpenMenu(null); } },

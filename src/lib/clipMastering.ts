@@ -5,6 +5,7 @@ import { MASTER_PROFILES, masterChannels, type MasterProfile, type MasterReport 
 import { masterRoleFor } from '@/lib/masterRole';
 import { masterInWorker } from '@/lib/masteringClient';
 import { audioEngine } from '@/lib/audioEngine';
+import { releaseVolumeLimit } from '@/lib/volumeVariants';
 import { useStore } from '@/store';
 
 /** Masteriza um AudioBuffer com a cadeia de mastering.ts (voz ou mixagem). */
@@ -113,7 +114,10 @@ export async function masterAudioClip(clipId: string, choice?: MasterProfile | '
     // com volume de master, o volume final é o dela; mantendo o volume, o ganho do clipe é
     // parte do equilíbrio do VS e fica
     const ownLevel = who.role === 'mix' || forceProfile;
-    useStore.getState().updateClip(clip.id, { name: `✨ ${cleanBaseName} (Masterizado)`, waveformPeaks: peaks, ...(ownLevel ? { gain: 1.0 } : {}) });
+    // o áudio masterizado passa a ser o do clipe: o limitador do Controle de volume sai sem o
+    // vigia voltar o original por cima
+    releaseVolumeLimit(clip.id, { blob: wavBlob, peaks });
+    useStore.getState().updateClip(clip.id, { name: `✨ ${cleanBaseName} (Masterizado)`, waveformPeaks: peaks, volumeLimit: undefined, ...(ownLevel ? { gain: 1.0 } : {}) });
     audioEngine.invalidatePrepared(clip.songId);
 
     done('done', masterSummary(report));

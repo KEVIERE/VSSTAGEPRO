@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { markAudioInterfaceApplied, rememberAudioInterface } from '@/lib/audioOutput';
-import { Volume2, X, Check, PlayCircle, RefreshCw, ShieldCheck, Loader2 } from 'lucide-react';
+import { markAudioInterfaceApplied, rememberAudioInterface, preferredAudioInterface, setPreferredAudioInterface, PREFERRED_EVENT } from '@/lib/audioOutput';
+import { Volume2, X, Check, PlayCircle, RefreshCw, ShieldCheck, Loader2, Star } from 'lucide-react';
 import { useStore } from '@/store';
 import { audioEngine } from '@/lib/audioEngine';
 import { getOutputDevices, playTestAllOutputs } from '@/lib/audioDeviceTest';
@@ -22,6 +22,19 @@ export default function AudioDeviceDialog({ open, onClose }: Props) {
   const isPlaying = useStore((s) => s.transport.isPlaying);
   const [stableMode, setStableMode] = useState(() => audioEngine.isStableMode());
   const [switchingMode, setSwitchingMode] = useState(false);
+  const [preferred, setPreferred] = useState<string | null>(() => preferredAudioInterface());
+
+  useEffect(() => {
+    const sync = () => setPreferred(preferredAudioInterface());
+    window.addEventListener(PREFERRED_EVENT, sync);
+    // placa ligada ou desligada com a janela aberta: a lista se atualiza sozinha
+    const onDevices = () => { void refresh(); };
+    if (open) navigator.mediaDevices?.addEventListener?.('devicechange', onDevices);
+    return () => {
+      window.removeEventListener(PREFERRED_EVENT, sync);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDevices);
+    };
+  }, [open]);
 
   const toggleStableMode = async () => {
     setError(null);
@@ -90,6 +103,12 @@ export default function AudioDeviceDialog({ open, onClose }: Props) {
   // Com a placa escolhida desconectada nada aparece como "Em uso": o som está no LR padrão.
   const isActive = (dev: MediaDeviceInfo) =>
     ifaceConnected && ((dev.label && dev.label === activeIface) || dev.deviceId === activeIface);
+  const isPreferred = (dev: MediaDeviceInfo) => !!preferred && (dev.label === preferred || dev.deviceId === preferred);
+  const preferredConnected = !!preferred && devices.some(isPreferred);
+  const togglePreferred = (dev: MediaDeviceInfo) => {
+    setError(null);
+    setPreferredAudioInterface(isPreferred(dev) ? null : (dev.label || dev.deviceId));
+  };
 
   return (
     <div className="fixed inset-0 z-[220] flex items-center justify-center bg-black/60">
@@ -111,6 +130,10 @@ export default function AudioDeviceDialog({ open, onClose }: Props) {
         <div className="px-4 py-3 border-b border-logic-border-dark text-xs text-logic-text-dim leading-relaxed">
           Escolha a placa de som que o programa deve usar para tocar.
           O botão <span className="text-logic-text">Testar</span> toca um bipe curto em todas as saídas da placa ao mesmo tempo, para você confirmar onde o som sai.
+          A <Star size={10} className="inline text-amber-300" fill="currentColor" /> marca a <span className="text-logic-text">saída preferida</span>: desligou, o som vai para o computador; ligou de novo, o som volta para ela na hora, mesmo tocando.
+          {preferred && !preferredConnected && (
+            <div className="mt-2 text-amber-300">Saída preferida "{preferred}" desligada. O som volta para ela assim que for ligada.</div>
+          )}
           <div className="mt-2 text-logic-text">
             Saídas reconhecidas: <span className="font-mono text-logic-lcd-green">{outputCount}</span> mono
             {' · '}<span className="font-mono text-logic-lcd-green">{Math.floor(outputCount / 2)}</span> {Math.floor(outputCount / 2) === 1 ? 'par' : 'pares'} estéreo
@@ -141,8 +164,23 @@ export default function AudioDeviceDialog({ open, onClose }: Props) {
                   </div>
                   <div className="text-[10px] text-logic-text-muted truncate">
                     {active ? 'Em uso' : 'Clique em Usar para ativar'}
+                    {isPreferred(dev) && <span className="text-amber-300"> · Preferida</span>}
                   </div>
                 </div>
+                <button
+                  className={`w-7 h-6 flex items-center justify-center rounded border transition-colors
+                    ${isPreferred(dev)
+                      ? 'border-amber-400/70 bg-amber-500/15 text-amber-300'
+                      : 'border-logic-border-light bg-logic-bg-elevated text-logic-text-muted hover:text-amber-200 hover:bg-logic-bg-panel-light'}`}
+                  onClick={() => togglePreferred(dev)}
+                  title={isPreferred(dev)
+                    ? 'Saída preferida. Clique para desmarcar.'
+                    : 'Marcar como saída preferida: se ela for desligada, o som passa para o computador; quando for ligada de novo, o som volta sozinho para ela, até no meio da música.'}
+                  aria-label={isPreferred(dev) ? 'Desmarcar saída preferida' : 'Marcar como saída preferida'}
+                  aria-pressed={isPreferred(dev)}
+                >
+                  <Star size={12} fill={isPreferred(dev) ? 'currentColor' : 'none'} />
+                </button>
                 <button
                   className="px-2.5 py-1 text-[11px] rounded border border-logic-border-light bg-logic-bg-elevated text-logic-text hover:bg-logic-bg-panel-light transition-colors disabled:opacity-50"
                   onClick={() => handleTest(dev)}

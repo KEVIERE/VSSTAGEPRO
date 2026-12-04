@@ -263,6 +263,12 @@ async function renderSliceOffline(
         source.playbackRate.value = 1;
 
         const clipGain = ctx.createGain();
+        // Sai sempre em estéreo, como o clip player da reprodução: o clipe mono vira L = R antes do
+        // pan. Com 1 canal, o StereoPanner usava a lei do pan mono (-3 dB em cada lado no centro) e
+        // a exportação de um clipe mono saía 3 dB abaixo do que toca no show.
+        clipGain.channelCount = 2;
+        clipGain.channelCountMode = 'explicit';
+        clipGain.channelInterpretation = 'speakers';
         const trackVolumeGain = track.parentId
           ? (respectMuteSolo ? channelGainFor(track, tracks, track.volume) : faderToGain(track.volume))
           : 1;

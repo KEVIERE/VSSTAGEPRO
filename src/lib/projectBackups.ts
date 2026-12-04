@@ -1,6 +1,7 @@
 import type { SavedManifest } from '@/lib/projectSaver';
 import { buildManifestBase } from '@/lib/projectSaver';
 import { getClipAudio, getClipSource, putClipAudio, registerClipSource } from '@/lib/audioLibrary';
+import { projectExtras } from '@/lib/projectHooks';
 import { useStore } from '@/store';
 import type { ProjectState } from '@/types';
 
@@ -236,6 +237,9 @@ export async function restoreProjectBackup(backup: ProjectBackup): Promise<void>
     return { ...c, waveformPeaks: peaks };
   });
 
+  // partes de fora do estado principal (o Controle de volume guarda os originais e as versões)
+  const putBack = projectExtras().map((x) => x.snapshot?.()).filter((f): f is () => void => !!f);
+
   store.loadProject({ ...backup.manifest, clips: restoredClips });
 
   for (const c of useStore.getState().clips) {
@@ -244,6 +248,7 @@ export async function restoreProjectBackup(backup: ProjectBackup): Promise<void>
     const audio = savedAudio.get(c.id);
     if (audio) putClipAudio(c.id, c.songId, audio);
   }
+  putBack.forEach((f) => f());
 
   store.setProjectName(backup.projectName);
 }

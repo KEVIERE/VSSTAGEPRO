@@ -208,8 +208,9 @@ test('ganho de vários clipes numa ação só: mesmo limite (0 a 4x) e mesmo est
 test('store: as ações em lote usam a mesma conta das ações de um clipe', () => {
   assert.match(storeSrc, /setClipFade: \(clipId, patch\) => set\(\(s\) => \(\{\n\s*clips: s\.clips\.map\(\(c\) => \(c\.id === clipId \? withClipFade\(c, patch\) : c\)\),/);
   assert.match(storeSrc, /setClipsFade: \(clipIds, patch\) => set\(\(s\) => \{\n\s*const ids = new Set\(clipIds\);\n\s*return \{ clips: s\.clips\.map\(\(c\) => \(ids\.has\(c\.id\) \? withClipFade\(c, patch\) : c\)\) \};/);
-  assert.match(storeSrc, /setClipGain: \(clipId, gain\) => set\(\(s\) => \(\{\n\s*clips: s\.clips\.map\(\(c\) => c\.id === clipId \? \{ \.\.\.c, gain: clipGainIn\(gain\) \} : c\),/);
-  assert.match(storeSrc, /setClipsGain: \(clipIds, gain\) => set\(\(s\) => \{\n\s*const ids = new Set\(clipIds\);\n\s*return \{ clips: s\.clips\.map\(\(c\) => ids\.has\(c\.id\) \? \{ \.\.\.c, gain: clipGainIn\(gain\) \} : c\) \};/);
+  // ganho manual: a mesma conta nos dois (withManualGain grava o ganho e apaga o Controle de volume do clipe)
+  assert.match(storeSrc, /setClipGain: \(clipId, gain\) => set\(\(s\) => \(\{\n\s*clips: s\.clips\.map\(\(c\) => c\.id === clipId \? withManualGain\(c, clipGainIn\(gain\)\) : c\),/);
+  assert.match(storeSrc, /setClipsGain: \(clipIds, gain\) => set\(\(s\) => \{\n\s*const ids = new Set\(clipIds\);\n\s*return \{ clips: s\.clips\.map\(\(c\) => ids\.has\(c\.id\) \? withManualGain\(c, clipGainIn\(gain\)\) : c\) \};/);
   // a timeline chama uma ação por movimento, com a lista lida no começo do gesto
   assert.match(panelSrc, /setClipsFade\(targets, patch\);/);
   assert.match(panelSrc, /setClipsGain\(targets, g\);/);

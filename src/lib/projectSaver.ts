@@ -8,6 +8,7 @@ import { keptAssetIndex, packageTrailer, readPackageTail, TRAILER_SIZE, VSC_MAGI
 import { desktopFile, desktopFilePath, desktopProjects, locateDesktopPath, sameFileVersion } from '@/lib/desktopProjectFiles';
 import { extraManifestFields, projectExtras, type ProjectExtraAsset } from '@/lib/projectHooks';
 import { isBlobUrl } from '@/lib/clipBlobUrls';
+import { pruneTrackLevels } from '@/lib/trackLevelCache';
 
 type ProgressFn = (msg: string) => void;
 
@@ -50,6 +51,14 @@ export type SavedManifest = {
   magicRoutingActive?: boolean;
   prevOutputChannels?: Record<string, number> | null;
   songLoudness?: Record<string, import('@/types').SongLoudness>;
+  /**
+   * Controle de volume: medidas (unidade por música) e último alvo. Só vão quando existem. A medida
+   * de cada arquivo inteiro fica neste computador (trackLevelFileCache), fora do projeto.
+   */
+  trackLoudness?: ProjectState['trackLoudness'];
+  trackLevelTargets?: ProjectState['trackLevelTargets'];
+  /** Medida do original das músicas com limitador (o "antes"). */
+  trackLevelOriginals?: ProjectState['trackLevelOriginals'];
   songKeys?: Record<string, { key: string; sig: string }>;
   dawMode?: boolean;
   lyricMaps?: ProjectState['lyricMaps'];
@@ -178,6 +187,9 @@ function manifestFrom(state: ProjectState, clips: AudioClip[]): SavedManifest {
     musicianBook: state.musicianBook ?? null,
     // projeto sem multigrupo sai igual ao de antes, byte a byte
     ...(state.userGroups && state.userGroups.length ? { userGroups: state.userGroups } : {}),
+    // Controle de volume (medidas e último alvo), só de trilhas e músicas que existem e só quando
+    // há alguma coisa: projeto que nunca usou sai igual ao de antes
+    ...pruneTrackLevels(state),
     // pads do Modo Show e outras partes que vivem fora do estado principal
     ...extraManifestFields(),
   };
@@ -213,7 +225,10 @@ function peaksText(peaks: number[]): string {
 }
 
 /** O texto de um clipe no manifest: o mesmo de `{ ...c, waveformPeaks: compactPeaks(...), filePath }`. */
-function clipJson(c: AudioClip, filePath: string | undefined): string {
+function clipJson(clip: AudioClip, filePath: string | undefined): string {
+  // os picos do original guardados na marca do limitador vão compactados como os da onda
+  const lim = clip.volumeLimit;
+  const c = lim && Array.isArray(lim.origPeaks) ? { ...clip, volumeLimit: { ...lim, origPeaks: compactPeaks(lim.origPeaks) } } : clip;
   const peaks = Array.isArray(c.waveformPeaks) ? compactPeaks(c.waveformPeaks) : null;
   const base = peaks ? { ...c, waveformPeaks: MARK as unknown as number[] } : { ...c };
   const text = JSON.stringify(filePath ? { ...base, filePath } : base);
@@ -252,6 +267,8 @@ export function manifestJson(
 // O arquivo original vai como foi importado (um MP3 continua MP3); só o áudio sem arquivo vira WAV.
 function assetExtension(clip: AudioClip): string {
   if (!getClipSource(clip.id)) return 'wav';
+  // com o limitador do Controle de volume o clipe toca uma versão em WAV de 24 bits
+  if (clip.volumeLimit) return 'wav';
   const ext = clip.fileName.match(/\.([a-z0-9]{2,5})$/i)?.[1];
   return ext ? ext.toLowerCase() : 'wav';
 }
@@ -271,7 +288,10 @@ function planAssets(state: ProjectState): Array<{ songId: string; assets: AssetP
     const assets = songClips.map((clip, idx) => {
       const tName = sanitize(trackName.get(clip.trackId) ?? 'Faixa');
       const order = String(idx + 1).padStart(2, '0');
-      return { clip, relPath: `Músicas/${sanitize(song.name)}/${order} - ${tName}.${assetExtension(clip)}` };
+      // a versão do limitador tem nome próprio: numa pasta de projeto, gravar por cima do arquivo
+      // original (que o Controle de volume ainda lê para voltar ao original) apagaria o original
+      const limited = clip.volumeLimit ? ' (limitado)' : '';
+      return { clip, relPath: `Músicas/${sanitize(song.name)}/${order} - ${tName}${limited}.${assetExtension(clip)}` };
     });
     return { songId: song.id, assets };
   });
@@ -281,13 +301,17 @@ function planAssets(state: ProjectState): Array<{ songId: string; assets: AssetP
 async function forEachAsset(
   state: ProjectState,
   onProgress: ProgressFn,
-  write: (asset: AssetPlan, data: Blob | null) => Promise<void>,
+  write: (asset: AssetPlan, data: Blob | null, extra?: ProjectExtraAsset) => Promise<void>,
   signal?: AbortSignal,
+  extrasFirst = false,
 ): Promise<AssetPlan[]> {
   const plan = planAssets(state);
   const extras = extraAssets();
   const extraById = new Map(extras.map((x) => [x.plan.clip.id, x.extra]));
   const all = [...plan.flatMap((p) => p.assets), ...extras.map((x) => x.plan)];
+  // na pasta de projeto os de fora vão primeiro: os originais do Controle de volume são copiados
+  // antes de qualquer áudio das músicas ser regravado (a ordenação mantém a ordem de cada grupo)
+  if (extrasFirst) all.sort((a, b) => Number(!extraById.has(a.clip.id)) - Number(!extraById.has(b.clip.id)));
   const total = Math.max(1, all.length);
   // Conta arquivos (cada faixa de cada música), não músicas: antes a tela dizia "1 de 225" com
   // 14 músicas no projeto, e parecia que o programa via músicas que não existem.
@@ -304,7 +328,9 @@ async function forEachAsset(
       done++;
       const extra = extraById.get(a.clip.id);
       if (extra) {
-        progress.report(`Salvando os sons dos pads: ${done} de ${total} arquivos`);
+        progress.report(extra.id.startsWith('cv')
+          ? `Salvando os originais do Controle de volume: ${done} de ${total} arquivos`
+          : `Salvando os sons dos pads: ${done} de ${total} arquivos`);
       } else {
         const song = songNames.get(a.clip.songId) ?? 'Música';
         const track = trackNames.get(a.clip.trackId) ?? 'Faixa';
@@ -312,7 +338,7 @@ async function forEachAsset(
       }
       const data = await assetData(a, extra);
       checkCancelled(signal);
-      await write(a, data);
+      await write(a, data, extra);
     }
     progress.flush();
   } finally {
@@ -547,7 +573,10 @@ async function isSameFile(dir: FileSystemDirectoryHandle, name: string, src: Blo
 }
 
 async function writeProjectFolder(projDir: FileSystemDirectoryHandle, projName: string, state: ProjectState, onProgress: ProgressFn, signal?: AbortSignal) {
-  const assets = await forEachAsset(state, onProgress, async (a, data) => {
+  // os áudios de fora das músicas (os originais do Controle de volume) vão primeiro e, depois de
+  // salvar, passam a ser lidos dos arquivos da pasta: o arquivo antigo pode ter sido regravado
+  const extraFiles = new Map<string, { dir: FileSystemDirectoryHandle; fileName: string }>();
+  const assets = await forEachAsset(state, onProgress, async (a, data, extra) => {
     if (!data) return;
     const parts = a.relPath.split('/');
     let dir: FileSystemDirectoryHandle = projDir;
@@ -555,10 +584,20 @@ async function writeProjectFolder(projDir: FileSystemDirectoryHandle, projName: 
       dir = await dir.getDirectoryHandle(parts[i], { create: true });
     }
     const fileName = parts[parts.length - 1];
+    if (extra) extraFiles.set(extra.id, { dir, fileName });
     // o áudio que já está nessa pasta não é regravado: mais rápido e não invalida o arquivo em uso
-    if (await isSameFile(dir, fileName, getClipSource(a.clip.id))) return;
+    if (await isSameFile(dir, fileName, extra ? extra.current() : getClipSource(a.clip.id))) return;
     await writeFile(dir, fileName, data, signal);
-  }, signal);
+  }, signal, true);
+  if (extraFiles.size > 0) {
+    const sources = new Map<string, Blob>();
+    for (const [id, f] of extraFiles) {
+      try {
+        sources.set(id, await (await f.dir.getFileHandle(f.fileName)).getFile());
+      } catch { /* fica o de antes */ }
+    }
+    if (sources.size > 0) for (const x of projectExtras()) x.rebind(sources);
+  }
 
   checkCancelled(signal);
   onProgress('Gravando arquivo do projeto...');

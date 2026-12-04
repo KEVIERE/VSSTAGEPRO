@@ -4,6 +4,9 @@
 // prioridade as faixas avançam juntas (nenhuma fica para trás enquanto outra termina).
 // Sem dependências do navegador além de postMessage: os testes rodam direto no Node.
 
+import { openSharedStore, sharedStoreOf, sharedTransportOn, type SharedClipStore } from './sharedClipStore.ts';
+import { fromStartCache } from './startCache.ts';
+
 export interface StreamPort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
@@ -50,6 +53,10 @@ interface Job {
   done: boolean;
   resolve: () => void;
   promise: Promise<void>;
+  /** Trecho do ponto novo depois de um seek: vai sem esperar o teto da música no ar. */
+  urgent?: boolean;
+  /** Memória compartilhada com o reprodutor: escreve direto, sem mensagem e sem teto. */
+  store?: SharedClipStore | null;
 }
 
 export interface StreamHandle {
@@ -58,7 +65,7 @@ export interface StreamHandle {
   readonly finished: boolean;
   cancel(): void;
   /** Passa a enviar primeiro a partir deste ponto e com esta prioridade. */
-  focus(frame: number, priority?: number): void;
+  focus(frame: number, priority?: number, leadS?: number): void;
 }
 
 /**
@@ -162,14 +169,22 @@ export class AudioStreamer {
   // `audioStreamer` do programa liga o teto abaixo)
   private lowBytesPerSec: number;
   private lowReadyAt = 0;
+  // ritmo do resto da música no ar (a janela da largada já foi junto com o 'stream'); sem teto na classe
+  private onAirBytesPerSec: number;
+  private onAirReadyAt = 0;
   private paceWhen: () => boolean = () => true;
   /** Acorda a espera do teto quando chega trabalho novo (ex.: a música no ar). */
   private wake: (() => void) | null = null;
 
-  constructor(yieldToMain: () => Promise<void> = defaultYield, sliceBytes = SLICE_BYTES, options?: { lowBytesPerSec?: number }) {
+  constructor(yieldToMain: () => Promise<void> = defaultYield, sliceBytes = SLICE_BYTES, options?: { lowBytesPerSec?: number; onAirBytesPerSec?: number }) {
     this.yieldToMain = yieldToMain;
     this.sliceBytes = sliceBytes;
     this.lowBytesPerSec = options?.lowBytesPerSec ?? Number.POSITIVE_INFINITY;
+    this.onAirBytesPerSec = options?.onAirBytesPerSec ?? Number.POSITIVE_INFINITY;
+  }
+
+  private onAirCapped(job: Job): boolean {
+    return job.priority <= PRIORITY_ON_AIR && this.paceWhen() && this.onAirBytesPerSec > 0 && Number.isFinite(this.onAirBytesPerSec);
   }
 
   /** Quando o ritmo vale (o motor passa "tem música tocando"); parado, a próxima vai em trechos grandes. */
@@ -221,6 +236,13 @@ export class AudioStreamer {
     const have = mergeRanges(wanted);
 
     const src = audio.channels;
+    // sem bloco (memória no limite): segue por mensagem, como sem a memória compartilhada
+    const store = sharedTransportOn() ? openSharedStore(port, total, !!src[1]) : null;
+    if (store) {
+      for (const [s, e] of have) store.write(s, src[0].subarray(s, e), src[1] ? src[1].subarray(s, e) : undefined);
+      const q = available < total ? [] : planChunks(total, have, from, CHUNK_FRAMES, SLOT_FRAMES);
+      return this.enqueue(port, audio, q, options.priority, store);
+    }
     const pieces: StreamPiece[] = [];
     for (const [s, e] of have) {
       const left = src[0].slice(s, e);
@@ -233,13 +255,14 @@ export class AudioStreamer {
 
   /** O reprodutor já tem os blocos (ex.: começo pronto do disco); só envia o que falta. */
   resume(port: StreamPort, audio: StreamAudio, have: Array<[number, number]>, options: { from: number; priority: number }): StreamHandle {
-    return this.enqueue(port, audio, planChunks(audio.length, have, options.from, CHUNK_FRAMES, SLOT_FRAMES), options.priority);
+    const store = sharedTransportOn() ? sharedStoreOf(port) : null;
+    return this.enqueue(port, audio, planChunks(audio.length, have, options.from, CHUNK_FRAMES, SLOT_FRAMES), options.priority, store);
   }
 
-  private enqueue(port: StreamPort, audio: StreamAudio, queue: Array<[number, number]>, priority: number): StreamHandle {
+  private enqueue(port: StreamPort, audio: StreamAudio, queue: Array<[number, number]>, priority: number, store?: SharedClipStore | null): StreamHandle {
     let resolve!: () => void;
     const promise = new Promise<void>((r) => { resolve = r; });
-    const job: Job = { port, audio, priority, queue, done: false, resolve, promise };
+    const job: Job = { port, audio, priority, queue, done: false, resolve, promise, store };
     if (queue.length === 0) this.finish(job);
     else {
       this.jobs.add(job);
@@ -251,10 +274,11 @@ export class AudioStreamer {
       done: promise,
       get finished() { return job.done; },
       cancel() { finish(job); },
-      focus(frame: number, prio?: number) {
+      focus(frame: number, prio?: number, leadS?: number) {
         if (job.done) return;
         if (typeof prio === 'number') job.priority = prio;
         job.queue = planChunks(audio.length, invert(audio.length, remainingRanges(job.queue)), frame, CHUNK_FRAMES, SLOT_FRAMES);
+        job.urgent = true;
         kick();
       },
     };
@@ -286,7 +310,10 @@ export class AudioStreamer {
   private next(): Job | null {
     let best = Number.POSITIVE_INFINITY;
     for (const j of this.jobs) best = Math.min(best, j.priority);
-    const same = Array.from(this.jobs).filter((j) => j.priority === best);
+    const all = Array.from(this.jobs).filter((j) => j.priority === best);
+    // trecho do ponto novo depois de um seek passa na frente dos demais da mesma prioridade
+    const urgent = all.filter((j) => j.urgent);
+    const same = urgent.length > 0 ? urgent : all;
     if (same.length === 0) return null;
     this.rr = (this.rr + 1) % same.length;
     return same[this.rr];
@@ -302,9 +329,17 @@ export class AudioStreamer {
           if (!job) break;
           // fora do ar com música tocando: pedaços pequenos e teto de bytes por segundo. Parado,
           // nada a proteger: trechos grandes no orçamento da fatia, como a do ar.
-          const low = this.paced(job);
+          // memória compartilhada: a cópia é só na tela, nada pesa na thread de áudio
+          const low = !job.store && this.paced(job);
           if (low && this.rateCapped()) {
             const wait = this.lowReadyAt - nowMs();
+            if (wait > 0) { waitMs = wait; break; }
+          }
+          const urgent = !!job.urgent;
+          job.urgent = false;
+          const onAir = !urgent && !job.store && this.onAirCapped(job);
+          if (onAir) {
+            const wait = this.onAirReadyAt - nowMs();
             if (wait > 0) { waitMs = wait; break; }
           }
           const range = job.queue.shift();
@@ -318,6 +353,12 @@ export class AudioStreamer {
             e = s + LOW_PIECE_FRAMES;
           }
           const ch = job.audio.channels;
+          if (job.store) {
+            job.store.write(s, ch[0].subarray(s, e), ch[1] ? ch[1].subarray(s, e) : undefined);
+            budget -= (e - s) * (ch[1] ? 4 : 2);
+            if (job.queue.length === 0) this.finish(job);
+            continue;
+          }
           const left = ch[0].slice(s, e);
           const right = ch[1] ? ch[1].slice(s, e) : left;
           try {
@@ -332,10 +373,14 @@ export class AudioStreamer {
           if (low && this.rateCapped()) {
             this.lowReadyAt = Math.max(nowMs(), this.lowReadyAt) + (bytes / this.lowBytesPerSec) * 1000;
           }
+          if (onAir) {
+            this.onAirReadyAt = Math.max(nowMs(), this.onAirReadyAt) + (bytes / this.onAirBytesPerSec) * 1000;
+          }
           if (job.queue.length === 0) this.finish(job);
           // devolve a vez depois de cada pedaço fora do ar: as mensagens chegam espaçadas na thread
           // de áudio em vez de em rajada. next() só escolhe fora do ar quando a do ar não tem fila.
-          if (low) break;
+          // A do ar também, com música tocando: 85 clipes de uma vez travavam a thread de áudio no Mac Intel.
+          if (low || onAir) break;
         }
         if (this.jobs.size > 0) {
           if (waitMs > 0) await this.sleep(waitMs);
@@ -393,9 +438,32 @@ interface DiskJob {
   /** Tentativas gastas por trecho (chave: o começo dele). */
   retries: Map<number, number>;
   have: Array<[number, number]>;
+  /** Memória compartilhada com o reprodutor (ver sharedClipStore.ts). */
+  store: SharedClipStore | null;
   /** Trechos que não abriram: ficam para o fim, para não segurar o resto da faixa. */
   bad: number;
   badInRow: number;
+  /**
+   * Hora (performance.now, ms) em que o quadro dueFrame toca. null: sem hora (próxima, selecionada).
+   * Entre as faixas da música no ar, lê primeiro o trecho que vai tocar antes (dueOf).
+   */
+  dueMs: number | null;
+  dueFrame: number;
+}
+
+function dueFrom(leadS: number | undefined): number | null {
+  return typeof leadS === 'number' && Number.isFinite(leadS) ? nowMs() + Math.max(0, leadS) * 1000 : null;
+}
+
+/**
+ * Quando (ms) toca o próximo trecho da fila deste job. Sem hora, ou trecho atrás do ponto de
+ * largada (a volta ao começo do clipe), fica depois de todos os que têm hora.
+ */
+export function dueOf(job: { dueMs: number | null; dueFrame: number; queue: Array<[number, number]>; reader: { sampleRate: number } }): number {
+  const next = job.queue[0];
+  if (job.dueMs === null || !next || next[1] <= job.dueFrame) return Number.POSITIVE_INFINITY;
+  const sr = job.reader.sampleRate > 0 ? job.reader.sampleRate : 48000;
+  return job.dueMs + (Math.max(next[0], job.dueFrame) - job.dueFrame) / sr * 1000;
 }
 
 /** Trecho já lido do disco, a partir de `start` (quadros já com os cortes aplicados). */
@@ -406,13 +474,20 @@ export interface InitialWindow {
 
 /**
  * Os n primeiros quadros de `arr` num bloco que pode ser transferido: o próprio array quando ele
- * é o bloco inteiro (o caso normal, vindo do leitor), senão uma cópia só desse trecho.
- * `same`/`sameOut`: o canal direito que é o mesmo array do esquerdo reaproveita a mesma saída.
+ * é o bloco inteiro (o caso normal, vindo do leitor), senão uma cópia só desse trecho. Começo
+ * guardado (startCache) sempre vai em cópia: transferido, o guardado ficava vazio e ainda contando
+ * no teto. `same`/`sameOut`: o canal direito que é o mesmo array do esquerdo reaproveita a mesma saída.
  */
 function ownedView(arr: Int16Array, n: number, same?: Int16Array, sameOut?: Int16Array): Int16Array {
   if (same && arr === same && sameOut) return sameOut;
-  const whole = arr.byteOffset === 0 && arr.length === n && arr.byteLength === arr.buffer.byteLength && arr.buffer instanceof ArrayBuffer;
+  const whole = arr.byteOffset === 0 && arr.length === n && arr.byteLength === arr.buffer.byteLength && arr.buffer instanceof ArrayBuffer
+    && !fromStartCache(arr);
   return whole ? arr : arr.slice(0, n);
+}
+
+/** Os n primeiros quadros de `arr`, sem copiar (para escrever no bloco compartilhado, que já copia). */
+function headView(arr: Int16Array, n: number): Int16Array {
+  return arr.length === n ? arr : arr.subarray(0, n);
 }
 
 /** Quantas leituras do disco ao mesmo tempo (para todas as faixas juntas). */
@@ -450,7 +525,14 @@ function nowMs(): number {
 
 // Declarado aqui, depois do teto: a música em memória fora do ar copia para a mesma thread de
 // áudio que a lida do disco, então usa o mesmo teto com música tocando.
-export const audioStreamer = new AudioStreamer(defaultYield, SLICE_BYTES, { lowBytesPerSec: LOW_BYTES_PER_SEC });
+/**
+ * Resto da música no ar com ela tocando (a janela da largada, ~5,5 s, já foi na hora). Sem teto, uma
+ * música de 85 clipes despejava centenas de MB de 'append' de uma vez: no Mac Intel a thread de áudio
+ * parava de responder por ~9 s (estalos, "acelera e volta", depois mudo). 32 MB/s passa de 80 faixas
+ * estéreo tocando juntas (192 KB/s cada a 48 kHz), então a entrega segue à frente do cursor.
+ */
+const ON_AIR_BYTES_PER_SEC = 32 * 1024 * 1024;
+export const audioStreamer = new AudioStreamer(defaultYield, SLICE_BYTES, { lowBytesPerSec: LOW_BYTES_PER_SEC, onAirBytesPerSec: ON_AIR_BYTES_PER_SEC });
 
 /**
  * Como os programas de gravação fazem: cada faixa lê do disco os próximos trechos a partir do
@@ -506,11 +588,12 @@ export class DiskStreamer {
    * Vão junto na mensagem 'stream' do jeito que chegaram do leitor (transferidos, sem cópia);
    * o reprodutor monta a tabela de pedaços. Nada do tamanho da música é criado.
    */
-  start(port: StreamPort, reader: RangeReader, options: { from: number; priority: number; initial?: InitialWindow | InitialWindow[]; have?: Array<[number, number]> }): DiskHandle {
+  start(port: StreamPort, reader: RangeReader, options: { from: number; priority: number; initial?: InitialWindow | InitialWindow[]; have?: Array<[number, number]>; leadS?: number }): DiskHandle {
     const total = reader.length;
     const stereo = reader.channelCount > 1;
     const wanted: Array<[number, number]> = [];
-    const pieces: StreamPiece[] = [];
+    // trechos como chegaram (sem cópia); só o envio por mensagem precisa de blocos próprios
+    const heads: Array<{ offset: number; n: number; left: Int16Array; right: Int16Array }> = [];
     const inits = options.initial ? (Array.isArray(options.initial) ? options.initial : [options.initial]) : [];
     for (const init of inits) {
       const c0 = init?.channels[0];
@@ -518,14 +601,25 @@ export class DiskStreamer {
       const s = Math.max(0, Math.min(total, init.start | 0));
       const n = Math.min(c0.length, total - s);
       if (n <= 0) continue;
-      const left = ownedView(c0, n);
-      const right = stereo ? ownedView(init.channels[1] ?? c0, n, c0, left) : left;
-      pieces.push({ offset: s, left, right });
+      heads.push({ offset: s, n, left: c0, right: stereo ? (init.channels[1] ?? c0) : c0 });
       wanted.push([s, s + n]);
     }
     // Continuação (`have`): o reprodutor já tem estes trechos. Sem 'stream', que apagaria tudo.
     const have = mergeRanges(options.have ? [...options.have] : wanted);
-    if (!options.have) port.postMessage({ type: 'stream', total, stereo, pieces }, transferList(pieces));
+    let store: SharedClipStore | null = null;
+    if (sharedTransportOn()) {
+      store = options.have ? sharedStoreOf(port) : openSharedStore(port, total, stereo);
+      // o bloco compartilhado copia: o trecho (inclusive o começo guardado) fica como estava
+      if (!options.have && store) for (const h of heads) store.write(h.offset, headView(h.left, h.n), stereo ? headView(h.right, h.n) : undefined);
+    }
+    if (!options.have && !store) {
+      const pieces: StreamPiece[] = heads.map((h) => {
+        const left = ownedView(h.left, h.n);
+        const right = stereo ? ownedView(h.right, h.n, h.left, left) : left;
+        return { offset: h.offset, left, right };
+      });
+      port.postMessage({ type: 'stream', total, stereo, pieces }, transferList(pieces));
+    }
     const from = Math.max(0, Math.min(total, options.from | 0));
     let resolve!: () => void;
     const done = new Promise<void>((r) => { resolve = r; });
@@ -535,7 +629,8 @@ export class DiskStreamer {
       port, reader, priority: options.priority,
       queue: planChunks(total, have, from, this.chunk, SLOT_FRAMES),
       inFlight: 0, done: false, failed: false, firstPending: have.length === 0, firstResolve, resolve, retries: new Map(),
-      have, bad: 0, badInRow: 0,
+      have, bad: 0, badInRow: 0, store,
+      dueMs: dueFrom(options.leadS ?? (options.priority <= PRIORITY_ON_AIR ? 0 : undefined)), dueFrame: from,
     };
     if (!job.firstPending) firstResolve(true);
     if (job.queue.length === 0) {
@@ -553,7 +648,7 @@ export class DiskStreamer {
       get failed() { return job.failed; },
       delivered: () => mergeRanges(job.have),
       cancel() { finish(false); },
-      focus(frame: number, prio?: number) {
+      focus(frame: number, prio?: number, leadS?: number) {
         if (job.done) return;
         if (typeof prio === 'number') job.priority = prio;
         // reordena o que falta a partir do novo ponto
@@ -563,6 +658,15 @@ export class DiskStreamer {
         const ahead = missing.filter((r) => r[1] > start);
         const behind = missing.filter((r) => r[1] <= start);
         job.queue = [...ahead, ...behind];
+        // hora em que o ponto novo toca: a leitura dele entra na ordem certa entre as faixas no ar
+        if (typeof leadS === 'number') {
+          job.dueMs = dueFrom(leadS);
+          job.dueFrame = start;
+        } else if (typeof prio === 'number' && prio > PRIORITY_ON_AIR) job.dueMs = null;
+        else if (job.dueMs === null && job.priority <= PRIORITY_ON_AIR) {
+          job.dueMs = dueFrom(0);
+          job.dueFrame = start;
+        }
         pump();
       },
     };
@@ -586,6 +690,16 @@ export class DiskStreamer {
     for (const j of this.jobs) if (j.queue.length > 0) best = Math.min(best, j.priority);
     const same = Array.from(this.jobs).filter((j) => j.priority === best && j.queue.length > 0);
     if (same.length === 0) return null;
+    // Primeiro o trecho que toca antes. Antes era rodízio entre TODOS os clipes da música no ar
+    // (até os que só entram minutos depois): a frente lida andava igual em todas as faixas e,
+    // na largada a frio, 15 faixas ficavam sem dado no mesmo instante.
+    let soon: DiskJob | null = null;
+    let soonAt = Number.POSITIVE_INFINITY;
+    for (const j of same) {
+      const t = dueOf(j);
+      if (t < soonAt) { soonAt = t; soon = j; }
+    }
+    if (soon) return soon;
     this.rr = (this.rr + 1) % same.length;
     return same[this.rr];
   }
@@ -653,6 +767,12 @@ export class DiskStreamer {
     const left = channels[0];
     const right = channels[1] ?? left;
     const n = left.length;
+    if (job.store) {
+      job.store.write(s, left, right === left ? undefined : right);
+      job.have.push([s, s + n]);
+      if (job.firstPending) { job.firstPending = false; job.firstResolve(true); }
+      return;
+    }
     // Fora do ar com música tocando: a leitura vai em pedaços pequenos, um por vez, para a cópia
     // de cada 'append' na thread de áudio não tomar o tempo de um bloco da música no ar. Se ela
     // virar a música no ar no meio (focus), o resto sai de uma vez, como antes.

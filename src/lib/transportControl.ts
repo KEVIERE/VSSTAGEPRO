@@ -44,13 +44,9 @@ function refreshNextSong(songId: string) {
 export async function startPlayback() {
   const st = useStore.getState();
   if (st.transport.isPlaying) return;
-  if (audioEngine.isStarting()) {
-    // Se o motor estava terminando uma ação anterior, espera até 200ms em vez de descartar o clique do Play
-    for (let i = 0; i < 5 && audioEngine.isStarting(); i++) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    if (useStore.getState().transport.isPlaying) return;
-  }
+  // Largada anterior ainda terminando (Stop e Play seguidos): não espera por ela. O Stop já a
+  // cancelou, e o Play novo passa na frente dela no motor (startRequest). Antes esta espera
+  // somava até 200 ms entre o clique e o som.
   const songId = st.selectedSongId ?? st.playlist[0]?.songId ?? null;
   if (!songId) return;
   const song = st.songs.find((sg) => sg.id === songId);
@@ -123,3 +119,4 @@ export function seekToPosition(songId: string, position: number) {
   }
   st.setCurrentTime(position);
 }
+

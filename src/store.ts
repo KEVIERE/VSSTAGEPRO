@@ -8,6 +8,7 @@ import type {
   ProjectState, Track, AudioClip, Song, Block, PlaylistEntry,
   PlayFlow, RoutingTarget, ImportProgress, ExportConfig, SongRegion, MedleyPart, FadeCurve, SongTempoSegment,
   MaestroNarration, MusicianAccount, MusicianBook, UserGroup, UserGroupId,
+  TrackLevelEntry, TrackLevelTarget,
 } from '@/types';
 import { projectExtras } from '@/lib/projectHooks';
 import { clearAudioLibrary, clipPlayLength, getClipAudio, getClipPlayAudio, getClipSource, openClipAudio, putClipAudio, registerClipSource } from '@/lib/audioLibrary';
@@ -22,6 +23,7 @@ import { shiftSong } from '@/lib/clickEdit';
 import { MAESTRO_IA_TRACK_ID, pruneNarrationLinks, sortedNarrations } from '@/lib/narrations';
 import { FIXED_ROUTABLE_TRACKS, isUserGroupId, makeUserGroupTrack, newUserGroupId, normalizeUserGroups, normalizeWords, routableTrackIds, setActiveUserGroups, withTopOrder } from '@/lib/userGroups';
 import { routeByName as routeByNameWith, routeByFixedName } from '@/lib/nameRouter';
+import { applyVolumeFactors, applyVolumeTargetChanges, clearVolumeUnitsInClips, patchClip, withManualGain, type VolumeTargetChange } from '@/lib/volumeMatch';
 
 export interface InstantPrep {
   done: number;
@@ -196,6 +198,9 @@ const INITIAL_STATE: ProjectState & ProjectStateExt = {
   levelMatchDb: TARGET_DB_DEFAULT,
   levelMatchLufs: TARGET_LUFS_DEFAULT,
   songLoudness: {},
+  trackLoudness: {},
+  trackLevelTargets: {},
+  trackLevelOriginals: {},
   songKeys: {},
   dawMode: true,
   audioInterface: 'default',
@@ -367,6 +372,26 @@ interface StoreActions {
   normalizeClip: (clipId: string, targetDb: number) => void;
   /** Normaliza a faixa inteira: todos os clipes dela, em todas as músicas. */
   normalizeTrack: (trackId: string, targetDb: number) => void;
+  /**
+   * Controle de volume: multiplica o fator da unidade em cada clipe (relativo ao som de agora; o
+   * original e o fator de cada unidade ficam em volumeBase e volumeUnits) e lembra o alvo da
+   * unidade, numa mudança só (um passo no Desfazer).
+   */
+  applyVolumeMatch: (unitId: string, entries: Array<{ clipId: string; factor: number }>, memo?: { target: TrackLevelTarget }) => void;
+  /**
+   * Controle de volume: tira o ajuste destas unidades dos clipes (null: de todas, e o clipe volta
+   * exatamente ao ganho original).
+   */
+  clearVolumeMatch: (clipIds: string[], unitIds: string[] | null) => void;
+  /** Medida de uma unidade numa música (null apaga). Não entra no Desfazer; conta no "não salvo". */
+  setTrackLoudness: (unitId: string, songId: string, entry: TrackLevelEntry | null) => void;
+  /**
+   * Controle de volume com limitador: o fator absoluto da unidade, a versão do áudio (volumeLimit) e
+   * a onda de cada clipe, mais o alvo lembrado, numa mudança só (um passo no Desfazer).
+   */
+  commitVolumeTarget: (unitId: string, changes: VolumeTargetChange[], memo?: { target: TrackLevelTarget }) => void;
+  /** Medida do original (antes do limitador) de uma unidade numa música (null apaga). Fora do Desfazer. */
+  setTrackLevelOriginal: (unitId: string, songId: string, entry: TrackLevelEntry | null) => void;
   addSong: (song: Song) => void;
   updateSong: (songId: string, updates: Partial<Song>) => void;
   removeSong: (songId: string) => void;
@@ -685,11 +710,24 @@ export function historyEqual(a: HistoryState, b: HistoryState): boolean {
 }
 
 // Aviso de "alteração não salva": compara o projeto com o do último salvamento. Vale o que entra
-// no Desfazer, mais os mapas de letra (o produtor pode mandá-los pela rede).
-export type ProjectSnapshot = { history: HistoryState; lyricMaps: ProjectState['lyricMaps']; lyricStyle?: ProjectState['lyricStyle']; musicianBook: ProjectState['musicianBook'] };
+// no Desfazer, mais os mapas de letra (o produtor pode mandá-los pela rede) e as medidas do
+// Controle de volume (a pessoa abriu a janela e esperou medir: sair sem salvar perde esse tempo).
+export type ProjectSnapshot = {
+  history: HistoryState;
+  lyricMaps: ProjectState['lyricMaps'];
+  lyricStyle?: ProjectState['lyricStyle'];
+  musicianBook: ProjectState['musicianBook'];
+  trackLoudness?: ProjectState['trackLoudness'] | null;
+  trackLevelTargets?: ProjectState['trackLevelTargets'] | null;
+  trackLevelOriginals?: ProjectState['trackLevelOriginals'] | null;
+};
 
 export function projectSnapshot(state: Store): ProjectSnapshot {
-  return { history: partializeHistory(state), lyricMaps: state.lyricMaps, lyricStyle: state.lyricStyle ?? null, musicianBook: state.musicianBook };
+  return {
+    history: partializeHistory(state), lyricMaps: state.lyricMaps, lyricStyle: state.lyricStyle ?? null, musicianBook: state.musicianBook,
+    trackLoudness: state.trackLoudness ?? null, trackLevelTargets: state.trackLevelTargets ?? null,
+    trackLevelOriginals: state.trackLevelOriginals ?? null,
+  };
 }
 
 // Medidor e pico de clip mudam sozinhos tocando; uma faixa de projeto antigo pode nem ter esses campos.
@@ -716,6 +754,10 @@ export function hasUnsavedChanges(state: Store): boolean {
   if (state.lyricMaps !== saved.lyricMaps) return true;
   if ((state.lyricStyle ?? null) !== (saved.lyricStyle ?? null)) return true;
   if (state.musicianBook !== saved.musicianBook) return true;
+  // snapshot antigo (sem as medidas): não acusa nada até o próximo salvamento
+  if ('trackLoudness' in saved && (state.trackLoudness ?? null) !== (saved.trackLoudness ?? null)) return true;
+  if ('trackLevelTargets' in saved && (state.trackLevelTargets ?? null) !== (saved.trackLevelTargets ?? null)) return true;
+  if ('trackLevelOriginals' in saved && (state.trackLevelOriginals ?? null) !== (saved.trackLevelOriginals ?? null)) return true;
   const now = partializeHistory(state);
   for (const key of Object.keys(now) as Array<keyof HistoryState>) {
     if (key === 'tracks' ? !sameSavedTracks(now.tracks, saved.history.tracks) : now[key] !== saved.history[key]) return true;
@@ -1075,7 +1117,7 @@ export const useStore = create<Store>()(
         const clips = s.clips.map((c) => {
           const patch = map.get(c.id);
           if (!patch) return c;
-          return { ...c, ...patch };
+          return patchClip(c, patch);
         });
         const touched = new Set(clips.filter((c) => map.has(c.id)).map((c) => c.songId));
         const ends = new Map<string, number>();
@@ -1674,9 +1716,11 @@ export const useStore = create<Store>()(
             safe = { ...updates, trackId: placed.trackId };
           }
         }
+        // ganho novo sem as marcas do Controle de volume (o Masterizar com IA volta o ganho a 1):
+        // ajuste manual, as marcas saem e o ganho novo passa a ser o original
         const grouped = safe.trackId === 'track-guia'
-          ? groupGuides(tracks, s.clips.map((c) => c.id === clipId ? { ...c, ...safe } : c))
-          : { tracks, clips: s.clips.map((c) => c.id === clipId ? { ...c, ...safe } : c) };
+          ? groupGuides(tracks, s.clips.map((c) => c.id === clipId ? patchClip(c, safe) : c))
+          : { tracks, clips: s.clips.map((c) => c.id === clipId ? patchClip(c, safe) : c) };
         const songs = safe.trackId ? pruneNarrationLinks(s.songs, s.clips, grouped.clips) : s.songs;
         return {
           ...(grouped.tracks !== s.tracks ? { tracks: grouped.tracks } : {}),
@@ -1869,14 +1913,16 @@ export const useStore = create<Store>()(
 
       // Ajustes do modo DAW: sempre valem na reprodução e na exportação, independente
       // do DAW estar ligado — ele só decide se os controles aparecem na tela.
+      // Ganho manual: o valor novo passa a ser o original e o Controle de volume deixa de valer no
+      // clipe (withManualGain apaga volumeBase e volumeUnits).
       setClipGain: (clipId, gain) => set((s) => ({
-        clips: s.clips.map((c) => c.id === clipId ? { ...c, gain: clipGainIn(gain) } : c),
+        clips: s.clips.map((c) => c.id === clipId ? withManualGain(c, clipGainIn(gain)) : c),
       })),
       // Vários clipes de uma vez: o mesmo estado final de um setClipGain por clipe, numa mudança só
       // (o som, o Desfazer e quem assina os clipes veem uma mudança por movimento, não uma por clipe).
       setClipsGain: (clipIds, gain) => set((s) => {
         const ids = new Set(clipIds);
-        return { clips: s.clips.map((c) => ids.has(c.id) ? { ...c, gain: clipGainIn(gain) } : c) };
+        return { clips: s.clips.map((c) => ids.has(c.id) ? withManualGain(c, clipGainIn(gain)) : c) };
       }),
       toggleClipMute: (clipId) => set((s) => ({
         clips: s.clips.map((c) => c.id === clipId ? { ...c, mute: !c.mute } : c),
@@ -1920,7 +1966,7 @@ export const useStore = create<Store>()(
             const wanted = dbToGain(targetDb) / peak;
             const MAX_GAIN = dbToGain(24);
             const gain = Math.min(MAX_GAIN, wanted);
-            set((s) => ({ clips: s.clips.map((c) => c.id === clipId ? { ...c, gain } : c) }));
+            set((s) => ({ clips: s.clips.map((c) => c.id === clipId ? withManualGain(c, gain) : c) }));
             const db = gainToDb(gain);
             notice('done', wanted > MAX_GAIN
               ? `"${clip.name}": ganho de +24 dB (máximo); o pico ficou em ${gainToDb(peak * gain).toFixed(1)} dBTP.`
@@ -1983,7 +2029,7 @@ export const useStore = create<Store>()(
               const peak = truePeak(audio.channels);
               if (peak <= 0) { silent++; continue; }
               const gain = Math.min(MAX_GAIN, dbToGain(targetDb) / peak);
-              set((s) => ({ clips: s.clips.map((c) => c.id === clipId ? { ...c, gain } : c) }));
+              set((s) => ({ clips: s.clips.map((c) => c.id === clipId ? withManualGain(c, gain) : c) }));
               done++;
             } catch {
               failed.push(clip.name);
@@ -1995,6 +2041,44 @@ export const useStore = create<Store>()(
           notice(done > 0 ? 'done' : 'error', `${parts.join('; ')}.`);
         })();
       },
+
+      // Controle de volume da trilha: o mesmo fator em todos os clipes da unidade em cada música,
+      // guardado dentro do ganho do clipe (volumeBase e volumeUnits dizem o original e quanto veio
+      // de cada unidade; o motor e a exportação só leem `gain`, antes da rota para a saída). Os
+      // clipes e o alvo lembrado mudam num `set` só: um passo no Desfazer (o alvo lembrado não entra
+      // no Desfazer).
+      applyVolumeMatch: (unitId, entries, memo) => set((s) => {
+        const clips = applyVolumeFactors(s.clips, unitId, entries);
+        const targets = memo ? { ...(s.trackLevelTargets ?? {}), [unitId]: memo.target } : null;
+        if (clips === s.clips && !targets) return s;
+        return { ...(clips !== s.clips ? { clips } : {}), ...(targets ? { trackLevelTargets: targets } : {}) };
+      }),
+      clearVolumeMatch: (clipIds, unitIds) => set((s) => {
+        const clips = clearVolumeUnitsInClips(s.clips, clipIds, unitIds);
+        return clips === s.clips ? s : { clips };
+      }),
+      setTrackLoudness: (unitId, songId, entry) => set((s) => {
+        const all = s.trackLoudness ?? {};
+        const bySong = { ...(all[unitId] ?? {}) };
+        if (entry) bySong[songId] = entry;
+        else if (songId in bySong) delete bySong[songId];
+        else return s;
+        return { trackLoudness: { ...all, [unitId]: bySong } };
+      }),
+      commitVolumeTarget: (unitId, changes, memo) => set((s) => {
+        const clips = applyVolumeTargetChanges(s.clips, unitId, changes);
+        const targets = memo ? { ...(s.trackLevelTargets ?? {}), [unitId]: memo.target } : null;
+        if (clips === s.clips && !targets) return s;
+        return { ...(clips !== s.clips ? { clips } : {}), ...(targets ? { trackLevelTargets: targets } : {}) };
+      }),
+      setTrackLevelOriginal: (unitId, songId, entry) => set((s) => {
+        const all = s.trackLevelOriginals ?? {};
+        const bySong = { ...(all[unitId] ?? {}) };
+        if (entry) bySong[songId] = entry;
+        else if (songId in bySong) delete bySong[songId];
+        else return s;
+        return { trackLevelOriginals: { ...all, [unitId]: bySong } };
+      }),
 
       addSong: (song) => set((s) => ({ songs: [...s.songs, song] })),
       updateSong: (songId, updates) => set((s) => ({ songs: s.songs.map((sg) => sg.id === songId ? { ...sg, ...updates } : sg) })),
@@ -2177,10 +2261,14 @@ export const useStore = create<Store>()(
         const n = s.songs.find((sg) => sg.id === songId)?.narrations?.find((x) => x.id === narrationId);
         if (!n) return s;
         // troca o áudio antigo pelo novo e marca a fala como pronta, num passo só do desfazer.
-        // Volume, mudo e fades que a pessoa ajustou no áudio antigo passam para o novo.
+        // Volume, mudo e fades que a pessoa ajustou no áudio antigo passam para o novo (o ganho do
+        // Controle de volume também, com as marcas do original e de cada unidade).
         const old = n.clipId ? s.clips.find((c) => c.id === n.clipId) : undefined;
         const kept = old
-          ? { gain: old.gain, mute: old.mute, fadeIn: old.fadeIn, fadeOut: old.fadeOut, fadeCurveIn: old.fadeCurveIn, fadeCurveOut: old.fadeCurveOut }
+          ? {
+            gain: old.gain, mute: old.mute, fadeIn: old.fadeIn, fadeOut: old.fadeOut, fadeCurveIn: old.fadeCurveIn, fadeCurveOut: old.fadeCurveOut,
+            volumeBase: old.volumeBase, volumeUnits: old.volumeUnits,
+          }
           : {};
         return {
           clips: [...s.clips.filter((c) => c.id !== n.clipId), { ...clip, ...Object.fromEntries(Object.entries(kept).filter(([, v]) => v !== undefined)) }],

@@ -8,7 +8,19 @@
 // 'largada-atrasada': a ordem de largada chegou depois da hora (duracaoMs = atraso); o reprodutor
 // entrou adiantado por esse tanto, no tempo das outras faixas.
 // 'som-travado': o relógio do som parou com a música tocando e o serviço de som foi reiniciado.
-export type AudioDiagTipo = 'underrun' | 'recovered' | 'longtask' | 'largada' | 'largada-atrasada' | 'som-travado' | 'som-mudo';
+// 'pong-atrasado': os reprodutores responderam ao vigia fora do prazo; a rodada não foi julgada (sem religar).
+// 'largada-armada': quanto a troca esperou todas as pistas confirmarem (duracaoMs) e quantas
+// confirmaram (faixa = "85/87"), no reprodutor por faixa.
+// 'pista-sem-largada': pista que não ficou pronta até o teto; as outras largaram e ela entra alinhada.
+// 'pista-parada': pista que devia estar tocando 2 s depois da largada e não andou; recebeu busca nova.
+// 'largada-vazia': o Play não achou nenhuma faixa com áudio (faixa = "0/N"); a música não vai ao ar muda.
+// 'som': do clique/tecla do dono até o som sair na caixa (duracaoMs), contando a saída da placa;
+// faixa = "troca" (Play/troca de música) ou "busca" (cursor no meio da música).
+// 'largada-lenta': a largada decidida na thread de áudio bateu no prazo (LAUNCH_CAP_MS) sem todas as
+// pistas confirmarem; faixa = "confirmadas/esperadas". As que faltaram entram alinhadas depois.
+export type AudioDiagTipo = 'underrun' | 'recovered' | 'longtask' | 'largada' | 'largada-atrasada' | 'som-travado' | 'som-mudo' | 'pong-atrasado'
+  | 'largada-armada' | 'pista-sem-largada' | 'pista-parada' | 'largada-adiada' | 'busca-armada' | 'largada-vazia' | 'som'
+  | 'largada-lenta';
 
 export interface AudioDiagEvento {
   /** performance.now() do momento do evento. */
@@ -105,6 +117,25 @@ export function copiarDiag(): string {
   return texto;
 }
 
+// Último clique ou tecla do dono (performance.now() do evento; -1: nenhum ainda). O motor mede
+// daqui até o som sair na caixa ('som').
+let ultimoToqueMs = -1;
+let toqueMedido = -1;
+
+export function marcarToque(t: number): void {
+  ultimoToqueMs = t;
+}
+
+/**
+ * Clique/tecla que ainda não teve o som medido e foi há menos de `janelaMs` (null: nenhum).
+ * Devolve uma vez por toque: a mesma troca recomeçada não conta duas vezes.
+ */
+export function tomarToque(agoraMs: number, janelaMs = 3000): number | null {
+  if (ultimoToqueMs < 0 || ultimoToqueMs === toqueMedido || agoraMs - ultimoToqueMs > janelaMs) return null;
+  toqueMedido = ultimoToqueMs;
+  return ultimoToqueMs;
+}
+
 let iniciado = false;
 
 /**
@@ -123,6 +154,13 @@ export function iniciarAudioDiag(): void {
       obs.observe({ type: 'longtask', buffered: false });
     }
   } catch { /* tipo não suportado: segue sem as travadas da tela */ }
+  try {
+    const w = g.window as { addEventListener?: (tipo: string, fn: (e: { timeStamp: number }) => void, op: unknown) => void } | undefined;
+    // na captura, antes de qualquer tela tratar o evento: a hora é a do toque, não a do fim do tratamento
+    const marca = (e: { timeStamp: number }) => marcarToque(e.timeStamp);
+    w?.addEventListener?.('pointerdown', marca, { capture: true, passive: true });
+    w?.addEventListener?.('keydown', marca, { capture: true, passive: true });
+  } catch { /* ignore */ }
   try {
     if (g.window) {
       (g.window as Record<string, unknown>).__vsAudioDiag = {

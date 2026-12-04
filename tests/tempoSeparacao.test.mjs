@@ -84,12 +84,12 @@ test('cancelar sai à força se o motor não sair por bem, e nunca deixa a janel
 });
 
 test('tocando sem som: faixa que não responde ou não roda religa o motor; mesa calada ou música em silêncio não', async () => {
-  const { PlayerCheck, BAD_ROUNDS, QUIET_ROUNDS } = await import('../src/lib/playerCheck.ts');
+  const { PlayerCheck, BAD_ROUNDS, DEAD_ROUNDS, QUIET_ROUNDS } = await import('../src/lib/playerCheck.ts');
   const ok = { asked: 4, answered: 4, running: 4, playersPeak: 0.2, silenceExplained: false };
   const run = (r, n) => { const c = new PlayerCheck(); let v = 'ok'; for (let i = 0; i < n; i++) v = c.judge(r); return v; };
   assert.equal(run(ok, 20), 'ok');
-  assert.equal(run({ ...ok, answered: 0, running: 0, playersPeak: 0 }, BAD_ROUNDS), 'players-dead');
-  assert.equal(run({ ...ok, answered: 0, running: 0 }, BAD_ROUNDS - 1), 'ok', 'uma rodada só não basta');
+  assert.equal(run({ ...ok, answered: 0, running: 0, playersPeak: 0 }, DEAD_ROUNDS), 'players-dead');
+  assert.equal(run({ ...ok, answered: 0, running: 0 }, DEAD_ROUNDS - 1), 'ok', 'resposta atrasada por poucos segundos não religa o motor');
   assert.equal(run({ ...ok, running: 0, playersPeak: 0 }, BAD_ROUNDS), 'players-stalled');
   assert.equal(run({ ...ok, playersPeak: 0, silenceExplained: true }, 20), 'ok', 'faixas mudas é escolha da pessoa');
   assert.equal(run({ ...ok, playersPeak: 0 }, QUIET_ROUNDS), 'quiet', 'música em silêncio: só avisa');

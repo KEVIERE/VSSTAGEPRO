@@ -57,6 +57,7 @@ import { esChannelOrder, esTrackColor, shade } from '@/components/EstudioPieces'
 import { OfTrackLabel, ofTrackColor } from '@/components/OficinaPieces';
 import { AnEdgeMeter, AnVolumeKnob } from '@/components/AnalogPieces';
 import { shortcutLabel, useCommand, useShortcutLabel } from '@/lib/shortcuts/runtime';
+import MetronomeIcon from '@/components/MetronomeIcon';
 
 /**
  * A coluna dos nomes das faixas e a régua de cima seguem a rolagem da timeline pelo próprio
@@ -306,7 +307,7 @@ function TrackHeightHandle({ trackId, edge }: { trackId: string; edge: 'top' | '
  * alinhado). Tem o mudo das falas e o botão de criar uma fala no beat do cursor.
  */
 // memo: com as funções estáveis do painel, só redesenha pelo que ele mesmo lê
-const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd }: { songId: string; onAdd: () => void }) {
+const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd, onCount }: { songId: string; onAdd: () => void; onCount: () => void }) {
   const count = useStore((s) => s.songs.find((sg) => sg.id === songId)?.narrations?.length ?? 0);
   const iaTrack = useStore((s) => s.tracks.find((t) => t.id === MAESTRO_IA_TRACK_ID));
   const toggleMute = useStore((s) => s.toggleMute);
@@ -340,6 +341,15 @@ const MaestroIaHeader = memo(function MaestroIaHeader({ songId, onAdd }: { songI
         aria-label="Nova fala ou contagem no beat do cursor"
       >
         <Plus size={11} />
+      </button>
+      {/* Atalho da contagem: o mesmo "Contagem no click" de dentro do +, direto no cursor */}
+      <button
+        className="h-5 w-5 rounded border border-sky-400/50 text-sky-200 hover:bg-sky-500/20 shrink-0 flex items-center justify-center"
+        onClick={(e) => { e.stopPropagation(); onCount(); }}
+        title="Contagem no click: 1, 2, 3, 4... a partir do beat do cursor"
+        aria-label="Contagem no click a partir do cursor"
+      >
+        <MetronomeIcon size={11} />
       </button>
       <button
         className="h-5 w-5 rounded border border-sky-400/50 text-sky-200 hover:bg-sky-500/20 shrink-0 flex items-center justify-center disabled:opacity-40 disabled:hover:bg-transparent"
@@ -3571,7 +3581,7 @@ function TimelinePanel() {
                   return (
                     <div key={track.id} data-top-row={track.id}>
                       <TrackRow track={track} depth={0} onContextMenu={handleOpenTrackMenu} onReorderStart={startTopReorder} dragging={dragging} />
-                      <MaestroIaHeader songId={song.id} onAdd={addSpeechOrCount} />
+                      <MaestroIaHeader songId={song.id} onAdd={addSpeechOrCount} onCount={openCountAtCursor} />
                     </div>
                   );
                 }

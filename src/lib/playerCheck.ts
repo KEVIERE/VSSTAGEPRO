@@ -24,6 +24,8 @@ export type CheckVerdict = 'ok' | 'players-dead' | 'players-stalled' | 'quiet';
 
 /** Rodadas seguidas com o mesmo defeito antes de agir (uma rodada a cada 2 s). */
 export const BAD_ROUNDS = 2;
+/** Nenhum reprodutor respondeu: religar corta o som, então só depois de ~8 s seguidos (Mac Intel atrasa o pong). */
+export const DEAD_ROUNDS = 4;
 /** Rodadas de silêncio total, sem explicação, antes de mandar o diagnóstico. */
 // 30 s: trecho em silêncio de propósito (intro, pausa) costuma ser mais curto
 export const QUIET_ROUNDS = 15;
@@ -42,7 +44,7 @@ export class PlayerCheck {
     // respondem, mas o som não os executa: nada deles chega à placa
     this.stalled = r.answered > 0 && r.running === 0 ? this.stalled + 1 : 0;
     this.quiet = r.answered > 0 && r.running > 0 && (r.sounding ?? r.answered) > 0 && r.playersPeak === 0 && !r.silenceExplained ? this.quiet + 1 : 0;
-    if (this.dead >= BAD_ROUNDS) { this.reset(); return 'players-dead'; }
+    if (this.dead >= DEAD_ROUNDS) { this.reset(); return 'players-dead'; }
     if (this.stalled >= BAD_ROUNDS) { this.reset(); return 'players-stalled'; }
     if (this.quiet === QUIET_ROUNDS) return 'quiet';
     return 'ok';

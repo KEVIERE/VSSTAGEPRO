@@ -25,6 +25,8 @@ import { canDeleteTrack, newTrackPlace } from '@/lib/customTracks';
 import { audioEngine } from '@/lib/audioEngine';
 import { isUserGroupId } from '@/lib/userGroups';
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
+import { openVolumeControl } from '@/lib/volumeControlDialog';
+import { collectFolderIds, folderOf } from '@/lib/trackLevelCore';
 
 const DAW_COLORS = [
   '#30d158', // Verde
@@ -93,17 +95,17 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
   // A pasta normaliza os clipes das subfaixas de dentro; a faixa normaliza os próprios.
   const clipCount = useStore((s) => {
     if (!s.tracks.some((t) => t.id === track.id)) return 0;
-    const ids = new Set<string>([track.id]);
-    const collect = (id: string) => {
-      const t = s.tracks.find((x) => x.id === id);
-      for (const childId of t?.children ?? []) {
-        if (ids.has(childId)) continue;
-        ids.add(childId);
-        collect(childId);
-      }
-    };
-    collect(track.id);
+    const ids = collectFolderIds(s.tracks, track.id);
     return s.clips.filter((c) => ids.has(c.trackId)).length;
+  });
+  // Controle de volume: abre na pasta (a filha entra pela própria pasta, com a opção "só esta").
+  // Quantas músicas têm áudio na pasta.
+  const levelSongCount = useStore((s) => {
+    if (!s.tracks.some((t) => t.id === track.id)) return 0;
+    const ids = collectFolderIds(s.tracks, folderOf(s.tracks, track.id));
+    const songIds = new Set<string>();
+    for (const c of s.clips) if (ids.has(c.trackId)) songIds.add(c.songId);
+    return songIds.size;
   });
 
   const [renaming, setRenaming] = useState(false);
@@ -490,7 +492,24 @@ export default function TrackContextMenu({ track, x, y, onClose }: TrackContextM
 
       <div className="h-px bg-white/10 my-1" />
 
-      {/* 5. NORMALIZAR A FAIXA INTEIRA (todos os clipes dela, em todas as músicas) */}
+      {/* 5. CONTROLE DE VOLUME: esta trilha no mesmo volume em todas as músicas */}
+      {!isTc && (
+        <button
+          type="button"
+          disabled={levelSongCount === 0}
+          onClick={() => { const id = track.id; onClose(); openVolumeControl({ trackId: id }); }}
+          title={levelSongCount === 0 ? 'Esta trilha não tem áudio' : 'Mede o volume desta trilha em todas as músicas e iguala no alvo escolhido'}
+          className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 transition ${levelSongCount === 0 ? 'opacity-30 cursor-not-allowed' : 'text-white/90 hover:text-white hover:bg-white/10'}`}
+        >
+          <span className="flex items-center gap-2">
+            <SlidersHorizontal size={13} className="text-logic-lcd-amber" />
+            <span>Controle de volume...</span>
+          </span>
+          <span className="text-[9px] font-mono text-logic-text-muted shrink-0">{levelSongCount} música{levelSongCount === 1 ? '' : 's'}</span>
+        </button>
+      )}
+
+      {/* 6. NORMALIZAR A FAIXA INTEIRA (todos os clipes dela, em todas as músicas) */}
       {!isTc && (
         normalizeTrackOpen ? (
           <form

@@ -47,7 +47,10 @@ test('medidor de LED muda só o transform, sem redesenhar pelo React', () => {
   assert.doesNotMatch(src, /useMeterLevel/);
   assert.match(src, /subscribeMeters\(apply\)/);
   assert.match(src, /el\.style\.transform = horizontal \? `scaleX\(\$\{cover\}\)` : `scaleY\(\$\{cover\}\)`/);
-  assert.match(src, /will-change-transform/);
+  // Sem camada própria (04/12, medido com a música tocando, 51 máscaras na tela): com will-change
+  // eram 180 camadas, Layerize 507 ms por segundo e a thread da tela 70% ocupada; sem ele, 57
+  // camadas, Layerize 140 ms por segundo e 30 a 37% ocupada.
+  assert.doesNotMatch(src, /will-change-transform/);
 });
 
 // sameTrackLayout de verdade, tirado do TimelinePanel.tsx (TSX não importa direto no node)

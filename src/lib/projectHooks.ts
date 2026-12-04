@@ -24,6 +24,11 @@ export interface ProjectExtras {
   loaded: (manifest: Record<string, unknown>, sources: Map<string, Blob>) => void;
   /** Depois de salvar, os áudios passam a ser os pedaços do arquivo novo. */
   rebind: (sources: Map<string, Blob>) => void;
+  /**
+   * Antes de restaurar um backup (que limpa a biblioteca de áudio e devolve a cada clipe o áudio
+   * que ele já tinha): guarda o que precisa voltar e devolve quem põe de volta, chamado depois.
+   */
+  snapshot?: () => () => void;
 }
 
 const extras: ProjectExtras[] = [];
