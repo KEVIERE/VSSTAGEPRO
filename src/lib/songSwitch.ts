@@ -99,6 +99,42 @@ export function armDelayFor(clipStartTime: number, startOffset: number, alpha: n
 }
 
 /**
+ * Busca com a música tocando: a largada espera só as pistas que soam no ponto novo, ou que entram
+ * em até este tanto (s) depois dele (essas não teriam tempo de receber o áudio sozinhas).
+ */
+export const SEEK_HOLD_AHEAD_S = 0.1;
+
+/**
+ * A pista segura a largada da busca? Só a que toca no ponto novo (o ponto cai dentro do clipe) ou
+ * entra em até SEEK_HOLD_AHEAD_S. As outras armam no mesmo lote, sem segurar: a que entra depois
+ * recebe a hora na mesma largada e tem até a entrada dela para o áudio chegar (pré-aquece depois da
+ * largada); a que já acabou nem pré-aquece. Antes a busca esperava todas as pistas da música, e com
+ * BPM ou tom mudado ficava muda até a última (inclusive as que nem soavam ali) pré-aquecer.
+ * offsetSamples/bufferLength: ponto da pista no áudio do clipe e o tamanho dele (quadros).
+ */
+export function holdsSeekLaunch(offsetSamples: number, bufferLength: number, armDelay: number): boolean {
+  return offsetSamples < bufferLength && armDelay <= SEEK_HOLD_AHEAD_S;
+}
+
+/**
+ * Busca com a música tocando: pista que entra até este tanto (s) depois do ponto novo segura a
+ * largada só até o áudio da entrada dela estar na pista (o mesmo ARM_FAR_S do processador).
+ */
+export const SEEK_HOLD_ENTRY_S = 2;
+
+/**
+ * A pista entra logo depois do ponto novo (mais que SEEK_HOLD_AHEAD_S, até SEEK_HOLD_ENTRY_S)? Ela
+ * vai com hold e prime: false: confirma assim que o áudio de onde ela começa a ler estiver nela, sem
+ * pré-aquecer antes da largada (clipPlayerProcessor.js, entryDataOk). Com o áudio já na memória (o
+ * caso comum tocando) confirma na chegada da ordem e não atrasa nada. Antes ela armava sem segurar:
+ * se o disco ainda não tinha trazido o começo dela (busca logo depois do Play, disco lento ou USB,
+ * rajada de cliques), a voz tocava zeros andando e o começo da entrada saía cortado.
+ */
+export function holdsSeekEntry(offsetSamples: number, bufferLength: number, armDelay: number): boolean {
+  return offsetSamples < bufferLength && armDelay > SEEK_HOLD_AHEAD_S && armDelay <= SEEK_HOLD_ENTRY_S;
+}
+
+/**
  * Apaga `key` do mapa só se o valor guardado ainda é `value` (o desta largada). Um Play novo da
  * mesma música (Stop e Play seguidos, sem esperar a largada anterior) já pôs os nós dele nos mesmos
  * clipes: apagar pela chave deixava o fader, o mudo, o solo e o pan sem efeito na música no ar.

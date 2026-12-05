@@ -18,9 +18,10 @@
 // faixa = "troca" (Play/troca de música) ou "busca" (cursor no meio da música).
 // 'largada-lenta': a largada decidida na thread de áudio bateu no prazo (LAUNCH_CAP_MS) sem todas as
 // pistas confirmarem; faixa = "confirmadas/esperadas". As que faltaram entram alinhadas depois.
+// 'reserva': uma pista quebrou na thread de áudio e a reserva assumiu no mesmo ponto, no mesmo bloco.
 export type AudioDiagTipo = 'underrun' | 'recovered' | 'longtask' | 'largada' | 'largada-atrasada' | 'som-travado' | 'som-mudo' | 'pong-atrasado'
   | 'largada-armada' | 'pista-sem-largada' | 'pista-parada' | 'largada-adiada' | 'busca-armada' | 'largada-vazia' | 'som'
-  | 'largada-lenta';
+  | 'largada-lenta' | 'reserva';
 
 export interface AudioDiagEvento {
   /** performance.now() do momento do evento. */

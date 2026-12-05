@@ -25,6 +25,8 @@ class FifoSampleBuffer {
     this._vector = new Float32Array();
     this._position = 0;
     this._frameCount = 0;
+    this._v64 = null;
+    this._v64src = null;
   }
   get vector() {
     return this._vector;
@@ -41,14 +43,21 @@ class FifoSampleBuffer {
   get endIndex() {
     return (this._position + this._frameCount) * 2;
   }
+  // VS Stage: sem zerar o vetor. Nada lê fora de [position, position + frameCount) (a busca fina
+  // não usa ponto antes do começo da fila, seekBestOverlapPositionStereoQuick), então a saída é a
+  // mesma, bit a bit. A voz reaproveitada limpa o SoundTouch a cada busca, e as três filas dela já
+  // cresceram (de 120 a 265 KB com o passo antecipado): zerar tudo custava de 1 a 5 ms por busca
+  // com 87 pistas, na thread de áudio, antes de a busca soar.
   clear() {
-    this._vector.fill(0);
     this._position = 0;
     this._frameCount = 0;
   }
   put(numFrames) {
     this._frameCount += numFrames;
   }
+  // VS Stage: as cópias abaixo são laços simples em vez de set(subarray(...)). Cada subarray cria
+  // um objeto novo, e isto roda várias vezes por sequência do WSOLA em cada pista, na thread de
+  // áudio. Os valores copiados são os mesmos (float32 para float32, sem conta nenhuma).
   putSamples(samples, position, numFrames = 0) {
     position = position || 0;
     const sourceOffset = position * 2;
@@ -57,14 +66,38 @@ class FifoSampleBuffer {
     }
     const numSamples = numFrames * 2;
     this.ensureCapacity(numFrames + this._frameCount);
-    const destOffset = this.endIndex;
-    this.vector.set(samples.subarray(sourceOffset, sourceOffset + numSamples), destOffset);
+    const dest = this._vector;
+    const destOffset = (this._position + this._frameCount) * 2;
+    for (let i = 0; i < numSamples; i++) dest[destOffset + i] = samples[sourceOffset + i];
     this._frameCount += numFrames;
+  }
+  // VS Stage: vista de 64 bits do vetor, um quadro estéreo (os dois float32 juntos) por elemento,
+  // para copiar quadros inteiros de uma fila para outra com metade das voltas e sem converter cada
+  // amostra (os bits vão como estão). Refeita só quando o vetor muda (quando a fila cresce).
+  frames64() {
+    const v = this._vector;
+    if (this._v64src !== v) {
+      this._v64 = new Float64Array(v.buffer, v.byteOffset, v.length >> 1);
+      this._v64src = v;
+    }
+    return this._v64;
   }
   putBuffer(buffer, position, numFrames = 0) {
     position = position || 0;
     if (!(numFrames >= 0)) {
       numFrames = buffer.frameCount - position;
+    }
+    // VS Stage: de uma fila para outra (o trecho da janela que o WSOLA passa direto para a saída,
+    // ~2.800 quadros por sequência), quadro a quadro pela vista de 64 bits
+    if (buffer instanceof FifoSampleBuffer && numFrames === (numFrames | 0) && (buffer._vector.byteOffset & 7) === 0 && (this._vector.byteOffset & 7) === 0) {
+      this.ensureCapacity(numFrames + this._frameCount);
+      const src = buffer.frames64();
+      const dst = this.frames64();
+      const s = buffer._position + position;
+      const d = this._position + this._frameCount;
+      for (let i = 0; i < numFrames; i++) dst[d + i] = src[s + i];
+      this._frameCount += numFrames;
+      return;
     }
     this.putSamples(buffer.vector, buffer.position + position, numFrames);
   }
@@ -77,14 +110,16 @@ class FifoSampleBuffer {
   }
   receiveSamples(output, numFrames = 0) {
     const numSamples = numFrames * 2;
-    const sourceOffset = this.startIndex;
-    output.set(this._vector.subarray(sourceOffset, sourceOffset + numSamples));
+    const src = this._vector;
+    const sourceOffset = this._position * 2;
+    for (let i = 0; i < numSamples; i++) output[i] = src[sourceOffset + i];
     this.receive(numFrames);
   }
   extract(output, position = 0, numFrames = 0) {
-    const sourceOffset = this.startIndex + position * 2;
+    const src = this._vector;
+    const sourceOffset = (this._position + position) * 2;
     const numSamples = numFrames * 2;
-    output.set(this._vector.subarray(sourceOffset, sourceOffset + numSamples));
+    for (let i = 0; i < numSamples; i++) output[i] = src[sourceOffset + i];
   }
   ensureCapacity(numFrames = 0) {
     // VS Stage: Math.ceil em vez de parseInt (que vira texto a cada chamada na thread de áudio).
@@ -94,7 +129,11 @@ class FifoSampleBuffer {
       newVector.set(this._vector.subarray(this.startIndex, this.endIndex));
       this._vector = newVector;
       this._position = 0;
-    } else {
+    } else if (this._position * 2 + minLength > this._vector.length) {
+      // VS Stage: só volta o conteúdo para o começo quando falta espaço no fim. Antes isto
+      // movia a fila inteira a cada escrita (no preparo em segundo plano, com 22050 quadros de
+      // histórico, eram 176 KB por pedaço). O tamanho da fila cresce nas mesmas horas de antes, e
+      // nada lê antes do começo dela (seekBestOverlapPositionStereoQuick), então a saída é a mesma.
       this.rewind();
     }
   }
@@ -103,7 +142,7 @@ class FifoSampleBuffer {
   }
   rewind() {
     if (this._position > 0) {
-      this._vector.set(this._vector.subarray(this.startIndex, this.endIndex));
+      this._vector.copyWithin(0, this._position * 2, (this._position + this._frameCount) * 2);
       this._position = 0;
     }
   }
@@ -166,42 +205,52 @@ class RateTransposer extends AbstractFifoSamplePipe {
     this._inputBuffer.receive();
     this._outputBuffer.put(numFramesOutput);
   }
+  // VS Stage: as mesmas contas, na mesma ordem, com a fração e os vetores em variáveis locais (antes
+  // cada amostra lia e gravava this.slopeCount e passava pelos getters das filas).
   transpose(numFrames = 0) {
     if (numFrames === 0) {
       return 0;
     }
-    const src = this._inputBuffer.vector;
-    const srcOffset = this._inputBuffer.startIndex;
-    const dest = this._outputBuffer.vector;
-    const destOffset = this._outputBuffer.endIndex;
+    const inBuf = this._inputBuffer;
+    const outBuf = this._outputBuffer;
+    const src = inBuf._vector;
+    const srcOffset = inBuf._position * 2;
+    const dest = outBuf._vector;
+    const destOffset = (outBuf._position + outBuf._frameCount) * 2;
+    const rate = this._rate;
+    const prevL = this.prevSampleL;
+    const prevR = this.prevSampleR;
+    let slope = this.slopeCount;
     let used = 0;
-    let i = 0;
-    while (this.slopeCount < 1.0) {
-      dest[destOffset + 2 * i] = (1.0 - this.slopeCount) * this.prevSampleL + this.slopeCount * src[srcOffset];
-      dest[destOffset + 2 * i + 1] = (1.0 - this.slopeCount) * this.prevSampleR + this.slopeCount * src[srcOffset + 1];
-      i = i + 1;
-      this.slopeCount += this._rate;
+    let w = destOffset;
+    while (slope < 1.0) {
+      dest[w] = (1.0 - slope) * prevL + slope * src[srcOffset];
+      dest[w + 1] = (1.0 - slope) * prevR + slope * src[srcOffset + 1];
+      w += 2;
+      slope += rate;
     }
-    this.slopeCount -= 1.0;
+    slope -= 1.0;
     if (numFrames !== 1) {
+      const lastUsed = numFrames - 1;
       out: while (true) {
-        while (this.slopeCount > 1.0) {
-          this.slopeCount -= 1.0;
+        while (slope > 1.0) {
+          slope -= 1.0;
           used = used + 1;
-          if (used >= numFrames - 1) {
+          if (used >= lastUsed) {
             break out;
           }
         }
         const srcIndex = srcOffset + 2 * used;
-        dest[destOffset + 2 * i] = (1.0 - this.slopeCount) * src[srcIndex] + this.slopeCount * src[srcIndex + 2];
-        dest[destOffset + 2 * i + 1] = (1.0 - this.slopeCount) * src[srcIndex + 1] + this.slopeCount * src[srcIndex + 3];
-        i = i + 1;
-        this.slopeCount += this._rate;
+        dest[w] = (1.0 - slope) * src[srcIndex] + slope * src[srcIndex + 2];
+        dest[w + 1] = (1.0 - slope) * src[srcIndex + 1] + slope * src[srcIndex + 3];
+        w += 2;
+        slope += rate;
       }
     }
+    this.slopeCount = slope;
     this.prevSampleL = src[srcOffset + 2 * numFrames - 2];
     this.prevSampleR = src[srcOffset + 2 * numFrames - 1];
-    return i;
+    return (w - destOffset) >> 1;
   }
 }
 
@@ -292,6 +341,19 @@ class SimpleFilter extends FilterSupport {
     this.callback();
   }
   fillInputBuffer(numFrames = 0) {
+    const source = this.sourceSound;
+    if (source.writesAtOffset) {
+      // VS Stage: fonte que aceita o ponto de escrita (4º argumento, em quadros) escreve direto no
+      // fim da fila de entrada, sem o bloco do meio e sem a cópia dele para a fila (uma sequência
+      // inteira de entrada a menos para copiar). Os quadros que entram na fila são os mesmos.
+      const inBuf = this.inputBuffer;
+      inBuf.ensureCapacity(inBuf._frameCount + numFrames);
+      const numFramesExtracted = source.extract(inBuf._vector, numFrames, this._sourcePosition, inBuf._position + inBuf._frameCount);
+      this._sourcePosition += numFramesExtracted;
+      const got = Math.max(0, Math.min(numFrames, numFramesExtracted));
+      inBuf._frameCount += got;
+      return got;
+    }
     // VS Stage: reaproveita o mesmo bloco (só cresce) em vez de criar um novo a cada leitura,
     // para não alimentar o coletor de lixo na thread de áudio. Só os quadros lidos são copiados.
     const need = numFrames * 2;
@@ -310,6 +372,26 @@ class SimpleFilter extends FilterSupport {
     const currentFrames = this.outputBufferPosition + numFramesExtracted;
     this.outputBufferPosition = Math.min(this.historyBufferSize, currentFrames);
     this.outputBuffer.receive(Math.max(currentFrames - this.historyBufferSize, 0));
+    this._position += numFramesExtracted;
+    return numFramesExtracted;
+  }
+  // VS Stage: o mesmo que extract, mas já separado em esquerdo e direito (a partir de `at`), lido
+  // direto da fila de saída. Antes a voz copiava para um bloco intercalado e depois separava: uma
+  // cópia a mais por bloco de 128 quadros em cada pista. Devolve os quadros escritos.
+  extractPlanar(left, right, at, numFrames) {
+    this.fillOutputBuffer(this.outputBufferPosition + numFrames);
+    const ob = this.outputBuffer;
+    const numFramesExtracted = Math.min(numFrames, ob._frameCount - this.outputBufferPosition);
+    const v = ob._vector;
+    let r = (ob._position + this.outputBufferPosition) * 2;
+    for (let i = 0; i < numFramesExtracted; i++) {
+      left[at + i] = v[r];
+      right[at + i] = v[r + 1];
+      r += 2;
+    }
+    const currentFrames = this.outputBufferPosition + numFramesExtracted;
+    this.outputBufferPosition = Math.min(this.historyBufferSize, currentFrames);
+    ob.receive(Math.max(currentFrames - this.historyBufferSize, 0));
     this._position += numFramesExtracted;
     return numFramesExtracted;
   }
@@ -338,12 +420,30 @@ const AUTOSEEK_AT_MIN = 25.0;
 const AUTOSEEK_AT_MAX = 15.0;
 const AUTOSEEK_K = (AUTOSEEK_AT_MAX - AUTOSEEK_AT_MIN) / (AUTOSEQ_TEMPO_TOP - AUTOSEQ_TEMPO_LOW);
 const AUTOSEEK_C = AUTOSEEK_AT_MIN - AUTOSEEK_K * AUTOSEQ_TEMPO_LOW;
+// VS Stage: a correlação da busca, fora da classe e só com vetores e números (sempre os mesmos tipos,
+// o JIT otimiza uma vez e não volta atrás). A conta e a ordem das somas são as de antes
+// (calculateCrossCorrelationStereo), então o resultado é o mesmo, bit a bit. Antes ela lia a fila
+// pela instância a cada chamada; com a instância mudando de forma entre as vozes, o código otimizado
+// era descartado e o laço rodava sem otimizar, criando um número na memória a cada soma: no
+// processador com 40 pistas eram ~11 mil coletas de memória por rodada e blocos de até 60 ms.
+const crossCorrelationStereo = function (mixing, mixingPosition, compare, calcLength) {
+  let correlation = 0;
+  for (let i = 2; i < calcLength; i = i + 2) {
+    const mixingOffset = i + mixingPosition;
+    correlation += mixing[mixingOffset] * compare[i] + mixing[mixingOffset + 1] * compare[i + 1];
+  }
+  return correlation;
+};
 class Stretch extends AbstractFifoSamplePipe {
   constructor(createBuffers) {
     super(createBuffers);
     this._quickSeek = true;
     this.midBufferDirty = false;
     this.midBuffer = null;
+    // VS Stage: "midBuffer vazio" era midBuffer === null. O bloco agora fica depois do clear (a voz
+    // reaproveitada na busca limpa o SoundTouch a cada clique) e só esta marca diz que ele precisa
+    // ser preenchido de novo com o começo da entrada: mesma saída, sem bloco novo por pista.
+    this.midBufferEmpty = true;
     this.overlapLength = 0;
     this.autoSeqSetting = true;
     this.autoSeekSetting = true;
@@ -356,7 +456,7 @@ class Stretch extends AbstractFifoSamplePipe {
   }
   clearMidBuffer() {
     this.midBufferDirty = false;
-    this.midBuffer = null;
+    this.midBufferEmpty = true;
     if (this.refMidBuffer) {
       this.refMidBuffer.fill(0);
     }
@@ -411,6 +511,7 @@ class Stretch extends AbstractFifoSamplePipe {
     this.overlapLength = newOvl;
     this.refMidBuffer = new Float32Array(this.overlapLength * 2);
     this.midBuffer = new Float32Array(this.overlapLength * 2);
+    this.midBufferEmpty = false;
   }
   checkLimits(x, mi, ma) {
     return x < mi ? mi : x > ma ? ma : x;
@@ -460,45 +561,51 @@ class Stretch extends AbstractFifoSamplePipe {
     }
     return bestOffset;
   }
+  // VS Stage: a busca rápida é onde o SoundTouch gasta mais (44 correlações de 576 quadros por
+  // sequência). Os vetores e o começo da fila são lidos uma vez por sequência e a correlação é a
+  // função crossCorrelationStereo (mesma conta, mesma ordem: o resultado é o mesmo, bit a bit).
+  // Ponto negativo (a busca fina em volta do 0, quando nenhuma correlação grossa foi positiva) que
+  // começaria antes da fila não entra: antes ele lia o que sobrava de outra leitura antes do começo
+  // da fila (ou undefined, que dava NaN e podia levar NaN para a saída na sobreposição).
   seekBestOverlapPositionStereoQuick() {
-    let bestOffset;
-    let bestCorrelation;
-    let correlation;
-    let scanCount = 0;
-    let correlationOffset;
-    let tempOffset;
     this.preCalculateCorrelationReferenceStereo();
-    bestCorrelation = Number.MIN_VALUE;
-    bestOffset = 0;
-    correlationOffset = 0;
-    tempOffset = 0;
-    for (; scanCount < 4; scanCount = scanCount + 1) {
-      let j = 0;
-      while (_SCAN_OFFSETS[scanCount][j]) {
-        tempOffset = correlationOffset + _SCAN_OFFSETS[scanCount][j];
-        if (tempOffset >= this.seekLength) {
+    const mixing = this._inputBuffer._vector;
+    const base = this._inputBuffer._position * 2;
+    const ref = this.refMidBuffer;
+    const calcLength = 2 * this.overlapLength;
+    const seekLength = this.seekLength;
+    let bestCorrelation = Number.MIN_VALUE;
+    let bestOffset = 0;
+    let correlationOffset = 0;
+    for (let scanCount = 0; scanCount < 4; scanCount = scanCount + 1) {
+      const row = _SCAN_OFFSETS[scanCount];
+      for (let j = 0; row[j]; j = j + 1) {
+        const tempOffset = correlationOffset + row[j];
+        if (tempOffset >= seekLength) {
           break;
         }
-        correlation = this.calculateCrossCorrelationStereo(2 * tempOffset, this.refMidBuffer);
+        if (tempOffset < 0) {
+          continue;
+        }
+        const correlation = crossCorrelationStereo(mixing, base + 2 * tempOffset, ref, calcLength);
         if (correlation > bestCorrelation) {
           bestCorrelation = correlation;
           bestOffset = tempOffset;
         }
-        j = j + 1;
       }
       correlationOffset = bestOffset;
     }
     return bestOffset;
   }
   preCalculateCorrelationReferenceStereo() {
-    let i = 0;
-    let context;
-    let temp;
-    for (; i < this.overlapLength; i = i + 1) {
-      temp = i * (this.overlapLength - i);
-      context = i * 2;
-      this.refMidBuffer[context] = this.midBuffer[context] * temp;
-      this.refMidBuffer[context + 1] = this.midBuffer[context + 1] * temp;
+    const n = this.overlapLength;
+    const ref = this.refMidBuffer;
+    const mid = this.midBuffer;
+    for (let i = 0; i < n; i = i + 1) {
+      const temp = i * (n - i);
+      const context = i * 2;
+      ref[context] = mid[context] * temp;
+      ref[context + 1] = mid[context + 1] * temp;
     }
   }
   calculateCrossCorrelationStereo(mixingPosition, compare) {
@@ -518,37 +625,36 @@ class Stretch extends AbstractFifoSamplePipe {
     this.overlapStereo(2 * overlapPosition);
   }
   overlapStereo(inputPosition) {
-    const input = this._inputBuffer.vector;
-    inputPosition += this._inputBuffer.startIndex;
-    const output = this._outputBuffer.vector;
-    const outputPosition = this._outputBuffer.endIndex;
-    let i = 0;
-    let context;
-    let tempFrame;
-    const frameScale = 1 / this.overlapLength;
-    let fi;
-    let inputOffset;
-    let outputOffset;
-    for (; i < this.overlapLength; i = i + 1) {
-      tempFrame = (this.overlapLength - i) * frameScale;
-      fi = i * frameScale;
-      context = 2 * i;
-      inputOffset = context + inputPosition;
-      outputOffset = context + outputPosition;
-      output[outputOffset + 0] = input[inputOffset + 0] * fi + this.midBuffer[context + 0] * tempFrame;
-      output[outputOffset + 1] = input[inputOffset + 1] * fi + this.midBuffer[context + 1] * tempFrame;
+    const inBuf = this._inputBuffer;
+    const outBuf = this._outputBuffer;
+    const input = inBuf._vector;
+    inputPosition += inBuf._position * 2;
+    const output = outBuf._vector;
+    const outputPosition = (outBuf._position + outBuf._frameCount) * 2;
+    const mid = this.midBuffer;
+    const n = this.overlapLength;
+    const frameScale = 1 / n;
+    for (let i = 0; i < n; i = i + 1) {
+      const tempFrame = (n - i) * frameScale;
+      const fi = i * frameScale;
+      const context = 2 * i;
+      const inputOffset = context + inputPosition;
+      const outputOffset = context + outputPosition;
+      output[outputOffset] = input[inputOffset] * fi + mid[context] * tempFrame;
+      output[outputOffset + 1] = input[inputOffset + 1] * fi + mid[context + 1] * tempFrame;
     }
   }
   process() {
     let offset;
     let temp;
     let overlapSkip;
-    if (this.midBuffer === null) {
+    if (this.midBufferEmpty) {
       if (this._inputBuffer.frameCount < this.overlapLength) {
         return;
       }
-      this.midBuffer = new Float32Array(this.overlapLength * 2);
+      if (!this.midBuffer || this.midBuffer.length !== this.overlapLength * 2) this.midBuffer = new Float32Array(this.overlapLength * 2);
       this._inputBuffer.receiveSamples(this.midBuffer, this.overlapLength);
+      this.midBufferEmpty = false;
     }
     while (this._inputBuffer.frameCount >= this.sampleReq) {
       offset = this.seekBestOverlapPosition();
@@ -560,7 +666,10 @@ class Stretch extends AbstractFifoSamplePipe {
         this._outputBuffer.putBuffer(this._inputBuffer, offset + this.overlapLength, temp);
       }
       const start = this._inputBuffer.startIndex + 2 * (offset + this.seekWindowLength - this.overlapLength);
-      this.midBuffer.set(this._inputBuffer.vector.subarray(start, start + 2 * this.overlapLength));
+      const src = this._inputBuffer._vector;
+      const mid = this.midBuffer;
+      const midLen = 2 * this.overlapLength;
+      for (let k = 0; k < midLen; k++) mid[k] = src[start + k];
       this.skipFract += this.nominalSkip;
       overlapSkip = Math.floor(this.skipFract);
       this.skipFract -= overlapSkip;

@@ -63,8 +63,44 @@ function resolveLaunchAt(at, now) {
 // ~100 ms (o som travava e depois "acelerava e voltava"). Todos os reprodutores rodam na mesma
 // thread e enxergam esta conta: por bloco, só PUMP_BUDGET vozes que ainda não precisam soar
 // pré-aquecem. Voz que entra em menos de PUMP_URGENT_S sempre pré-aquece.
+// A vez só é gasta pelo pump que processa (uma sequência do SoundTouch). O que só copia o que
+// já saiu processado é de graça (Voice.cheapPump): antes cada voz gastava 4 vezes para encher
+// 2048 quadros, 3 delas só copiando, e uma busca com BPM mudado esperava 82 blocos (219 ms).
 const PUMP_BUDGET = 3;
 const PUMP_URGENT_S = 0.1;
+// Vozes guardadas por pista para reaproveitar (busca, salto de loop, largada atrasada): a voz que
+// sai de uso volta para cá com o SoundTouch e os buffers dela, e a próxima só recomeça (reset).
+const SPARE_VOICES = 2;
+// Pista guardada (park): só uma, a que o próximo Play usa como voz principal. Cada voz com SoundTouch
+// segura de 145 a 290 KB (filas já crescidas e pré-aquecimento).
+const PARK_SPARES = 1;
+// Pista guardada com SoundTouch: as vozes dela entram numa conta por thread de áudio, com teto (o
+// motor manda o da máquina, pela memória, em processorOptions.parkedSpareBytes). Passou do teto, a
+// voz guardada fica sem o SoundTouch (o próximo Play dessa pista monta um, como antes).
+let parkedSpareCap = 32 * 1024 * 1024;
+let parkedSpareBytes = 0;
+// Voz guardada nova para a pista que soa com SoundTouch (TrackPlayerProcessor.fillSpares): a primeira
+// busca, o primeiro salto de loop e a primeira troca de BPM depois do Play reaproveitam em vez de criar
+// um SoundTouch por pista, todas no mesmo lote. Criada fora do bloco de som, no máximo
+// SPARE_FILL_BUDGET por bloco na thread inteira, e só para pista com pelo menos SPARE_MIN_LEFT_S de
+// áudio pela frente (fala curta do Maestro que soa no clique custa uma voz, não 64).
+const SPARE_FILL_BUDGET = 4;
+const SPARE_MIN_LEFT_S = 4;
+// Folga (quadros) de cada fila da voz guardada sobre a da voz que soa (Voice.presizeLike): 4 KB por
+// fila, 12 KB por voz.
+const PRESIZE_SLACK_FRAMES = 512;
+let spareQuantum = -1;
+let spareLeft = 0;
+function takeSpareFill() {
+  const q = typeof currentFrame === 'number' ? currentFrame : currentTime;
+  if (q !== spareQuantum) { spareQuantum = q; spareLeft = SPARE_FILL_BUDGET; }
+  if (spareLeft <= 0) return false;
+  spareLeft--;
+  return true;
+}
+// Pista que entra logo depois do ponto da busca e segura a largada só até o áudio da entrada chegar
+// (prime: false, ver ClipLane.entryDataOk): o trecho que precisa estar nela, em quadros.
+const ENTRY_DATA_FRAMES = 8192;
 let pumpQuantum = -1;
 let pumpLeft = 0;
 function takePump() {
@@ -73,6 +109,138 @@ function takePump() {
   if (pumpLeft <= 0) return false;
   pumpLeft--;
   return true;
+}
+
+// ---------- SoundTouch ao vivo fora de fase ----------
+//
+// Tocando, cada voz com SoundTouch roda uma sequência do WSOLA a cada ~3.360 quadros de saída
+// (~26 blocos). Todas as pistas largam juntas, do mesmo ponto e no mesmo andamento: a sequência caía
+// no MESMO bloco em todas. Medido no processador com 40 pistas (BPM +8%, tom +2): a cada ~26 blocos,
+// um bloco de 13 a 30 ms (orçamento de 2,7 ms), e com 87 pistas o dobro. É o engasgo do SoundTouch ao
+// vivo depois da largada, até o áudio já processado chegar.
+// Agora a voz que, tocando, fica com menos de um passo do SoundTouch pronto (mais AHEAD_SLACK) roda o
+// próximo passo antes da hora, na vez do bloco. As pistas consomem e produzem igual, então todas
+// pedem no mesmo bloco; a vez reparte esse pedido pelo período inteiro do passo. Ela é contada em
+// sequências e acompanha a procura: cada voz ao vivo precisa de 128 / (quadros de saída por
+// sequência) sequências por bloco, e a soma de todas as pistas no bloco anterior, arredondada para
+// cima, mais 1, é a vez do bloco seguinte (no máximo AHEAD_MAX). Um passo custa as sequências que ele
+// rende (com o tom para baixo a transposição vem antes e um passo rende 2 ou 3).
+// Prazo: N pistas pedem juntas com um passo (P blocos) mais AHEAD_SLACK prontos; a vez dá conta de
+// (P + 1) * (N / P + 1) sequências nesse tempo, mais que as N. A que não conseguiu a vez a tempo
+// processa na hora, como antes. A saída é a mesma, quadro a quadro: são os mesmos passos do
+// SoundTouch, só que antes. Custo: cada voz guarda até dois passos processados (de 30 a 110 KB).
+const AHEAD_SLACK = 256;
+const AHEAD_MAX = 8;
+let aheadQuantum = -1;
+let aheadLeft = 0;
+let aheadDemand = 0;
+// Uma voz ao vivo tocando no bloco `q` (a hora dele): soma a procura dela (sequências por bloco) e diz
+// se ainda há vez neste bloco.
+function aheadOpen(q, perBlock) {
+  if (q !== aheadQuantum) {
+    aheadQuantum = q;
+    const want = Math.ceil(aheadDemand - 1e-9) + 1;
+    aheadLeft = want < AHEAD_MAX ? want : AHEAD_MAX;
+    aheadDemand = 0;
+  }
+  aheadDemand += perBlock;
+  return aheadLeft > 0;
+}
+// Gasta a vez de um passo que custa `cost` sequências (o último passo do bloco pode passar um pouco).
+// Só depois de aheadOpen no mesmo bloco.
+function takeAhead(cost) {
+  if (aheadLeft <= 0) return false;
+  aheadLeft -= cost;
+  return true;
+}
+
+// ---------- começo já processado (BPM ou tom mudado) ----------
+//
+// O motor faz em segundo plano o começo de cada faixa a partir do ponto de largada (stretchHead.ts,
+// num worker): a mesma saída que a voz ao vivo daria, mais o estado do SoundTouch no fim dela. A voz
+// toca esse trecho sem rodar o SoundTouch (confirma na chegada da ordem, sem pré-aquecer) e, antes
+// de ele acabar, o SoundTouch dela recebe o estado (restoreHead): segue ao vivo do mesmo ponto, com
+// a mesma saída, sem cruzamento nem salto. A cópia do estado (algumas dezenas de KB) é repartida
+// entre os blocos: até HEAD_RESTORE_BUDGET por bloco, e sempre a que está a menos de
+// HEAD_RESTORE_URGENT quadros do fim do trecho pronto.
+const HEAD_RESTORE_BUDGET = 4;
+const HEAD_RESTORE_URGENT = 1024;
+let restoreQuantum = -1;
+let restoreLeft = 0;
+function takeRestore() {
+  const q = typeof currentFrame === 'number' ? currentFrame : currentTime;
+  if (q !== restoreQuantum) { restoreQuantum = q; restoreLeft = HEAD_RESTORE_BUDGET; }
+  if (restoreLeft <= 0) return false;
+  restoreLeft--;
+  return true;
+}
+
+// Fila do SoundTouch com o conteúdo guardado no começo pronto. Reserva o mesmo tamanho que ela tinha
+// lá (cap): a voz reaproveitada já tem esse tamanho e não cria nada; a nova cria uma vez, como criaria
+// ao processar.
+function fillFifo(b, data, cap) {
+  const n = data.length >> 1;
+  b._position = 0;
+  b._frameCount = 0;
+  b.ensureCapacity(cap > n ? cap : n);
+  b._vector.set(data, 0);
+  b._frameCount = n;
+}
+
+// ---------- reserva das pistas (reprodutor por faixa) ----------
+//
+// Uma pista que quebra na thread de áudio (exceção no bloco de som, na largada ou numa mensagem) não
+// sai do ar. Antes ela saía com laneError e o motor a recriava pela tela: o aviso passava pela fila de
+// mensagens, a pista nova pedia o áudio de novo e só então entrava, dezenas a centenas de ms sem a
+// faixa na música no ar. Agora vozes de reserva já montadas (SoundTouch e buffers prontos, nada criado
+// na hora) assumem no MESMO bloco, no ponto em que a voz que soava estaria pelo relógio do áudio
+// (Voice.timelineAt), com um fade curto que parte da última amostra que a pista entregou (renderTail):
+// sem buraco e sem estalo. A pista armada continua armada e larga pelo relógio compartilhado junto com
+// as outras. O motor fica sabendo ('laneFailover') e registra; o laneError fica para a pista que quebra
+// de novo logo em seguida (FAILOVER_MAX vezes em FAILOVER_WINDOW_S), em que a reserva não resolve.
+const FAILOVER_FADE_FRAMES = 256;
+const FAILOVER_MAX = 2;
+const FAILOVER_WINDOW_S = 10;
+// a voz principal e os dois saltos de loop que podem estar marcados
+const RESERVE_VOICES = 3;
+// o maior pré-aquecimento que o motor pede (primeTargetFrames): a voz de reserva não cria buffer novo
+const RESERVE_PRIME = 2048;
+// Um conjunto por thread de áudio (os nós de um AudioContext dividem este escopo): montado com o
+// primeiro nó 'track-player' e refeito fora do bloco de som (na próxima mensagem) depois de usado.
+const reserveVoices = [];
+let reserveShort = true;
+
+function fillReserve() {
+  if (!reserveShort) return;
+  try {
+    while (reserveVoices.length < RESERVE_VOICES) {
+      // process: true monta o SoundTouch já agora (com BPM e tom originais a voz não precisaria dele)
+      const v = new Voice(makeData(null, null, 0), sampleRate, 1, 1, 0, RESERVE_PRIME, true);
+      v.park();
+      reserveVoices.push(v);
+    }
+    reserveShort = false;
+  } catch (err) {
+    // sem memória agora: tenta de novo na próxima mensagem (a pista que quebrar até lá cria a dela)
+  }
+}
+
+// As vozes de reserva passam para a pista que quebrou: makeVoice usa as guardadas da pista
+// (spareVoices) antes de criar outra. As que ela guardava saem sem reaproveitar.
+function lendReserve(lane) {
+  const s = lane.spareVoices;
+  lane.uncountParked();
+  s.length = 0;
+  while (reserveVoices.length > 0 && s.length < RESERVE_VOICES) s.push(reserveVoices.pop());
+  reserveShort = true;
+}
+
+function errText(err) {
+  try {
+    return String(err && err.message ? err.message : err);
+  } catch (x) {
+    return 'erro';
+  }
 }
 
 // ---------- dados do clipe (compartilhados por todas as vozes do reprodutor) ----------
@@ -348,14 +516,19 @@ function spanAt(data, p) {
 function makeRendered(left, right, tempo, pitch, partial, validFrames, leadFrames) {
   const r = right || left;
   const slotsL = sliceSlots(left, left.length);
+  const slotsR = r === left ? slotsL : sliceSlots(r, left.length);
+  const scale = sampleScale(left);
   return {
     slotsL,
-    slotsR: r === left ? slotsL : sliceSlots(r, left.length),
-    scale: sampleScale(left),
+    slotsR,
+    scale,
     length: left.length,
     tempo, pitch, partial, validFrames,
     // quanto este áudio sai adiantado (quadros dele): a voz lê esse tanto antes para o som cair na grade
     leadFrames: leadFrames | 0,
+    // o objeto de dados que as vozes deste áudio leem: um só, montado aqui (makeVoice só acerta o
+    // total), e não um novo a cada busca
+    voiceData: { left: slotsL, right: slotsR, mono: slotsL === slotsR, scale, slotFrames: SLOT_FRAMES, total: left.length, ranges: [[0, Math.min(validFrames, left.length)]] },
   };
 }
 
@@ -369,31 +542,35 @@ class ClipArraySource {
     this.data = data;
     this.position = 0;
     this.starved = false;
+    // escreve a partir do quadro `at` do alvo: o SoundTouch passa a fila de entrada dele e a leitura
+    // cai direto lá, sem bloco do meio (SimpleFilter.fillInputBuffer)
+    this.writesAtOffset = true;
   }
   // Silêncio extra no fim: o SoundTouch só processa blocos cheios e cortava o final da música.
-  extract(target, numFrames, position) {
+  extract(target, numFrames, position, at) {
     this.position = position;
     this.starved = false;
     const d = this.data;
     const n = d.total;
     const available = Math.min(numFrames, Math.max(0, n + TAIL_PAD - position));
+    const o = at > 0 ? at : 0;
     let i = 0;
     // antes do começo do clipe (a voz lê um pouco antes para compensar o SoundTouch): silêncio
-    for (; i < available && position + i < 0; i++) { target[i * 2] = 0; target[i * 2 + 1] = 0; }
+    for (; i < available && position + i < 0; i++) { target[(o + i) * 2] = 0; target[(o + i) * 2 + 1] = 0; }
     while (i < available) {
       const p = position + i;
       if (p >= n) {
-        for (; i < available; i++) { target[i * 2] = 0; target[i * 2 + 1] = 0; }
+        for (; i < available; i++) { target[(o + i) * 2] = 0; target[(o + i) * 2 + 1] = 0; }
         break;
       }
       const span = spanAt(d, p);
       const stop = Math.min(available, span.until - position);
       if (span.filled) {
-        copyInterleaved(d, p, stop - i, target, i);
+        copyInterleaved(d, p, stop - i, target, o + i);
         i = stop;
       } else {
         this.starved = true;
-        for (; i < stop; i++) { target[i * 2] = 0; target[i * 2 + 1] = 0; }
+        for (; i < stop; i++) { target[(o + i) * 2] = 0; target[(o + i) * 2 + 1] = 0; }
       }
     }
     return available;
@@ -405,18 +582,40 @@ class ClipArraySource {
 // Com BPM e afinação no original, a voz lê o áudio direto (sem SoundTouch).
 class Voice {
   constructor(data, sr, tempo, pitch, offset, primeTarget, forceProcess) {
+    // Os buffers do pré-aquecimento e o SoundTouch nascem só quando a voz precisa deles
+    // (buildFilter) e ficam com ela: a voz reaproveitada (reset) não cria nada de novo. Antes toda
+    // voz nascia com 2 x primeTarget + 1024 floats, até a que lê direto e não usa nenhum.
+    // (O bloco intercalado de 1024 floats saiu: o SoundTouch entrega direto nos dois canais,
+    // SimpleFilter.extractPlanar.)
+    this.primeL = null;
+    this.primeR = null;
+    this.stEngine = null;
+    this.stSource = null;
+    this.stFilter = null;
+    this.stSr = 0;
+    this.head = null;
+    this.headPos = 0;
+    this.headRestored = true;
+    this.reset(data, sr, tempo, pitch, offset, primeTarget, forceProcess);
+  }
+  // A voz recomeça em `offset` como se fosse nova (mesma saída, quadro a quadro), reaproveitando o
+  // SoundTouch e os buffers que já tem. Devolve a própria voz.
+  reset(data, sr, tempo, pitch, offset, primeTarget, forceProcess) {
     this.forceProcess = !!forceProcess;
     this.data = data;
     this.sr = sr;
     this.tempo = tempo || 1;
     this.pitch = pitch || 1;
     this.pos = Math.min(data.total, Math.max(0, offset | 0));
+    // Linha do tempo da voz (reserva, ClipLane.recover): o ponto do áudio original de onde ela começa
+    // (makeVoice acerta: na voz do áudio processado, pos é do processado) e a hora do relógio do áudio
+    // em que o primeiro quadro dela soou (renderMain; NaN até soar).
+    this.origin = this.pos;
+    this.anchorTime = NaN;
     this.filter = null;
     this.engine = null;
     this.source = null;
     this.primeTarget = primeTarget;
-    this.primeL = new Float32Array(primeTarget);
-    this.primeR = new Float32Array(primeTarget);
     this.primeFill = 0;
     this.primeReadPos = 0;
     this.primed = true;
@@ -426,8 +625,26 @@ class Voice {
     this.heard = false;
     // silêncio antes do primeiro quadro (áudio preparado entrando na grade logo no começo do clipe)
     this.hold = 0;
-    this.scratch = new Float32Array(1024);
-    if (!this.isBypass()) this.buildFilter();
+    // áudio já processado em segundo plano (makeVoice marca depois do reset)
+    this.rendered = false;
+    this.tempoScale = 1;
+    this.renderedLead = 0;
+    // o processado de onde a voz lê (makeRendered): a reserva refaz a voz com ele (ClipLane.makeVoiceAs)
+    this.renderedSrc = null;
+    // começo já processado (attachHead, depois do reset): nenhum até a lane dar um
+    this.head = null;
+    this.headPos = 0;
+    this.headRestored = true;
+    // o último passo antecipado (ahead): quadros de saída e sequências que rendeu. O próximo custa
+    // isso na vez do bloco, e a voz pede quando fica com menos de um passo pronto.
+    this.stepFrames = 0;
+    this.stepSeqs = 1;
+    // Voz no fim do clipe (busca depois do fim, pista que já acabou): não toca nada, então não monta
+    // o SoundTouch nem pré-aquece. Numa busca com BPM ou tom mudado, cada pista que já tinha acabado
+    // gastava 4 vezes de pré-aquecimento (PUMP_BUDGET) processando o silêncio do fim.
+    this.endSkip = !this.isBypass() && data.total > 0 && this.pos >= data.total;
+    if (!this.isBypass() && !this.endSkip) this.buildFilter();
+    return this;
   }
   get length() {
     return this.data.total;
@@ -436,27 +653,163 @@ class Voice {
     return !this.forceProcess && Math.abs(this.tempo - 1) < 1e-6 && Math.abs(this.pitch - 1) < 1e-6;
   }
   buildFilter() {
-    this.engine = new SoundTouch(this.sr);
-    // mesmas janelas do preparo em segundo plano: menos som metálico em música
-    this.engine.stretch.setParameters(this.sr, 82, 28, 12);
-    this.engine.tempo = this.tempo;
-    this.engine.pitch = this.pitch;
-    this.source = new ClipArraySource(this.data);
+    this.endSkip = false;
+    if (!this.stEngine || this.stSr !== this.sr) {
+      const engine = new SoundTouch(this.sr);
+      // mesmas janelas do preparo em segundo plano: menos som metálico em música
+      engine.stretch.setParameters(this.sr, 82, 28, 12);
+      this.stEngine = engine;
+      this.stSource = new ClipArraySource(this.data);
+      this.stFilter = new SimpleFilter(this.stSource, engine);
+      // A posição do filtro nunca volta (busca e salto recomeçam a voz): sem histórico guardado,
+      // a fila de saída fica pequena e cada cópia interna do SoundTouch move menos dados.
+      this.stFilter.historyBufferSize = 0;
+      this.stSr = this.sr;
+    }
+    // O mesmo SoundTouch da voz, zerado: sourcePosition limpa as filas (clear do SoundTouch, da
+    // transposição e do stretch) e a saída é a de um novo, quadro a quadro. Antes cada busca criava
+    // um SoundTouch por pista, com as filas dele, e a coleta de lixo parava a thread de áudio.
+    this.stEngine.tempo = this.tempo;
+    this.stEngine.pitch = this.pitch;
+    this.stSource.data = this.data;
+    this.stSource.starved = false;
     const from = this.pos - this.leadFrames();
-    this.source.position = from;
-    this.filter = new SimpleFilter(this.source, this.engine);
-    // A posição do filtro nunca volta (busca e salto criam outra voz): sem histórico guardado,
-    // a fila de saída fica pequena e cada cópia interna do SoundTouch move menos dados.
-    this.filter.historyBufferSize = 0;
-    this.filter.sourcePosition = from;
+    this.stSource.position = from;
+    this.stFilter.sourcePosition = from;
+    this.engine = this.stEngine;
+    this.source = this.stSource;
+    this.filter = this.stFilter;
+    if (!this.primeL || this.primeL.length < this.primeTarget) {
+      this.primeL = new Float32Array(this.primeTarget);
+      this.primeR = new Float32Array(this.primeTarget);
+    }
     this.primeFill = 0;
     this.primeReadPos = 0;
     this.primed = false;
   }
+  // Voz fora de uso (guardada para reaproveitar): solta o áudio que lia, sem soltar o SoundTouch.
+  park() {
+    this.data = null;
+    if (this.stSource) this.stSource.data = null;
+    this.filter = null;
+    this.engine = null;
+    this.source = null;
+    this.head = null;
+    this.renderedSrc = null;
+  }
+  // Voz guardada que não vai mais precisar do SoundTouch (pista no BPM e tom originais, ou acima do
+  // teto das pistas paradas): solta o SoundTouch, as filas e o pré-aquecimento. Só voz guardada (park).
+  dropEngine() {
+    this.stEngine = null;
+    this.stSource = null;
+    this.stFilter = null;
+    this.stSr = 0;
+    this.primeL = null;
+    this.primeR = null;
+  }
+  // Bytes que a voz segura fora do áudio do clipe: SoundTouch (as três filas e a sobreposição) e o
+  // pré-aquecimento.
+  bytes() {
+    let b = 0;
+    if (this.primeL) b += this.primeL.byteLength + this.primeR.byteLength;
+    const e = this.stEngine;
+    if (e) {
+      b += e._inputBuffer._vector.byteLength + e._intermediateBuffer._vector.byteLength + e._outputBuffer._vector.byteLength;
+      const ws = e.stretch;
+      if (ws.midBuffer) b += ws.midBuffer.byteLength;
+      if (ws.refMidBuffer) b += ws.refMidBuffer.byteLength;
+    }
+    return b;
+  }
+  // Voz nova (guardada) com as filas do SoundTouch do tamanho das da voz `like`, que já tocou com o
+  // mesmo BPM e tom: o pré-aquecimento e o passo antecipado dela não criam nada (as filas só crescem
+  // quando faltam). As vistas de 64 bits das filas também saem já aqui. O vetor pode ter tamanho
+  // ímpar (a fila cresce em frações de quadro) e a voz que soa ainda cresce um pouco depois: por isso
+  // o arredondamento para cima e a folga de PRESIZE_SLACK_FRAMES.
+  presizeLike(like) {
+    const e = this.stEngine;
+    const o = like && like.stEngine;
+    if (!e || !o) return;
+    const mine = [e._inputBuffer, e._intermediateBuffer, e._outputBuffer];
+    const theirs = [o._inputBuffer, o._intermediateBuffer, o._outputBuffer];
+    for (let i = 0; i < 3; i++) {
+      if (mine[i]._vector.length < theirs[i]._vector.length) {
+        mine[i].ensureCapacity(((theirs[i]._vector.length + 1) >> 1) + PRESIZE_SLACK_FRAMES);
+      }
+      mine[i].frames64();
+    }
+  }
+  // As filas desta voz são menores que as da voz `like`? (a guardada precisa crescer antes de servir)
+  smallerThan(like) {
+    const e = this.stEngine;
+    const o = like && like.stEngine;
+    if (!e || !o) return false;
+    return e._inputBuffer._vector.length < o._inputBuffer._vector.length
+      || e._intermediateBuffer._vector.length < o._intermediateBuffer._vector.length
+      || e._outputBuffer._vector.length < o._outputBuffer._vector.length;
+  }
+  // Começo já processado desta voz (stretchHead.ts): a saída dos primeiros quadros já pronta e o
+  // estado do SoundTouch no fim dela. Só vale feito para esta leitura (mesmo ponto de onde o
+  // SoundTouch lê e as mesmas janelas); a voz fica pronta sem pré-aquecer. false: não serve, a voz
+  // segue ao vivo como sempre.
+  attachHead(h) {
+    const eng = this.stEngine;
+    if (!this.filter || !eng || !h || !h.state || !(h.frames > 0)) return false;
+    const ws = eng.stretch;
+    if (!ws.midBuffer || ws.midBuffer.length !== h.state.mid.length) return false;
+    if (h.from !== this.pos - this.leadFrames()) return false;
+    if (h.left.length < h.frames || h.right.length < h.frames) return false;
+    this.head = h;
+    this.headPos = 0;
+    this.headRestored = false;
+    this.primeFill = 0;
+    this.primeReadPos = 0;
+    this.primed = true;
+    return true;
+  }
+  // Quadros do começo pronto que ainda faltam tocar.
+  headLeft() {
+    return this.head ? this.head.frames - this.headPos : 0;
+  }
+  // O SoundTouch da voz passa a ser o do fim do começo pronto: filas, sobreposição, fração do passo
+  // e leitura. Daqui a voz segue ao vivo com a mesma saída que o processamento sem corte daria.
+  restoreHead() {
+    const h = this.head;
+    if (!h || this.headRestored) return;
+    this.headRestored = true;
+    const s = h.state;
+    const eng = this.stEngine;
+    const tr = eng.transposer;
+    tr.slopeCount = s.slope;
+    tr.prevSampleL = s.prevL;
+    tr.prevSampleR = s.prevR;
+    const ws = eng.stretch;
+    ws.midBuffer.set(s.mid);
+    ws.midBufferEmpty = s.midEmpty;
+    ws.skipFract = s.skip;
+    fillFifo(eng._inputBuffer, s.fin, s.capIn);
+    fillFifo(eng._intermediateBuffer, s.fmid, s.capMid);
+    fillFifo(eng._outputBuffer, s.fout, s.capOut);
+    this.stFilter._sourcePosition = s.srcPos;
+    this.stFilter.outputBufferPosition = 0;
+    this.stSource.position = s.srcAt;
+  }
   leadFrames() {
     return liveLeadFrames(this.sr, this.tempo, this.pitch) + tempoLeadFrames(this.sr, this.tempo, this.pitch);
   }
+  // Ponto do áudio original que esta voz toca na hora `t` pelo relógio do áudio: de onde ela começou
+  // mais os quadros de saída desde o primeiro que soou, no andamento dela. É a mesma conta da entrada
+  // atrasada (lateFrames): na leitura direta dá o quadro exato; com SoundTouch, o ponto nominal.
+  timelineAt(t) {
+    const k = this.rendered ? this.tempoScale : this.tempo;
+    return this.origin + Math.round(Math.round((t - this.anchorTime) * sampleRate) * k);
+  }
   setParams(tempo, pitch, process) {
+    // a voz que já soa muda de andamento daqui em diante: a linha do tempo recomeça agora
+    if (this.heard && this.anchorTime === this.anchorTime) {
+      this.origin = this.timelineAt(currentTime);
+      this.anchorTime = currentTime;
+    }
     const leadBefore = this.leadFrames();
     if (typeof process === 'boolean') this.forceProcess = process;
     if (typeof tempo === 'number') this.tempo = tempo;
@@ -525,19 +878,74 @@ class Voice {
     const at = Math.max(0, this.source.position);
     return at >= this.length || spanAt(this.data, at).filled;
   }
+  // Quadros que o SoundTouch já processou e ainda não saíram (tirar até isso é só cópia).
+  processedFrames() {
+    const f = this.filter;
+    return f ? f.outputBuffer.frameCount - f.outputBufferPosition : 0;
+  }
+  // O próximo pump só copia o que já está processado (não roda o SoundTouch): não gasta a vez.
+  cheapPump() {
+    return !this.primed && !!this.filter && this.processedFrames() >= Math.min(this.primeTarget - this.primeFill, 512);
+  }
+  // Quadros que a voz toca sem rodar o SoundTouch: o que falta do começo pronto, do pré-aquecido e
+  // o já processado na fila de saída.
+  readyFrames() {
+    return this.headLeft() + (this.primeFill - this.primeReadPos) + this.processedFrames();
+  }
+  // A voz ao vivo tocando quer o próximo passo antes da hora (ver AHEAD_SLACK): tem SoundTouch com o
+  // estado dele valendo (sem começo pronto por restaurar), tem pronto menos que um passo, ainda lê o
+  // áudio do clipe, e o áudio que o passo vai ler já chegou (senão o "ainda não chegou" viraria
+  // silêncio guardado; nesse caso ela segue como antes, processando na hora).
+  wantsAhead() {
+    const f = this.filter;
+    if (!f || !this.primed || this.drained || (this.head && !this.headRestored)) return false;
+    const step = this.stepFrames > 0 ? this.stepFrames : this.sequenceFrames();
+    if (this.readyFrames() >= step + AHEAD_SLACK) return false;
+    const at = f._sourcePosition;
+    if (at >= this.length) return false;
+    // uma sequência lê até duas cargas da entrada (com o tom para baixo a transposição vem antes)
+    const need = Math.min(this.length, Math.max(0, at) + 2 * f.inputTarget());
+    const sp = spanAt(this.data, Math.max(0, at));
+    return sp.filled && sp.until >= need;
+  }
+  // Quadros de saída que uma sequência do SoundTouch rende nesta voz: a janela menos a sobreposição,
+  // e com o tom para cima (transposição depois do stretch) dividido pela taxa.
+  sequenceFrames() {
+    const e = this.stEngine;
+    const ws = e.stretch;
+    const base = ws.seekWindowLength - ws.overlapLength;
+    const out = e._rate > 1 ? base / e._rate : base;
+    return out > 256 ? out : 256;
+  }
+  // Roda já o próximo passo do SoundTouch (a fila de saída ganha uma sequência ou mais). A saída é a
+  // mesma de processar na hora: são os mesmos passos (encher a entrada, processar), só que antes.
+  // Guarda quantas sequências o passo rendeu: é o custo do próximo na vez do bloco (takeAhead).
+  ahead() {
+    const f = this.filter;
+    const before = this.processedFrames();
+    f.fillOutputBuffer(f.outputBufferPosition + before + 1);
+    const made = this.processedFrames() - before;
+    if (made > 0) this.stepFrames = made;
+    const seqs = Math.round(made / this.sequenceFrames());
+    this.stepSeqs = seqs > 1 ? seqs : 1;
+  }
   pump() {
     if (this.primed || !this.filter) return;
     const at = Math.max(0, this.source.position);
     if (at < this.length && !spanAt(this.data, at).filled) return;
-    const chunk = Math.min(this.primeTarget - this.primeFill, 512);
-    if (chunk > 0) {
-      const got = this.filter.extract(this.scratch, chunk);
-      for (let i = 0; i < got; i++) {
-        this.primeL[this.primeFill + i] = this.scratch[i * 2];
-        this.primeR[this.primeFill + i] = this.scratch[i * 2 + 1];
-      }
+    // O primeiro pedaço pode processar (uma sequência do SoundTouch, o trabalho que a vez paga); os
+    // seguintes só entram se já estiverem processados. Uma sequência rende ~3.000 quadros, então a
+    // voz costuma ficar pronta num pump só, em vez de 4 (um por bloco, cada um gastando uma vez).
+    let first = true;
+    while (this.primeFill < this.primeTarget) {
+      const chunk = Math.min(this.primeTarget - this.primeFill, 512);
+      if (!first && this.processedFrames() < chunk) break;
+      first = false;
+      const got = this.filter.extractPlanar(this.primeL, this.primeR, this.primeFill, chunk);
       this.primeFill += got;
       if (got === 0 && this.source.position >= this.length) this.primed = true;
+      // fim da fonte: o resto sai nos próximos pumps, como antes
+      if (got < chunk) break;
     }
     if (this.primeFill >= this.primeTarget) this.primed = true;
   }
@@ -545,6 +953,27 @@ class Voice {
     if (!this.filter) {
       this.readDirect(outL, outR, start, count);
       return;
+    }
+    // começo já processado: sai pronto; no fim dele o SoundTouch (já com o estado) continua
+    const h = this.head;
+    if (h) {
+      const left = h.frames - this.headPos;
+      const take = left < count ? left : count;
+      const L = h.left;
+      const R = h.right;
+      const base = this.headPos;
+      for (let i = 0; i < take; i++) {
+        outL[start + i] = L[base + i];
+        outR[start + i] = R[base + i];
+      }
+      this.headPos += take;
+      start += take;
+      count -= take;
+      if (this.headPos >= h.frames) {
+        this.restoreHead();
+        this.head = null;
+      }
+      if (count <= 0) return;
     }
     let pos = start;
     const end = start + count;
@@ -560,11 +989,11 @@ class Voice {
     }
     if (pos < end) {
       const needed = end - pos;
-      if (this.scratch.length < needed * 2) this.scratch = new Float32Array(needed * 2);
-      const got = this.filter.extract(this.scratch, needed);
-      for (let i = 0; i < needed; i++) {
-        outL[pos + i] = i < got ? this.scratch[i * 2] : 0;
-        outR[pos + i] = i < got ? this.scratch[i * 2 + 1] : 0;
+      // direto da fila de saída do SoundTouch para os dois canais (sem o bloco intercalado do meio)
+      const got = this.filter.extractPlanar(outL, outR, pos, needed);
+      for (let i = got; i < needed; i++) {
+        outL[pos + i] = 0;
+        outR[pos + i] = 0;
       }
       if (got === 0 && this.source.position >= this.length) this.drained = true;
     }
@@ -595,8 +1024,18 @@ class ClipLane {
     this.underrun = false;
     // Começo já processado (só os primeiros segundos): vale até validFrames; depois o motor troca para o áudio inteiro.
     this.rendered = o.renderedLeft ? makeRendered(o.renderedLeft, o.renderedRight, o.renderedTempo, o.renderedPitch, true, o.renderedValidFrames | 0, o.renderedLeadFrames) : null;
+    // Começo já processado do ponto de largada (BPM ou tom mudado, stretchHead.ts): a voz desse
+    // ponto toca o pronto e segue ao vivo sem salto. Fica com a pista até a próxima busca (um salto
+    // de loop de volta ao mesmo ponto também usa); ela nunca escreve nele.
+    this.head = o.head || null;
     // ponto (no áudio original) de onde a voz principal começa: base para descontar largada atrasada
     this.voiceOffset = o.offsetSamples | 0;
+    // vozes fora de uso, prontas para reaproveitar (recycle / makeVoice): no máximo spareMax
+    // (SPARE_VOICES; PARK_SPARES com a pista guardada)
+    this.spareVoices = [];
+    this.spareMax = SPARE_VOICES;
+    // bytes das guardadas desta pista na conta das pistas paradas (parkedSpareBytes)
+    this.parkedBytes = 0;
     this.voice = this.makeVoice(this.voiceOffset);
     this.fadeInTotal = (o.fadeInFrames | 0) || 0;
     this.fadeInDone = 0;
@@ -614,6 +1053,13 @@ class ClipLane {
     // voz e posição no começo do bloco: dizem a folga que havia quando faltou dado
     this.quantumVoice = null;
     this.quantumPos = 0;
+    // Última amostra que a pista entregou (bloco anterior) e, depois de uma reserva (recover), a
+    // descida dela até zero enquanto a voz de reserva sobe: a soma parte de onde o som estava.
+    this.lastL = 0;
+    this.lastR = 0;
+    this.tailL = 0;
+    this.tailR = 0;
+    this.tailLeft = 0;
 
     // maior pico entregue desde a última pergunta do motor (conferência do Play, playerCheck.ts)
     this.peakOut = 0;
@@ -624,6 +1070,17 @@ class ClipLane {
     // pistas da música confirmaram (launchAt). armDelay: quanto depois da hora da música ela entra.
     this.armGen = typeof o.arm === 'number' ? o.arm | 0 : 0;
     this.armDelay = typeof o.armDelay === 'number' && o.armDelay > 0 ? o.armDelay : 0;
+    // A pista segura a largada (a hora só sai depois que ela confirmar)? Na busca com a música
+    // tocando, só as pistas que soam no ponto novo seguram (hold: false nas outras): a que entra
+    // depois recebe a hora na mesma largada e tem até a entrada dela para o áudio chegar, e a que já
+    // acabou nem pré-aquece. Antes a busca esperava todas, e com BPM ou tom mudado ficava muda até
+    // a última pista (inclusive as que nem soavam ali) terminar de pré-aquecer.
+    this.armHold = o.hold !== false;
+    // A pista que segura a largada confirma pronta para soar (pré-aquecida). prime: false (busca,
+    // pista que entra logo depois do ponto): confirma quando o áudio da entrada já está nela, sem
+    // pré-aquecer antes da largada (entryDataOk). Antes ela armava sem segurar e, se o disco ainda não
+    // tinha trazido o começo dela, entrava com o começo cortado.
+    this.armPrime = o.prime !== false;
     // avisa 'started' quando soar pela primeira vez depois da largada (conferência do motor)
     this.reportStart = false;
     this.lateLaunch = false;
@@ -640,8 +1097,31 @@ class ClipLane {
     if (v.rendered) return true;
     const d = this.data;
     if (!d || this.voiceOffset >= d.total) return true;
-    if (v.filter) return true;
+    if (v.filter) return this.headDataOk(v);
     return hasRange(d, this.voiceOffset, Math.min(d.total, this.voiceOffset + this.primeTarget));
+  }
+
+  // Voz com o começo já processado: confirma sem pré-aquecer, mas só com o áudio de onde o
+  // SoundTouch continua (o fim do trecho pronto) já na pista. Sem ele a voz ao vivo ficaria sem dado
+  // logo depois do trecho pronto; antes a confirmação também esperava o áudio do ponto.
+  headDataOk(v) {
+    if (!v.head || v.headRestored) return true;
+    const d = this.data;
+    if (!d) return true;
+    const s = Math.max(0, v.head.state.srcPos);
+    return s >= d.total || hasRange(d, s, Math.min(d.total, s + this.primeTarget));
+  }
+
+  // O áudio de onde a voz começa a ler já está na pista (a pista que segura só até ele chegar,
+  // armPrime falso): o ponto da leitura direta, ou o de onde o SoundTouch lê (um pouco antes do ponto).
+  entryDataOk() {
+    const v = this.voice;
+    const d = this.data;
+    if (!v || !d || v.rendered) return true;
+    if (v.head && !v.headRestored) return this.headDataOk(v);
+    const at = Math.max(0, this.readPos(v));
+    if (at >= d.total) return true;
+    return hasRange(d, at, Math.min(d.total, at + ENTRY_DATA_FRAMES));
   }
 
   // Armada (ou já largada) para entrar bem depois da largada e ainda a mais de ARM_FAR_S da hora
@@ -651,6 +1131,123 @@ class ClipLane {
   // BPM ou tom mudado, dezenas de pistas caladas trabalhando a música inteira.
   farIdle(now) {
     return this.readyPosted && this.armDelay > ARM_FAR_S && this.startTime - now > ARM_FAR_S;
+  }
+
+  // Avisa que está pronta, uma vez: 'armed' na largada armada (a confirmação que a largada espera),
+  // 'ready' na busca comum. Roda no bloco de som e também na chegada da busca armada: a pista que já
+  // tem o áudio do ponto (voz direta, ou o áudio já processado) confirma ali mesmo, e a largada sai
+  // no primeiro bloco depois da ordem, sem esperar um bloco inteiro só para a pista dizer que está pronta.
+  // A pista que não segura a largada (armHold falso) não tem o que confirmar.
+  confirmReady() {
+    if (this.readyPosted || !this.voice) return;
+    if (this.armGen) {
+      if (!this.armHold) {
+        this.readyPosted = true;
+        return;
+      }
+      // segura só até o áudio da entrada chegar: pré-aquece depois da largada, como a que não segura
+      if (!this.armPrime) {
+        if (this.entryDataOk()) {
+          this.readyPosted = true;
+          try { this.post({ type: 'armed', arm: this.armGen }); } catch (e) {}
+        }
+        return;
+      }
+      // A que entra bem depois da largada (armDelay > ARM_FAR_S) confirma sem pré-aquecer: com
+      // SoundTouch, o pré-aquecimento precisa do áudio do começo dela, que o disco só traz perto da
+      // hora. Antes ela esperava pré-aquecer para confirmar, e a música com falas do Maestro
+      // espalhadas (64 clipes curtos depois dos 18 s) só largava no prazo de 1,5 s, sem som até lá
+      // (04/12). Ela pré-aquece depois, quando o áudio chegar (pump, urgente nos últimos 100 ms).
+      if ((this.voice.primed || this.armDelay > ARM_FAR_S) && this.armedNow()) {
+        this.readyPosted = true;
+        try { this.post({ type: 'armed', arm: this.armGen }); } catch (e) {}
+      }
+    } else if (this.voice.primed && this.headDataOk(this.voice)) {
+      this.readyPosted = true;
+      try { this.post({ type: 'ready' }); } catch (e) {}
+    }
+  }
+
+  // Voz que saiu de uso volta para as guardadas: a próxima busca, salto ou largada atrasada
+  // reaproveita (makeVoice), sem criar nada na thread de áudio. Antes cada busca criava uma voz
+  // nova por pista (e um SoundTouch novo com BPM ou tom mudado): ~1,7 MB por clique numa música de
+  // 87 pistas, e a coleta de lixo parava a thread de áudio. Voz ainda em uso nunca entra.
+  recycle(v) {
+    if (!v || v === this.voice || v === this.fadeOutVoice) return;
+    if ((this.jump && this.jump.voice === v) || (this.nextJump && this.nextJump.voice === v)) return;
+    const s = this.spareVoices;
+    if (s.length >= this.spareMax) return;
+    for (let i = 0; i < s.length; i++) if (s[i] === v) return;
+    v.park();
+    // pista no BPM e tom originais: as vozes dela leem direto e não usam o SoundTouch guardado
+    if (v.stEngine && this.bypassLane()) v.dropEngine();
+    s.push(v);
+  }
+
+  // BPM e tom originais, sem processamento forçado: as vozes novas da pista leem direto.
+  bypassLane() {
+    return !this.processAll && Math.abs(this.tempo - 1) < 1e-6 && Math.abs(this.pitch - 1) < 1e-6;
+  }
+
+  // A pista voltou ao BPM e tom originais: as guardadas soltam o SoundTouch (a memória não fica presa
+  // até a pista sair).
+  lightenSpares() {
+    if (!this.bypassLane()) return;
+    const s = this.spareVoices;
+    for (let i = 0; i < s.length; i++) if (s[i].stEngine) s[i].dropEngine();
+    this.uncountParked();
+  }
+
+  // As guardadas desta pista saem da conta das pistas paradas (a pista voltou a tocar, saiu, ou as
+  // guardadas foram trocadas pelas de reserva).
+  uncountParked() {
+    if (this.parkedBytes <= 0) return;
+    parkedSpareBytes -= this.parkedBytes;
+    if (parkedSpareBytes < 0) parkedSpareBytes = 0;
+    this.parkedBytes = 0;
+  }
+
+  // Pista guardada (park): as guardadas com SoundTouch entram na conta das pistas paradas; acima do
+  // teto, soltam o SoundTouch.
+  countParked() {
+    this.uncountParked();
+    const s = this.spareVoices;
+    for (let i = 0; i < s.length; i++) {
+      const v = s[i];
+      if (!v.stEngine) continue;
+      if (this.bypassLane()) { v.dropEngine(); continue; }
+      const b = v.bytes();
+      if (parkedSpareBytes + b > parkedSpareCap) { v.dropEngine(); continue; }
+      parkedSpareBytes += b;
+      this.parkedBytes += b;
+    }
+  }
+
+  // A pista soa com SoundTouch ao vivo e não tem voz guardada: a próxima busca com a música tocando
+  // (a voz que soa vira o fade-out), o próximo salto de loop ou a próxima troca de BPM criaria uma.
+  // Clipe com menos de SPARE_MIN_LEFT_S pela frente não entra (a busca custa uma voz só para ele).
+  // Já tem: só pede de novo se as filas da que sai primeiro ficaram menores que as da voz que soa
+  // (o passo antecipado cresce as filas depois da largada).
+  wantsSpare(now) {
+    if (this.stopped) return false;
+    const v = this.voice;
+    if (!v || !v.filter || !v.stEngine || !v.heard || v.drained || this.startTime > now) return false;
+    const s = this.spareVoices;
+    if (s.length > 0) return s[s.length - 1].smallerThan(v);
+    const d = this.data;
+    if (!d) return false;
+    return d.total - this.readPos(v) >= this.sr * SPARE_MIN_LEFT_S;
+  }
+
+  // Uma voz guardada nova, já com as filas do tamanho das da voz que soa (presizeLike). Fora do bloco
+  // de som (TrackPlayerProcessor.fillSpares). Já tem: a que sai primeiro (a última) só cresce.
+  addSpare() {
+    const s = this.spareVoices;
+    if (s.length > 0) { s[s.length - 1].presizeLike(this.voice); return; }
+    const v = new Voice(makeData(null, null, 0), this.sr, this.tempo, this.pitch, 0, this.primeTarget, true);
+    v.presizeLike(this.voice);
+    v.park();
+    this.spareVoices.push(v);
   }
 
   // Hora da largada (a mesma para todas as pistas da música). A ordem nunca chega atrasada a uma
@@ -732,17 +1329,39 @@ class ClipLane {
     // criava e pré-aquecia uma voz nova (SoundTouch) em todas as pistas no mesmo bloco, à toa: o
     // próximo Play já manda a busca dele.
     if (d.type === 'park') {
+      const v = this.voice;
+      const fo = this.fadeOutVoice;
+      const j = this.jump;
+      const nj = this.nextJump;
       this.voice = null;
       this.jump = null;
       this.nextJump = null;
       this.fadeOutVoice = null;
+      // Uma voz fica guardada para a próxima busca armada (o próximo Play), a principal de
+      // preferência; as outras saem. Antes ficavam até duas por pista, mais as que ela já guardava,
+      // em todas as pistas das músicas guardadas.
+      this.spareMax = PARK_SPARES;
+      const s = this.spareVoices;
+      if (s.length > PARK_SPARES) s.length = PARK_SPARES;
+      if (v && v.stEngine && s.length > 0 && !s[0].stEngine) s.length = 0;
+      this.recycle(v);
+      this.recycle(fo);
+      if (j) this.recycle(j.voice);
+      if (nj) this.recycle(nj.voice);
+      this.countParked();
       this.armGen = 0;
       this.armDelay = 0;
+      this.armHold = true;
+      this.armPrime = true;
       this.startTime = Number.POSITIVE_INFINITY;
       this.readyPosted = false;
       this.endedPosted = false;
       this.underrun = false;
       this.reportStart = false;
+      // guardada calada: nada a emendar se ela quebrar depois
+      this.tailLeft = 0;
+      this.lastL = 0;
+      this.lastR = 0;
       return;
     }
     if (d.type === 'seek') {
@@ -751,6 +1370,12 @@ class ClipLane {
       if (typeof d.pitch === 'number') this.pitch = d.pitch;
       if (typeof d.process === 'boolean') this.processAll = d.process;
       this.dropStaleRendered();
+      // pista guardada voltando a tocar (ou já no ar): sai da conta das paradas, guarda até SPARE_VOICES
+      this.spareMax = SPARE_VOICES;
+      this.uncountParked();
+      this.lightenSpares();
+      // o começo pronto vem com a busca (o do ponto dela, ou nenhum)
+      this.head = d.head || null;
       // Música tocando: a voz que soava sai num fade curto em vez de ser cortada seca (o corte
       // de uma amostra para a outra dava estalo no PA em todas as faixas ao mesmo tempo).
       const prev = this.voice;
@@ -765,10 +1390,23 @@ class ClipLane {
       if (prevAudible && fo && !fo.drained && this.fadeOutDone < this.fadeOutTotal) {
         prevGain += this.fadeOutGain * (1 - this.fadeOutDone / this.fadeOutTotal);
       }
-      this.voiceOffset = d.offsetSamples | 0;
-      this.voice = this.makeVoice(this.voiceOffset);
+      const j = this.jump;
+      const nj = this.nextJump;
       this.jump = null;
       this.nextJump = null;
+      // A voz que sai de uso é reaproveitada pela nova (makeVoice), sem criar nada: a que soava
+      // passa a ser o fade-out (e o fade-out anterior sai de uso); a que nem soou sai direto.
+      if (prevAudible) {
+        this.fadeOutVoice = null;
+        this.recycle(fo);
+      } else {
+        this.voice = null;
+        this.recycle(prev);
+      }
+      if (j) this.recycle(j.voice);
+      if (nj) this.recycle(nj.voice);
+      this.voiceOffset = d.offsetSamples | 0;
+      this.voice = this.makeVoice(this.voiceOffset);
       this.readyPosted = false;
       this.endedPosted = false;
       this.underrun = false;
@@ -778,12 +1416,16 @@ class ClipLane {
       // a largada (launchAt). Busca comum desarma.
       this.armGen = typeof d.arm === 'number' ? d.arm | 0 : 0;
       this.armDelay = this.armGen && typeof d.armDelay === 'number' && d.armDelay > 0 ? d.armDelay : 0;
+      this.armHold = !this.armGen || d.hold !== false;
+      this.armPrime = !this.armGen || d.prime !== false;
       this.reportStart = false;
       if (typeof d.startTime === 'number') this.startTime = d.startTime;
       if (d.silent === true || this.armGen) this.startTime = Number.POSITIVE_INFINITY;
       else this.catchUpLateStart();
       // Se a voz trocada nem chegou a soar (duas buscas seguidas), o fade-out em andamento continua.
       if (prevAudible) this.startSeekFadeOut(prev, prevGain);
+      // armada: confirma já, se a pista está pronta (ver confirmReady)
+      if (this.armGen) this.confirmReady();
       return;
     }
     if (d.type === 'jump') {
@@ -799,11 +1441,17 @@ class ClipLane {
         crossfade: Math.max(1, d.crossfadeFrames | 0),
         // entrando atrasada no meio do som, a voz nova também precisa de rampa (senão estala)
         fadeIn: offset > 0 && (late > 0 || resumeOriginal <= d.at),
+        // de onde a voz do salto lê (a reserva refaz a voz no mesmo ponto)
+        offset,
         voice: this.makeVoice(offset),
       };
       // uma troca de BPM/tom já marcada não pode ser apagada: o salto fica na fila, logo atrás dela
+      const oldJump = this.jump;
+      const oldNext = this.nextJump;
       if (d.afterRetime && this.jump && this.jump.at <= d.at) this.nextJump = entry;
       else { this.jump = entry; this.nextJump = null; }
+      if (oldJump && oldJump !== this.jump) this.recycle(oldJump.voice);
+      if (oldNext) this.recycle(oldNext.voice);
       return;
     }
     // Áudio já processado em segundo plano: as próximas vozes só leem, sem SoundTouch ao vivo.
@@ -817,23 +1465,33 @@ class ClipLane {
       if (typeof d.pitch === 'number') this.pitch = d.pitch;
       if (typeof d.process === 'boolean') this.processAll = d.process;
       this.dropStaleRendered();
+      this.lightenSpares();
       let at = d.at;
       let offset = d.offsetSamples | 0;
       const late = this.lateBy(at);
       if (late > 0) { offset += this.lateFrames(late); at = currentTime; this.noteLate(late); }
+      const oldJump = this.jump;
+      const oldNext = this.nextJump;
       this.jump = {
         at,
         resumeAt: at,
         crossfade: Math.max(1, d.crossfadeFrames | 0),
         fadeIn: true,
+        offset,
         voice: this.makeVoice(offset),
       };
       this.nextJump = null;
+      if (oldJump) this.recycle(oldJump.voice);
+      if (oldNext) this.recycle(oldNext.voice);
       return;
     }
     if (d.type === 'cancelJump') {
+      const oldJump = this.jump;
+      const oldNext = this.nextJump;
       this.jump = null;
       this.nextJump = null;
+      if (oldJump) this.recycle(oldJump.voice);
+      if (oldNext) this.recycle(oldNext.voice);
       return;
     }
     if (typeof d.tempo === 'number') this.tempo = d.tempo;
@@ -841,12 +1499,29 @@ class ClipLane {
     if (typeof d.process === 'boolean') this.processAll = d.process;
     if (typeof d.tempo === 'number' || typeof d.pitch === 'number' || typeof d.process === 'boolean') {
       this.dropStaleRendered();
-      if (this.voice) this.voice = this.retuneVoice(this.voice, d);
-      if (this.jump) this.jump.voice = this.retuneVoice(this.jump.voice, d);
-      if (this.nextJump) this.nextJump.voice = this.retuneVoice(this.nextJump.voice, d);
+      this.lightenSpares();
+      // a voz do áudio processado vira outra (makeVoice); a que saiu volta para as guardadas
+      if (this.voice) {
+        const old = this.voice;
+        this.voice = this.retuneVoice(old, d);
+        if (this.voice !== old) this.recycle(old);
+      }
+      if (this.jump) {
+        const old = this.jump.voice;
+        this.jump.voice = this.retuneVoice(old, d);
+        if (this.jump.voice !== old) this.recycle(old);
+      }
+      if (this.nextJump) {
+        const old = this.nextJump.voice;
+        this.nextJump.voice = this.retuneVoice(old, d);
+        if (this.nextJump.voice !== old) this.recycle(old);
+      }
       if (this.fadeOutVoice) {
-        if (this.fadeOutVoice.rendered) this.fadeOutVoice = null;
-        else this.fadeOutVoice.setParams(d.tempo, d.pitch, d.process);
+        if (this.fadeOutVoice.rendered) {
+          const old = this.fadeOutVoice;
+          this.fadeOutVoice = null;
+          this.recycle(old);
+        } else this.fadeOutVoice.setParams(d.tempo, d.pitch, d.process);
       }
     }
     if (typeof d.startTime === 'number') {
@@ -875,6 +1550,10 @@ class ClipLane {
     if (!this.voice || this.voice.heard) return;
     const late = this.lateBy(this.startTime);
     if (late <= 0) return;
+    // a voz que nem soou recomeça adiantada (reaproveitada, sem criar outra)
+    const old = this.voice;
+    this.voice = null;
+    this.recycle(old);
     this.voice = this.makeVoice(this.voiceOffset + this.lateFrames(late));
     this.startTime = currentTime;
     // entra no meio do som: um fade curto evita o estalo
@@ -932,12 +1611,15 @@ class ClipLane {
   // Solta o áudio na hora: o navegador pode demorar para descartar um reprodutor parado.
   release() {
     this.stopped = true;
+    this.uncountParked();
     this.data = null;
     this.rendered = null;
+    this.head = null;
     this.voice = null;
     this.jump = null;
     this.nextJump = null;
     this.fadeOutVoice = null;
+    this.spareVoices.length = 0;
   }
 
   renderedMatches() {
@@ -952,7 +1634,11 @@ class ClipLane {
   }
 
   // offset sempre em amostras do áudio original; no processado ele é dividido pelo tempo.
+  // Voz nova em `offset`: uma guardada (recycle) recomeça ali; só sem nenhuma guardada nasce outra.
   makeVoice(offset) {
+    // a guardada que sai daqui não é mais de pista parada
+    if (this.parkedBytes > 0) this.uncountParked();
+    const spare = this.spareVoices.length > 0 ? this.spareVoices.pop() : null;
     const r0 = this.rendered;
     const inRange = !r0 || !r0.partial || offset / this.tempo < r0.validFrames - this.sr * 0.5;
     if (inRange && this.renderedMatches()) {
@@ -960,21 +1646,77 @@ class ClipLane {
       // O começo ajustado cobre só parte do clipe: depois dele vem silêncio sem fim falso,
       // até o motor trocar para o áudio inteiro.
       const total = r.partial ? Math.max(r.validFrames, Math.ceil(this.data.total / this.tempo)) : r.length;
-      // a tabela de pedaços do processado já foi montada ao receber; aqui só o objeto da voz
-      const data = { left: r.slotsL, right: r.slotsR, mono: r.slotsL === r.slotsR, scale: r.scale, slotFrames: SLOT_FRAMES, total, ranges: [[0, Math.min(r.validFrames, r.length)]] };
+      // a tabela de pedaços e o objeto de dados do processado já foram montados ao receber
+      const data = r.voiceData;
+      data.total = total;
       const at = Math.floor(offset / this.tempo) - r.leadFrames;
-      const v = new Voice(data, this.sr, 1, 1, Math.max(0, at), this.primeTarget, false);
+      const v = spare ? spare.reset(data, this.sr, 1, 1, Math.max(0, at), this.primeTarget, false)
+        : new Voice(data, this.sr, 1, 1, Math.max(0, at), this.primeTarget, false);
       v.rendered = true;
+      v.renderedSrc = r;
       v.tempoScale = this.tempo;
       v.renderedLead = r.leadFrames;
       v.hold = Math.max(0, -at);
+      // a linha do tempo é no áudio original (pos é do processado)
+      v.origin = offset > 0 ? Math.floor(offset) : 0;
       return v;
     }
-    return new Voice(this.data, this.sr, this.tempo, this.pitch, offset, this.primeTarget, this.processAll);
+    const v = spare ? spare.reset(this.data, this.sr, this.tempo, this.pitch, offset, this.primeTarget, this.processAll)
+      : new Voice(this.data, this.sr, this.tempo, this.pitch, offset, this.primeTarget, this.processAll);
+    // começo já processado deste ponto, com o mesmo BPM e tom: a voz nasce pronta
+    if (this.head && v.filter && this.headFits(this.head, offset)) v.attachHead(this.head);
+    return v;
+  }
+
+  // Voz nova em `offset` do mesmo tipo da voz `like`: no andamento, tom e áudio dela (processado ou
+  // ao vivo), e não nos da pista. Numa troca de BPM ou tom já marcada ('retime'), a pista já está com
+  // os valores novos, mas a voz principal segue nos antigos até a hora da troca: a reserva que
+  // assume nessa janela (recover) tocava o trecho de antes da troca já no BPM e tom novos, e o ponto
+  // saía da linha do tempo antiga, fora de alinhamento com as outras faixas até o salto.
+  makeVoiceAs(like, offset) {
+    const r = like.rendered ? like.renderedSrc : null;
+    if (like.rendered && !r) return this.makeVoice(offset);
+    const tempo = this.tempo;
+    const pitch = this.pitch;
+    const processAll = this.processAll;
+    const rendered = this.rendered;
+    if (r) {
+      // a mesma leitura do processado que ela fazia (makeVoice confere a faixa do parcial)
+      this.rendered = r;
+      this.tempo = like.tempoScale;
+      this.pitch = r.pitch;
+      this.processAll = true;
+    } else {
+      // ao vivo (ou direto) nos valores dela; o começo pronto da pista só entra se for desses valores
+      this.rendered = null;
+      this.tempo = like.tempo;
+      this.pitch = like.pitch;
+      this.processAll = like.forceProcess;
+    }
+    try {
+      return this.makeVoice(offset);
+    } finally {
+      this.tempo = tempo;
+      this.pitch = pitch;
+      this.processAll = processAll;
+      this.rendered = rendered;
+    }
+  }
+
+  // O começo pronto é deste ponto, deste áudio e destes BPM e tom? (a voz confere a leitura dela)
+  headFits(h, offset) {
+    return h.offset === offset && h.sr === this.sr && h.total === this.data.total
+      && Math.abs(h.tempo - this.tempo) < 1e-9 && Math.abs(h.pitch - this.pitch) < 1e-9;
   }
 
   retuneVoice(v, d) {
     if (v.rendered) return this.makeVoice(Math.floor((v.pos + v.renderedLead - v.hold) * v.tempoScale));
+    // Ainda no começo pronto: ele é do BPM e tom de antes. Com os mesmos valores, nada muda; com
+    // outros, a voz recomeça ao vivo no ponto equivalente (como a do áudio processado acima).
+    if (v.head) {
+      if (Math.abs(this.tempo - v.tempo) < 1e-9 && Math.abs(this.pitch - v.pitch) < 1e-9 && this.processAll === v.forceProcess) return v;
+      return this.makeVoice(Math.floor(v.head.offset + v.headPos * v.tempo));
+    }
     v.setParams(d.tempo, d.pitch, d.process);
     return v;
   }
@@ -1029,6 +1771,8 @@ class ClipLane {
     if (s >= to) return;
     const n = to - s;
     this.ensureTmp(n);
+    // primeiro quadro desta voz: a hora dele é a âncora da linha do tempo dela (timelineAt)
+    if (!this.voice.heard) this.voice.anchorTime = currentTime + s / sampleRate;
     this.voice.read(this.tmpL, this.tmpR, 0, n);
     this.voice.heard = true;
     for (let i = 0; i < n; i++) {
@@ -1054,7 +1798,76 @@ class ClipLane {
       outR[from + i] += this.tmpR[i] * g;
     }
     this.fadeOutDone += n;
-    if (this.fadeOutDone >= this.fadeOutTotal) this.fadeOutVoice = null;
+    if (this.fadeOutDone >= this.fadeOutTotal) {
+      this.fadeOutVoice = null;
+      this.recycle(v);
+    }
+  }
+
+  // Reserva (reprodutor por faixa, ver FAILOVER_FADE_FRAMES): a pista quebrou. Todas as vozes dela
+  // saem de uso sem reaproveitar nenhuma (o estado quebrado mora nelas: SoundTouch, filas,
+  // pré-aquecimento), e as de reserva, que o nó já pôs em spareVoices (lendReserve), assumem:
+  // - a principal que já soava, no ponto em que estaria agora pelo relógio do áudio, a partir deste
+  //   bloco, com fade-in de FAILOVER_FADE_FRAMES enquanto a última amostra entregue desce até zero;
+  // - a que ainda não soava (armada, ou esperando a hora), no mesmo ponto e na mesma hora: a largada
+  //   pelo relógio compartilhado vale para ela como para as outras pistas;
+  // - os saltos de loop já marcados, no mesmo ponto e na mesma hora.
+  // O áudio, o começo pronto, o processado, BPM, tom, largada, envelope e os avisos já dados ficam os
+  // mesmos: nada é pedido de novo ao motor.
+  recover() {
+    const now = currentTime;
+    const v = this.voice;
+    const j = this.jump;
+    const nj = this.nextJump;
+    const heard = !!v && v.heard && v.anchorTime === v.anchorTime;
+    const at = heard ? v.timelineAt(now) : v ? v.origin : this.voiceOffset;
+    const tail = !!v && (this.lastL !== 0 || this.lastR !== 0);
+    this.voice = null;
+    this.jump = null;
+    this.nextJump = null;
+    this.fadeOutVoice = null;
+    this.fadeOutTotal = 0;
+    this.fadeOutDone = 0;
+    this.fadeOutGain = 1;
+    this.quantumVoice = null;
+    this.tailLeft = 0;
+    if (v) {
+      // base da entrada atrasada (catchUpLateStart) passa a ser o ponto da voz de reserva
+      this.voiceOffset = at;
+      // no andamento, tom e áudio da voz que quebrou: com uma troca de BPM ou tom marcada ('retime'),
+      // a pista já tem os valores novos, que só valem a partir do salto (j.at)
+      this.voice = this.makeVoiceAs(v, at);
+      if (heard) this.startTime = now;
+      if (heard || (tail && this.fadeInTotal < FAILOVER_FADE_FRAMES)) {
+        this.fadeInTotal = FAILOVER_FADE_FRAMES;
+        this.fadeInDone = 0;
+      }
+    }
+    if (j) { j.voice = this.makeVoice(j.offset); this.jump = j; }
+    if (nj) { nj.voice = this.makeVoice(nj.offset); this.nextJump = nj; }
+    if (tail) {
+      this.tailL = this.lastL;
+      this.tailR = this.lastR;
+      this.tailLeft = FAILOVER_FADE_FRAMES;
+    }
+    this.lastL = 0;
+    this.lastR = 0;
+  }
+
+  // A última amostra da voz que quebrou desce até zero (FAILOVER_FADE_FRAMES), somada por baixo da
+  // voz de reserva que sobe no fade-in dela: o primeiro quadro depois da quebra é o último de antes.
+  renderTail(outL, outR, frames) {
+    const T = FAILOVER_FADE_FRAMES;
+    const done = T - this.tailLeft;
+    const n = this.tailLeft < frames ? this.tailLeft : frames;
+    const L = this.tailL;
+    const R = this.tailR;
+    for (let i = 0; i < n; i++) {
+      const g = 1 - (done + i) / T;
+      outL[i] += L * g;
+      outR[i] += R * g;
+    }
+    this.tailLeft -= n;
   }
 
   process(outputs) {
@@ -1064,11 +1877,13 @@ class ClipLane {
     // trabalho inteiro 375 vezes por segundo lotavam a thread de áudio do Mac Intel: engasgo, "acelera e
     // volta", mensagens (dados e ping) sem vez e por fim a música muda.
     const v0 = this.voice;
-    if (v0 && this.readyPosted && !this.jump && !this.nextJump && !this.fadeOutVoice
+    if (v0 && this.readyPosted && !this.jump && !this.nextJump && !this.fadeOutVoice && this.tailLeft === 0
       && ((v0.primed && ((this.startTime - currentTime > 1) || (v0.drained && this.endedPosted))) || this.farIdle(currentTime))) {
       const o = outputs[0];
       for (let c = 0; c < o.length; c++) o[c].fill(0);
       this.runs++;
+      this.lastL = 0;
+      this.lastR = 0;
       return true;
     }
     // Reprodutor religado ao circuito depois da hora marcada (o motor desliga quem está longe de
@@ -1094,27 +1909,25 @@ class ClipLane {
     // pista que entra bem depois da largada (armDelay > ARM_FAR_S) só pré-aquece perto da hora
     // dela: antes, com o áudio dela já chegado, gastava a vez (PUMP_BUDGET por bloco) das pistas
     // que seguram a largada, e a música com 64 falas do Maestro largava 320 ms depois (04/12)
-    const farPump = this.armDelay > ARM_FAR_S && !(this.startTime - currentTime < ARM_FAR_S);
-    if (!this.voice.primed && !farPump && this.voice.canPump() && (this.startTime - currentTime < PUMP_URGENT_S || takePump())) this.voice.pump();
+    // pista armada que não segura a largada (entra depois do ponto da busca): também só pré-aquece
+    // depois da largada, quando tem hora; até lá a vez fica com as pistas que seguram. A que segura
+    // só até o áudio da entrada chegar (armPrime falso) também.
+    const farPump = (this.armDelay > ARM_FAR_S && !(this.startTime - currentTime < ARM_FAR_S)) || (this.armGen !== 0 && (!this.armHold || !this.armPrime));
+    const v1 = this.voice;
+    if (!v1.primed && !farPump && v1.canPump() && (this.startTime - currentTime < PUMP_URGENT_S || v1.cheapPump() || takePump())) v1.pump();
+    // começo já processado tocando: o estado do SoundTouch entra antes do fim dele, na vez do bloco
+    // (perto do fim, sempre). Antes da largada a pista armada fica parada e não copia nada.
+    if (v1.head && !v1.headRestored && this.startTime <= currentTime + 0.1 && (v1.headLeft() <= HEAD_RESTORE_URGENT || takeRestore())) v1.restoreHead();
+    // SoundTouch ao vivo tocando (ou entrando já): a próxima sequência sai antes da hora, na vez do
+    // bloco, para as pistas não processarem todas no mesmo bloco (takeAhead)
+    if (v1.filter && v1.primed) {
+      const now = currentTime;
+      if (this.startTime - now < PUMP_URGENT_S && aheadOpen(now, frames / v1.sequenceFrames()) && v1.wantsAhead() && takeAhead(v1.stepSeqs)) v1.ahead();
+    }
     if (this.jump && !this.jump.voice.primed) this.jump.voice.pump();
     if (this.nextJump && !this.nextJump.voice.primed) this.nextJump.voice.pump();
-    if (!this.readyPosted) {
-      if (this.armGen) {
-        // armada: só confirma com o áudio da largada já na pista. A que entra bem depois da
-        // largada (armDelay > ARM_FAR_S) confirma sem pré-aquecer: com SoundTouch, o pré-aquecimento
-        // precisa do áudio do começo dela, que o disco só traz perto da hora. Antes ela esperava
-        // pré-aquecer para confirmar, e a música com falas do Maestro espalhadas (64 clipes curtos
-        // depois dos 18 s) só largava no prazo de 1,5 s, sem som até lá (04/12). Ela pré-aquece
-        // depois, quando o áudio chegar (pump acima, urgente nos últimos 100 ms).
-        if ((this.voice.primed || this.armDelay > ARM_FAR_S) && this.armedNow()) {
-          this.readyPosted = true;
-          try { this.post({ type: 'armed', arm: this.armGen }); } catch (e) {}
-        }
-      } else if (this.voice.primed) {
-        this.readyPosted = true;
-        try { this.post({ type: 'ready' }); } catch (e) {}
-      }
-    }
+    // armada: só confirma com o áudio da largada já na pista (confirmReady)
+    this.confirmReady();
 
     this.voice.starved = false;
     const swapAt = this.jump ? this.indexOf(this.jump.at, frames) : frames;
@@ -1130,12 +1943,17 @@ class ClipLane {
       this.jump = this.nextJump;
       this.nextJump = null;
       const wasPlaying = this.startTime <= j.at && !this.voice.drained;
-      this.fadeOutVoice = wasPlaying ? this.voice : null;
+      const oldVoice = this.voice;
+      const oldFade = this.fadeOutVoice;
+      this.fadeOutVoice = wasPlaying ? oldVoice : null;
       this.fadeOutTotal = j.crossfade;
       this.fadeOutDone = 0;
       // Loop e troca de BPM/tom continuam com o cruzamento de sempre, a partir do ganho cheio.
       this.fadeOutGain = 1;
       this.voice = j.voice;
+      // o fade-out anterior e a voz que não soava saem de uso
+      this.recycle(oldFade);
+      if (!wasPlaying) this.recycle(oldVoice);
       this.voice.starved = false;
       this.startTime = j.resumeAt;
       this.fadeInTotal = j.fadeIn ? j.crossfade : 0;
@@ -1144,6 +1962,8 @@ class ClipLane {
       this.renderFadeOut(outL, R, swapAt, frames);
       this.renderMain(outL, R, swapAt, frames, frames);
     }
+    // depois de uma reserva: a voz que quebrou desce da última amostra dela até zero
+    if (this.tailLeft > 0) this.renderTail(outL, R, frames);
 
     this.runs++;
     for (let i = 0; i < frames; i++) {
@@ -1180,6 +2000,10 @@ class ClipLane {
       this.endedPosted = true;
       try { this.post({ type: 'ended' }); } catch (e) {}
     }
+    // o bloco saiu inteiro: a última amostra dele é o ponto de partida do fade da reserva, se a pista
+    // quebrar no próximo
+    this.lastL = outL[frames - 1];
+    this.lastR = R[frames - 1];
     return true;
   }
 }
@@ -1238,8 +2062,17 @@ function makeTrackLane(id, gen, lane, env, idleMark) {
   // ({ arm, events }); entra na largada, deslocado pela diferença entre a hora pedida e a real.
   // launchArm/launchShift: a última largada desta pista e esse deslocamento (envelope dela que
   // chegar depois entra com o mesmo deslocamento).
-  return { id, gen, lane, env, dead: false, inLive: false, idleMark, idleRuns: 0, countedArm: 0, envHold: null, launchArm: 0, launchShift: 0 };
+  // failovers/failAt: quantas vezes a reserva assumiu esta pista e quando foi a última (FAILOVER_MAX).
+  // doneQ: último bloco (quanta do nó) em que a pista tocou (nodeFault toca só as que faltaram).
+  return { id, gen, lane, env, dead: false, inLive: false, idleMark, idleRuns: 0, countedArm: 0, envHold: null, launchArm: 0, launchShift: 0, failovers: 0, failAt: Number.NEGATIVE_INFINITY, doneQ: 0 };
 }
+
+// Operações numa pista que passam pela reserva quando quebram (TrackPlayerProcessor.laneOp).
+const OP_MESSAGE = 1;
+const OP_LAUNCH = 2;
+const OP_READY = 3;
+// Blocos seguidos com erro fora das pistas até o nó desistir (processorerror, caminho de antes).
+const NODE_FAULT_MAX = 8;
 
 // Evento de envelope (ParamEvent do gainShim.ts) deslocado de `d` segundos.
 function shiftEnvEvent(ev, d) {
@@ -1295,7 +2128,36 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     // avisos das pistas durante o bloco de som (saem juntos no fim dele)
     this.inProcess = false;
     this.outbox = [];
+    // blocos seguidos que quebraram fora das pistas (nodeFault)
+    this.faults = 0;
+    // vozes de reserva da thread de áudio: o primeiro nó monta (fora do bloco de som)
+    fillReserve();
+    // teto das vozes guardadas nas pistas paradas (pela memória da máquina; vale para a thread toda)
+    const po = options && options.processorOptions;
+    if (po && typeof po.parkedSpareBytes === 'number' && po.parkedSpareBytes >= 0) parkedSpareCap = po.parkedSpareBytes;
     this.port.onmessage = (ev) => this.handleMessage(ev.data || {});
+  }
+
+  // Voz guardada para cada pista que soa com SoundTouch e não tem nenhuma (ClipLane.wantsSpare), fora
+  // do bloco de som e na vez da thread (SPARE_FILL_BUDGET por bloco). O motor manda 'spares' a cada nó
+  // logo depois da largada, um nó por vez; o 'ping' da conferência completa o que faltou.
+  fillSpares() {
+    const now = currentTime;
+    const list = this.laneList;
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      if (e.dead) continue;
+      let want = false;
+      try { want = e.lane.wantsSpare(now); } catch (err) {}
+      if (!want) continue;
+      if (!takeSpareFill()) return;
+      try {
+        e.lane.addSpare();
+      } catch (err) {
+        // sem memória agora: tenta de novo no próximo aviso
+        return;
+      }
+    }
   }
 
   flushOutbox() {
@@ -1412,11 +2274,11 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     this.launchedShift = at - want;
     const list = this.laneList;
     for (let i = 0; i < list.length; i++) {
-      const l = list[i].lane;
-      if (!list[i].dead && l.armGen === gen) {
-        try { l.launchAt(at, false); } catch (err) { this.failLane(list[i], err); continue; }
-        this.settleEnv(list[i], gen, this.launchedShift);
-      }
+      const e = list[i];
+      if (e.dead || e.lane.armGen !== gen) continue;
+      // quebrou e a reserva não deu conta: a pista saiu da lista, e a seguinte está agora neste índice
+      if (!this.laneOp(e, OP_LAUNCH, at, false)) { if (list[i] !== e) i--; continue; }
+      this.settleEnv(e, gen, this.launchedShift);
     }
     this.dirty = true;
   }
@@ -1426,8 +2288,64 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     const l = e.lane;
     if (e.dead || !l.armGen || l.armGen !== this.launchedGen) return;
     const gen = l.armGen;
-    l.launchAt(this.launchedAt, true);
+    if (!this.laneOp(e, OP_LAUNCH, this.launchedAt, true)) return;
     this.settleEnv(e, gen, this.launchedShift);
+  }
+
+  // Uma operação na pista (mensagem, largada, confirmação). Se ela quebrar, a reserva assume
+  // (recoverLane) e a operação roda de novo, uma vez, na pista refeita: a busca, o salto ou a
+  // largada que quebrou valem do mesmo jeito. Quebrou de novo, ou sem reserva: a pista sai com
+  // laneError, como antes. true: a pista seguiu.
+  laneOp(e, op, a, b) {
+    let retried = false;
+    let first = null;
+    for (;;) {
+      try {
+        const l = e.lane;
+        if (op === OP_MESSAGE) l.handleMessage(a);
+        else if (op === OP_LAUNCH) l.launchAt(a, b);
+        else l.confirmReady();
+        if (retried) this.noteFailover(e, first);
+        return true;
+      } catch (err) {
+        if (retried || !this.recoverLane(e)) {
+          this.failLane(e, err);
+          return false;
+        }
+        retried = true;
+        first = err;
+      }
+    }
+  }
+
+  // A reserva assume a pista que quebrou (ClipLane.recover, com as vozes de reserva já montadas).
+  // false: sem reserva (pista solta, ou a reserva já assumiu FAILOVER_MAX vezes em FAILOVER_WINDOW_S:
+  // o defeito se repete e a reserva não resolve); quem chamou solta a pista com laneError.
+  recoverLane(e) {
+    const l = e.lane;
+    if (e.dead || !l || l.stopped) return false;
+    const now = currentTime;
+    if (now - e.failAt > FAILOVER_WINDOW_S) e.failovers = 0;
+    if (e.failovers >= FAILOVER_MAX) return false;
+    e.failovers++;
+    e.failAt = now;
+    try {
+      lendReserve(l);
+      l.recover();
+    } catch (err) {
+      return false;
+    }
+    this.dirty = true;
+    return true;
+  }
+
+  // A reserva assumiu e a pista seguiu: o motor registra ('laneFailover', com a pista e a geração,
+  // junto com os outros avisos do bloco). frame: de onde a voz de reserva tocou (áudio original).
+  noteFailover(e, err) {
+    const l = e.lane;
+    try {
+      l.post({ type: 'laneFailover', message: errText(err), count: e.failovers, frame: l.voice ? l.voice.origin : -1, at: currentTime });
+    } catch (x) {}
   }
 
   // A pista largou com `arm`: o envelope que o motor marcou no relógio provisório dessa largada
@@ -1473,20 +2391,32 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
 
   handleMessage(d) {
     if (this.shut || !d) return;
+    // a reserva foi usada: refeita aqui, fora do bloco de som
+    if (reserveShort) fillReserve();
     const type = d.type;
     if (type === 'batch') {
       // tudo no mesmo bloco, na ordem em que veio
       const items = d.items;
+      // os avisos das pistas durante o lote (a busca armada confirma já na chegada) saem juntos,
+      // numa mensagem só, como os do bloco de som: 80 'armed' separados custavam ~1 ms cada
+      const outer = this.inProcess;
+      this.inProcess = true;
       // um item com erro não pode levar junto os seguintes (de outras pistas, inclusive): o erro de
       // pista já vira laneError lá dentro; qualquer outro fica só naquele item
-      if (items) {
-        for (let i = 0; i < items.length; i++) {
-          try { this.handleMessage(items[i] || {}); } catch (err) {}
+      try {
+        if (items) {
+          for (let i = 0; i < items.length; i++) {
+            try { this.handleMessage(items[i] || {}); } catch (err) {}
+          }
         }
+      } finally {
+        this.inProcess = outer;
+        if (!outer) this.flushOutbox();
       }
       return;
     }
-    if (type === 'ping') { this.pong(d.round); return; }
+    if (type === 'ping') { this.pong(d.round); this.fillSpares(); return; }
+    if (type === 'spares') { this.fillSpares(); return; }
     if (type === 'shutdown') { this.shutdown(); return; }
     if (type === 'clock') { this.attachClock(d.buffer); return; }
     if (type === 'launch') {
@@ -1502,6 +2432,11 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     if (type === 'add') {
       this.addLane(id, d.gen, d.options || {});
       const added = this.lanes.get(id);
+      // armada com o começo já processado: confirma na chegada, como a busca armada, sem esperar o
+      // primeiro bloco dela (as outras confirmam no bloco, juntas numa mensagem só)
+      if (added && added.lane.armGen && added.lane.voice && added.lane.voice.head) {
+        if (!this.laneOp(added, OP_READY)) return;
+      }
       if (added) this.lateJoin(added);
       return;
     }
@@ -1523,14 +2458,15 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
       this.applyEnv(e, evs, arm && e.launchArm === arm ? e.launchShift : 0);
       return;
     }
-    try {
-      e.lane.handleMessage(d);
-    } catch (err) {
-      // mensagem que quebra a pista: avisa uma vez e solta só ela
-      this.failLane(e, err);
-      return;
-    }
+    // mensagem que quebra a pista: a reserva assume e a mensagem vale nela; quebrou de novo (a
+    // mensagem é que está ruim), avisa uma vez e solta só ela
+    if (!this.laneOp(e, OP_MESSAGE, d)) return;
     if (e.lane.stopped) { this.dropLane(e); return; }
+    // o áudio de uma pista com o começo já processado chegou (vem logo atrás do 'add'): confirma
+    // na chegada, sem esperar o primeiro bloco dela
+    if (type === 'stream' && e.lane.armGen && !e.lane.readyPosted && e.lane.voice && e.lane.voice.head) {
+      if (!this.laneOp(e, OP_READY)) return;
+    }
     // armada de novo (outra largada), guardada ou desarmada: o envelope que esperava não vale mais
     if (e.envHold && e.envHold.arm !== e.lane.armGen) e.envHold = null;
     if (e.lane.armGen) this.lateJoin(e);
@@ -1546,8 +2482,9 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
       try {
         this.port.postMessage({ type: 'laneError', lane: id, gen: gen | 0, message: String(err && err.message ? err.message : err) });
       } catch (x) {}
-      // nasceria armada: entra na conta das confirmadas, senão a largada esperava o prazo por ela
-      if (typeof options.arm === 'number' && options.arm > 0) this.countArmed({ countedArm: 0 }, options.arm | 0);
+      // nasceria armada segurando a largada: entra na conta das confirmadas, senão a largada
+      // esperava o prazo por ela
+      if (typeof options.arm === 'number' && options.arm > 0 && options.hold !== false) this.countArmed({ countedArm: 0 }, options.arm | 0);
     }
   }
 
@@ -1561,8 +2498,9 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     let entry = null;
     const post = (m) => {
       m.lane = id; m.gen = g;
-      // pista pronta para a largada: entra na conta do relógio na hora, sem esperar a tela
-      if (m.type === 'armed' && entry) this.countArmed(entry, m.arm);
+      // pista pronta para a largada: entra na conta do relógio na hora, sem esperar a tela (só a
+      // que segura a largada; as outras nem confirmam)
+      if (m.type === 'armed' && entry && entry.lane.armHold) this.countArmed(entry, m.arm);
       if (this.inProcess) this.outbox.push(m);
       else port.postMessage(m);
     };
@@ -1581,7 +2519,7 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     // confirmadas nunca chegavam às esperadas e a música só largava no prazo (1,5 s de silêncio).
     // A etiqueta do relógio já é a da largada desde o openLaunch: vale antes da hora publicada.
     const arm = e.lane && e.lane.armGen;
-    if (arm) this.countArmed(e, arm);
+    if (arm && e.lane.armHold) this.countArmed(e, arm);
     e.dead = true;
     try { e.lane.release(); } catch (err) {}
     if (this.lanes.get(e.id) === e) this.lanes.delete(e.id);
@@ -1622,7 +2560,8 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     if (e.dead || l.stopped) return false;
     const v = l.voice;
     if (!v) return false;
-    if (l.jump || l.nextJump || l.fadeOutVoice) return true;
+    // tailLeft: a reserva acabou de assumir e a voz que quebrou ainda desce até zero
+    if (l.jump || l.nextJump || l.fadeOutVoice || l.tailLeft > 0) return true;
     // armada longe da hora dela, já confirmada: parada até ARM_FAR_S antes de entrar (laneWake),
     // quando volta para pré-aquecer. Sem som até lá, o envelope não importa.
     if (l.farIdle(now)) return false;
@@ -1654,13 +2593,17 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     const q = this.quanta;
     for (let i = 0; i < list.length; i++) {
       const e = list[i];
-      if (this.laneIsLive(e, now)) {
+      // pista com estado que nem a conta de viva aguenta: entra na lista, e o bloco dela (com a
+      // reserva) decide se segue ou sai; a lista dos outros não é perdida
+      let isLive = true;
+      try { isLive = this.laneIsLive(e, now); } catch (err) {}
+      if (isLive) {
         live.push(e);
         // volta a tocar neste bloco: os blocos parados desde idleMark entram na conta
         if (!e.inLive) { e.idleRuns += q - e.idleMark; e.inLive = true; }
       } else {
-        // sai da lista viva: este bloco já é o primeiro parado
-        if (e.inLive) { e.idleMark = q; e.inLive = false; }
+        // sai da lista viva: este bloco já é o primeiro parado (e a pista não entrega nada nele)
+        if (e.inLive) { e.idleMark = q; e.inLive = false; e.lane.lastL = 0; e.lane.lastR = 0; }
         const w = this.laneWake(e, now);
         if (w < wake) wake = w;
       }
@@ -1712,11 +2655,45 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     if (this.shut) return false;
     this.inProcess = true;
     try {
-      return this.render(outputs);
+      const alive = this.render(outputs);
+      this.faults = 0;
+      return alive;
+    } catch (err) {
+      return this.nodeFault(err, outputs);
     } finally {
       this.inProcess = false;
       this.flushOutbox();
     }
+  }
+
+  // Erro fora das pistas (as pistas já passam pela reserva). Uma exceção que sai do process derruba
+  // o nó para sempre (processorerror): todas as pistas da faixa mudas até o motor recriar tudo pela
+  // tela, e o reprodutor por faixa desligado até reabrir o programa. Aqui as pistas que estavam
+  // tocando e ainda não tocaram neste bloco tocam agora (senão ficariam um bloco atrás do relógio),
+  // a lista viva é refeita no próximo bloco e o motor fica sabendo ('nodeFault', uma vez por
+  // sequência). Só o erro que se repete NODE_FAULT_MAX blocos seguidos derruba o nó (caminho de antes).
+  nodeFault(err, outputs) {
+    this.dirty = true;
+    this.faults++;
+    if (this.faults === 1) this.outbox.push({ type: 'nodeFault', message: errText(err) });
+    if (this.faults >= NODE_FAULT_MAX) throw err;
+    try {
+      const out = outputs[0];
+      const outL = out[0];
+      const outR = out[1] || out[0];
+      const frames = outL.length;
+      const now = currentTime;
+      const q = this.quanta;
+      this.useFrames(frames);
+      const list = this.laneList;
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        if (e.inLive && e.doneQ !== q) this.renderLane(e, outL, outR, frames, now, now, false);
+      }
+    } catch (x) {
+      // o bloco sai com o que já foi somado
+    }
+    return true;
   }
 
   render(outputs) {
@@ -1744,24 +2721,45 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
     // nenhuma pista viva: só silêncio, sem mais nada
     if (live.length === 0) return true;
     this.useFrames(frames);
-    const sL = this.sL;
-    const sR = this.sR;
-    const gain = this.gain;
     const next = now + frames / sampleRate;
     let changed = false;
     for (let n = 0; n < live.length; n++) {
-      const e = live[n];
-      if (e.dead) { changed = true; continue; }
-      let alive = true;
+      if (this.renderLane(live[n], outL, outR, frames, now, next, !changed)) changed = true;
+    }
+    // alguma pista parou, acabou ou saiu: a lista é refeita no próximo bloco
+    if (changed) this.dirty = true;
+    return true;
+  }
+
+  // Uma pista no bloco: toca, aplica o envelope e soma na saída. true: a lista viva muda (a pista
+  // parou, acabou, saiu ou quebrou). check: conferir se ela continua viva no bloco seguinte (basta
+  // uma mudança no bloco para a lista ser refeita, então depois da primeira não precisa).
+  renderLane(e, outL, outR, frames, now, next, check) {
+    if (e.dead) return true;
+    // tocou neste bloco (o nodeFault não toca de novo)
+    e.doneQ = this.quanta;
+    let changed = false;
+    let alive = true;
+    try {
+      alive = e.lane.process(this.laneOut);
+    } catch (err) {
+      // a pista quebrou no meio do bloco: a reserva assume já neste bloco, do começo dele (o que
+      // a pista escreveu antes de quebrar é refeito). Sem reserva, ou se quebrar de novo, sai.
+      changed = true;
+      if (!this.recoverLane(e)) { this.failLane(e, err); return true; }
       try {
         alive = e.lane.process(this.laneOut);
-      } catch (err) {
-        this.failLane(e, err);
-        changed = true;
-        continue;
+      } catch (err2) {
+        this.failLane(e, err2);
+        return true;
       }
-      if (!alive) { this.dropLane(e); changed = true; continue; }
-      const env = e.env;
+      this.noteFailover(e, err);
+    }
+    if (!alive) { this.dropLane(e); return true; }
+    const sL = this.sL;
+    const sR = this.sR;
+    const env = e.env;
+    try {
       // ganho constante no bloco? (depois de um 'set' sempre sobra um evento-âncora, então
       // events.length quase nunca é 0: a conta é pelo bloco). Constante quando nenhum evento cai
       // dentro do bloco e não há rampa em curso; daí g é um número só.
@@ -1790,15 +2788,19 @@ class TrackPlayerProcessor extends AudioWorkletProcessor {
         }
         // g === 0: pista muda neste bloco, nada a somar (ela rodou para seguir no tempo)
       } else {
+        const gain = this.gain;
         env.fill(gain, now, frames, sampleRate);
         for (let i = 0; i < frames; i++) outL[i] += sL[i] * gain[i];
         if (outR !== outL) for (let i = 0; i < frames; i++) outR[i] += sR[i] * gain[i];
       }
-      if (!changed && !this.laneIsLive(e, next)) changed = true;
+      if (check && !changed && !this.laneIsLive(e, next)) changed = true;
+    } catch (err) {
+      // envelope com erro (a reserva refaz as vozes, não o envelope): a pista sai e o motor a
+      // recria pela tela, com um envelope novo
+      this.failLane(e, err);
+      return true;
     }
-    // alguma pista parou, acabou ou saiu: a lista é refeita no próximo bloco
-    if (changed) this.dirty = true;
-    return true;
+    return changed;
   }
 }
 
