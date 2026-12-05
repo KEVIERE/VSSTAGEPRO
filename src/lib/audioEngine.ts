@@ -8,8 +8,10 @@ import { deviceSampleRate } from '@/lib/audioDecoder';
 import { loadHeads, loadStretchedHeads, wantsStretchedHead } from '@/lib/instantStart';
 import { releaseSharedStore, setReuseCap, setSharedTransport, sharedTransportOn } from '@/lib/sharedClipStore';
 import { clearStartCache, configureStartCache, getStart, hasStart, putStart, rankByOrder, startCacheEpoch, startCachePlan, startCacheSeconds, startCacheStats, startKey, startSlice, type StartRank } from '@/lib/startCache';
+import { clearProcessedStart, configureProcessedStart, getProcessedStart, hasProcessedStart, processedKey, processedStartEpoch, processedStartPlan, processedStartSeconds, processedStartStats, putProcessedStart, renderProcessedStart } from '@/lib/processedStart';
+import { headInputSpan, voiceLeadFrames, type StretchHead } from '@/lib/stretchHead';
 import { ClipHandle, ClipGainShim, ClipPanShim, readTrackPlayerKey, setTrackPlayerOffHandler, TrackPlayerPool, type LaunchInfo } from '@/lib/trackPlayer';
-import { armDelayFor, dropIfOwned, emptyRelaunch, LAUNCH_CAP_MS, outputTimeOf, sameLane, splitReusable, STARTED_CHECK_MS, waitArmed, type LaneSnapshot } from '@/lib/songSwitch';
+import { armDelayFor, dropIfOwned, emptyRelaunch, holdsSeekEntry, holdsSeekLaunch, LAUNCH_CAP_MS, outputTimeOf, sameLane, splitReusable, STARTED_CHECK_MS, waitArmed, type LaneSnapshot } from '@/lib/songSwitch';
 import { audioStreamer, diskStreamer, DISK_CHUNK_FRAMES, PRIORITY_NEXT, PRIORITY_ON_AIR } from '@/lib/audioStreamer';
 import type { DiskHandle, InitialWindow, RangeReader, StreamHandle } from '@/lib/audioStreamer';
 import { cachedRangeReader, cachedRangeReaders, openRangeReader, openRangeReaders } from '@/lib/diskSource';
@@ -111,6 +113,9 @@ const WARM_RETRY_MS = 60_000;
 const SOUND_TS_TOLERANCE_MS = 80;
 // Começos guardados depois de uma largada a frio: quanto copiar por volta da tela, antes de dar a vez.
 const KEEP_SLICE_MS = 4;
+// Começos já processados (BPM ou tom mudado) tocando: um clipe por vez e, depois de cada um, uma
+// pausa do mesmo tamanho (no máximo metade de um núcleo para o worker), nunca menos que isto.
+const HEAD_PAUSE_MIN_MS = 20;
 // Depois da troca cruzada do LR mágico (rampa de 15 ms), quando a entrada do caminho fechado sai.
 const PATH_PARK_MS = 50;
 
@@ -809,6 +814,7 @@ class AudioEngine {
       setTrackPlayerOffHandler((reason) => reportAppError('reprodutor_caiu', 'O motor novo (reprodutor por faixa) caiu com erro interno. As próximas músicas tocam no motor anterior até o programa abrir de novo.', { reason }, 'track-player-off'));
       this.trackPool = new TrackPlayerPool(ctx);
       this.trackPool.onLaunched = (arm, at, _asked, info) => this.noteLaunched(arm, at, info);
+      this.trackPool.onNodeFault = (trackId, message) => this.noteNodeFault(trackId, message);
     }
     return this.trackPool;
   }
@@ -1002,11 +1008,15 @@ class AudioEngine {
         waits.push(this.armLane(p.node, arm));
         ids.push(p.clipId);
         lanes.push({ clipId: p.clipId, node: p.node });
+        const tempo = tempoFromBpm(params.bpmAdjust);
+        const pitch = isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1;
+        const process = processFor(params);
         try {
           p.node.port.postMessage({
             type: 'seek', offsetSamples, fadeInFrames: entryFadeFrames(track, offsetSamples > 0 ? 512 : 1, offsetSamples > 0),
-            tempo: tempoFromBpm(params.bpmAdjust), pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
-            process: processFor(params), dropPartial: true, arm, armDelay: armDelayFor(p.clipStartTime, startOffset, alpha),
+            tempo, pitch, process, dropPartial: true, arm, armDelay: armDelayFor(p.clipStartTime, startOffset, alpha),
+            // começo já processado deste ponto (BPM ou tom mudado): a pista confirma sem pré-aquecer
+            head: this.processedHeadFor(clip, p.sampleRate, p.bufferLength, offsetSamples, tempo, pitch, process),
           });
         } catch { /* ignore */ }
         this.focusFeed(p.node, offsetSamples, PRIORITY_ON_AIR, armDelayFor(p.clipStartTime, startOffset, alpha));
@@ -1553,8 +1563,33 @@ class AudioEngine {
         registrarDiag({ tipo: 'largada-atrasada', faixa: clipId, duracaoMs: ev.data.ms });
         // largada armada que mesmo assim chegou atrasada: só se a thread de áudio parou (é erro)
         if (ev.data.launch === true) this.noteLateLaunch(songId, clipId, ev.data.ms);
-      }
+      } else if (type === 'laneFailover') this.noteLaneFailover(songId, clipId, ev.data);
     };
+  }
+
+  /**
+   * A pista quebrou na thread de áudio e a reserva assumiu no mesmo bloco, no mesmo ponto
+   * (clipPlayerProcessor.js, recoverLane): o som não parou e nada precisa ser recriado. Fica no
+   * diário e vai ao painel do dono, para o defeito não passar calado.
+   */
+  private noteLaneFailover(songId: string, clipId: string, d: Record<string, unknown>) {
+    registrarDiag({ tipo: 'reserva', faixa: clipId });
+    const st = useStore.getState();
+    const clip = st.clips.find((c) => c.id === clipId);
+    const song = st.songs.find((s) => s.id === songId);
+    console.warn('[audioEngine] uma pista quebrou na thread de áudio e a reserva assumiu no mesmo ponto', clip?.name ?? clipId, d.message);
+    reportAppError('reprodutor_caiu', `O reprodutor da faixa ${clip ? `"${clip.name}"` : 'de uma faixa'} deu erro em "${song?.name ?? 'música'}" e a reserva assumiu no mesmo ponto, sem parar o som.`, {
+      reserva: true, erro: typeof d.message === 'string' ? d.message.slice(0, 300) : null, vez: d.count ?? null, tocando: this.isPlayingSong(songId),
+    }, `reserva|${songId}|${clipId}`);
+  }
+
+  /** O nó de uma faixa teve erro fora das pistas, segurou e seguiu tocando ('nodeFault'). */
+  private noteNodeFault(trackId: string, message: string) {
+    const track = useStore.getState().tracks.find((t) => t.id === trackId);
+    console.warn('[audioEngine] o reprodutor de uma faixa teve erro fora das pistas e seguiu tocando', track?.name ?? trackId, message);
+    reportAppError('reprodutor_caiu', `O reprodutor da faixa ${track ? `"${track.name}"` : 'de uma faixa'} teve um erro e seguiu tocando.`, {
+      reserva: true, no: true, erro: message.slice(0, 300), tocando: this.isPlaying,
+    }, `no|${trackId}`);
   }
 
   // Nada fica mudo sem aviso: se o áudio de uma faixa chega atrasado, a faixa segue no tempo
@@ -2593,14 +2628,20 @@ class AudioEngine {
           continue;
         }
 
+        const pitch = melodic ? pitchFromCents(cents) : 1;
+        const process = processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner });
+        // começo já processado do ponto 0: a pista preparada não pré-aquece o SoundTouch enquanto a
+        // música no ar toca (o Play manda a busca dele, com o começo do ponto de largada)
+        const head = this.trackModeFor(songId) ? this.processedHeadFor(clip, sampleRate, buffer.length, 0, tempo, pitch, process) : null;
         const { node, clipGain, clipPan: clipPanner } = this.makeClipPlayer(ctx, track, target, tracks, lr, buffer.length, {
           sampleRate,
           offsetSamples: 0,
           tempo,
-          pitch: melodic ? pitchFromCents(cents) : 1,
-          process: processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner }),
+          pitch,
+          process,
           primeTargetFrames: 2048,
           fadeInFrames: 0,
+          ...(head ? { head } : {}),
         }, {
           // O áudio vai em trechos, atrás da música no ar, sem cópia grande na thread principal.
           feed: (n) => { this.feed(n, buffer, 0, PRIORITY_NEXT); },
@@ -2700,14 +2741,19 @@ class AudioEngine {
           pending.push({ ...revived, clipStartTime: clip.startTime, clipDuration: clipPlayLength(clip), ready: Promise.resolve() });
           continue;
         }
+        const pitch = isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1;
+        const process = processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner });
+        // começo já processado do ponto 0: sem pré-aquecer o SoundTouch atrás da música no ar
+        const head = this.trackModeFor(songId) ? this.processedHeadFor(clip, sampleRate, length, 0, tempo, pitch, process) : null;
         const { node, clipGain, clipPan: clipPanner } = this.makeClipPlayer(ctx, track, target, tracks, lr, length, {
           sampleRate,
           offsetSamples: 0,
           tempo,
-          pitch: isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1,
-          process: processFor({ bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner }),
+          pitch,
+          process,
           primeTargetFrames: 2048,
           fadeInFrames: 0,
+          ...(head ? { head } : {}),
         }, {
           feed: (n) => {
             if (reader) this.feedDisk(n, reader, 0, PRIORITY_NEXT);
@@ -3294,11 +3340,146 @@ class AudioEngine {
   private warmDoneEpoch = -1;
   /** Teto cheio: músicas de prioridade igual ou menor que esta não tentam até algo sair do guardado. */
   private warmFull: { epoch: number; rank: number } | null = null;
+  /** Teto e segundos por clipe dos começos já processados (BPM ou tom mudado), pela memória. */
+  private headPlan = processedStartPlan(undefined);
+  /** Músicas (com o BPM, tom e entrada de agora) com o começo processado de todas as faixas feito. */
+  private headsDone = new Set<string>();
+  private headsDoneClips: unknown = null;
+  private headsDoneEpoch = -1;
+  /** Teto dos processados cheio: as de prioridade igual ou menor esperam algo sair. */
+  private headsFull: { epoch: number; rank: number } | null = null;
+  private gateModule: Promise<typeof import('@/lib/backgroundGate')> | null = null;
+
+  /**
+   * Portão do trabalho de fundo livre agora (música parada, pessoa sem mexer, nada abrindo). Import
+   * sob demanda: o portão importa este arquivo.
+   */
+  private async gateFree(): Promise<boolean> {
+    try {
+      this.gateModule ??= import('@/lib/backgroundGate');
+      return (await this.gateModule).backgroundGate.isFree();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Começo já processado guardado deste clipe, deste ponto e destes BPM e tom (null: larga ao vivo). */
+  private processedHeadFor(clip: AudioClip | undefined, sampleRate: number, total: number, offsetSamples: number, tempo: number, pitch: number, process: boolean): StretchHead | null {
+    if (!clip || !process || !this.startCacheOn || offsetSamples >= total) return null;
+    return getProcessedStart(processedKey(startKey(clip.id, getClipSource(clip.id), sampleRate, clip.trimStart ?? 0, offsetSamples), tempo, pitch, process, total));
+  }
+
+  /**
+   * Começo já processado (passo E5) das faixas de uma música com BPM ou tom mudado, na entrada dela:
+   * o que a voz ao vivo tocaria nos primeiros processedStartSeconds(), feito no worker, mais o estado
+   * do SoundTouch no fim. Na largada a pista toca o pronto sem pré-aquecer e segue ao vivo sem salto
+   * (clipPlayerProcessor.js, attachHead). Parada: só com o portão do fundo livre. Tocando: só a
+   * selecionada e a próxima, depois de a música no ar receber todo o áudio, um clipe por vez e com
+   * pausa do tamanho do trabalho (o worker nunca passa de metade de um núcleo), e só quando a
+   * máquina tem folga (headsWhilePlaying). true: trabalhou (uma música por volta do aquecimento).
+   */
+  private async warmHeads(songId: string, pos: number, rank: StartRank, playing: boolean): Promise<boolean> {
+    if (playing && !this.headsWhilePlaying(songId)) return false;
+    const st = useStore.getState();
+    const song = st.songs.find((x) => x.id === songId);
+    if (!song) return false;
+    const offset = entryPoint(song);
+    const params = paramsAt(song, offset);
+    if (!processFor(params)) return false;
+    const epoch = processedStartEpoch();
+    if (st.clips !== this.headsDoneClips || epoch !== this.headsDoneEpoch) {
+      this.headsDone.clear();
+      this.headsDoneClips = st.clips;
+      this.headsDoneEpoch = epoch;
+    }
+    if (this.headsFull && this.headsFull.epoch !== epoch) this.headsFull = null;
+    if (this.headsFull && pos >= this.headsFull.rank) return false;
+    const variant = `${playbackKey(song)}|${offset}`;
+    const doneKey = `${songId}|${variant}`;
+    if (this.headsDone.has(doneKey)) return false;
+    const failed = this.warmFailedAt.get(songId);
+    if (failed !== undefined && performance.now() - failed < WARM_RETRY_MS) return false;
+    if (playing ? songId !== st.selectedSongId && songId !== st.transport.nextSongId : !(await this.gateFree())) return false;
+    const tempo = tempoFromBpm(params.bpmAdjust);
+    const cents = params.tuner * 100;
+    const all = this.clipsWithSource(songId);
+    const clips = all.filter((c) => c.startTime - offset <= START_SKIP_AHEAD_S);
+    if (clips.length === 0) return false;
+    const tracks = st.tracks;
+    this.warming = true;
+    let worked = false;
+    try {
+      const readers = cachedRangeReaders(all) ?? await openRangeReaders(all);
+      if (!readers) { this.warmFailedAt.set(songId, performance.now()); return false; }
+      for (const c of clips) {
+        if (this.isSettling() || !this.startCacheOn || this.waking > 0) return worked;
+        if (this.isPlaying !== playing || (playing && !this.onAirFeedsIdle())) return worked;
+        if (playing && !this.headsWhilePlaying(songId)) return worked;
+        // parada: a pessoa voltou a mexer ou algo abriu, o resto espera a próxima volta
+        if (!playing && worked && !(await this.gateFree())) return worked;
+        const r = readers.get(c.id);
+        const track = tracks.find((t) => t.id === c.trackId);
+        if (!r || !track) continue;
+        const from = Math.min(r.length, Math.floor(Math.max(0, offset - c.startTime) * r.sampleRate));
+        if (from >= r.length) continue;
+        const pitch = isMelodicTrack(track, tracks) ? pitchFromCents(cents) : 1;
+        const key = processedKey(this.startKeyOf(c, r, from), tempo, pitch, true, r.length);
+        if (hasProcessedStart(key)) continue;
+        const frames = Math.max(1, Math.round(processedStartSeconds() * r.sampleRate));
+        // o SoundTouch começa a ler antes do ponto (o adiantamento da voz); antes do clipe é silêncio
+        const start = Math.max(0, from - voiceLeadFrames(r.sampleRate, tempo, pitch));
+        const span = Math.min(r.length - start, headInputSpan(r.sampleRate, frames, tempo));
+        if (span <= 0) continue;
+        worked = true;
+        let head: StretchHead | null = null;
+        const t0 = performance.now();
+        try {
+          const channels = await r.read(start, span);
+          const left = channels[0];
+          if (!left?.length) continue;
+          head = await renderProcessedStart({ left, right: channels[1] ?? left, start, total: r.length, sr: r.sampleRate, tempo, pitch, offset: from, frames });
+        } catch {
+          this.warmFailedAt.set(songId, performance.now());
+          return worked;
+        }
+        const spent = performance.now() - t0;
+        if (!head) continue;
+        // teto cheio de músicas tão ou mais importantes: para, sem soltar a selecionada nem a próxima
+        if (!putProcessedStart(key, songId, variant, head, rank)) {
+          this.headsFull = { epoch: processedStartEpoch(), rank: pos };
+          return worked;
+        }
+        // tocando: o worker descansa o mesmo tempo que trabalhou
+        if (playing) await new Promise((res) => setTimeout(res, Math.max(HEAD_PAUSE_MIN_MS, spent)));
+      }
+      this.headsDone.add(doneKey);
+      return worked;
+    } finally {
+      this.warming = false;
+    }
+  }
+
+  /**
+   * Começo processado de `songId` com a música tocando? Não para a música no ar (o começo dela só
+   * serviria se ela fosse recomeçada). Nem enquanto o áudio ajustado dela é aberto e processado
+   * (ensureSongLoaded e o render, que já ocupam um worker por núcleo menos um): no i3 ficavam juntos
+   * o SoundTouch ao vivo em todas as pistas, os workers do render, o deste começo e a tela abrindo a
+   * música inteira. Com até 4 threads (i3 de 2 núcleos), só com a música parada.
+   */
+  private headsWhilePlaying(songId: string): boolean {
+    const threads = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
+    if (threads <= 4) return false;
+    if (songId === this.currentSongId) return false;
+    if (this.renderingSongs.size > 0 || this.renderTimers.size > 0) return false;
+    // a música no ar ainda vai abrir e processar o áudio ajustado dela (afterDiskStart)
+    return !(this.currentSongId && this.needsRender(this.currentSongId));
+  }
 
   private startWarm() {
     if (this.warmTimer !== null || typeof window === 'undefined') return;
     const desktop = (window as unknown as { vsDesktop?: { totalMemory?: number } }).vsDesktop;
     this.startPlan = startCachePlan(desktop?.totalMemory);
+    this.headPlan = processedStartPlan(desktop?.totalMemory);
     // o reaproveitamento dos blocos compartilhados vale para os dois caminhos (com e sem a chave)
     setReuseCap(desktop?.totalMemory);
     this.syncStartCache();
@@ -3311,6 +3492,8 @@ class AudioEngine {
     if (on !== this.startCacheOn) {
       this.startCacheOn = on;
       configureStartCache(on ? this.startPlan : { seconds: this.startPlan.seconds, bytes: 0 });
+      // os começos já processados seguem a mesma chave (só o reprodutor por faixa os usa)
+      configureProcessedStart(on ? this.headPlan : { seconds: this.headPlan.seconds, bytes: 0 });
       this.resetWarm();
     }
     return on;
@@ -3321,6 +3504,9 @@ class AudioEngine {
     this.warmDoneClips = null;
     this.warmFull = null;
     this.warmFailedAt.clear();
+    this.headsDone.clear();
+    this.headsDoneClips = null;
+    this.headsFull = null;
   }
 
   /** A música no ar já recebeu todo o áudio dela (o disco está livre para o aquecimento). */
@@ -3363,7 +3549,11 @@ class AudioEngine {
     const rank = rankByOrder(order);
     for (let pos = 0; pos < order.length; pos++) {
       const songId = order[pos];
-      if (this.warmDone.has(songId)) continue;
+      if (this.warmDone.has(songId)) {
+        // começo cru guardado: falta o já processado (BPM ou tom mudado)? uma música por volta
+        if (await this.warmHeads(songId, pos, rank, playing)) return;
+        continue;
+      }
       // teto cheio de músicas mais importantes: esta e as de baixo esperam algo sair do guardado
       if (this.warmFull && pos >= this.warmFull.rank) break;
       const failed = this.warmFailedAt.get(songId);
@@ -3384,6 +3574,7 @@ class AudioEngine {
         return from >= r.length || hasStart(this.startKeyOf(c, r, from));
       })) {
         this.warmDone.add(songId);
+        if (await this.warmHeads(songId, pos, rank, playing)) return;
         continue;
       }
       this.warming = true;
@@ -3428,6 +3619,11 @@ class AudioEngine {
   /** Para o diagnóstico: quanto do setlist já larga sem o disco. */
   startCacheInfo() {
     return startCacheStats();
+  }
+
+  /** Para o diagnóstico: começos já processados (BPM ou tom mudado) guardados. */
+  processedStartInfo() {
+    return processedStartStats();
   }
 
   async playSong(songId: string, startOffset = 0, options?: { fastSeek?: boolean }) {
@@ -3813,7 +4009,10 @@ class AudioEngine {
     const playClips = clips.filter((c) => store.tracks.some((t) => t.id === c.trackId) && (disk?.has(c.id) || audioFor(c)));
     // Com BPM/tom alterados, o começo já ajustado evita ligar o processamento ao vivo de todas as faixas na largada.
     // Esse começo é o do arquivo: com algum clipe cortado no início (split), todas processam ao vivo juntas.
-    const stretched = wantsStretchedHead(song) && !playClips.some((c) => (c.trimStart ?? 0) > 0)
+    // No reprodutor por faixa não: a leitura dele (segundos de cada faixa, do disco) ficava entre o
+    // clique e o som, e a troca para o ao vivo era um cruzamento entre duas leituras. Lá a pista
+    // recebe o começo já processado da memória (processedStart) e segue ao vivo sem salto.
+    const stretched = !this.trackModeFor(songId) && wantsStretchedHead(song) && !playClips.some((c) => (c.trimStart ?? 0) > 0)
       ? await loadStretchedHeads(song, playClips, headPitchFor, 0)
       : null;
     if (myGen !== this.playGeneration) return;
@@ -3913,6 +4112,7 @@ class AudioEngine {
           revived.node.port.postMessage({
             type: 'seek', offsetSamples: off, fadeInFrames: entryFade, tempo, pitch, process: processFor(params),
             dropPartial: true, arm: armCold, armDelay,
+            head: this.processedHeadFor(clip, revived.sampleRate, revived.bufferLength, off, tempo, pitch, processFor(params)),
           });
         } catch { /* ignore */ }
         this.focusFeed(revived.node, off, PRIORITY_ON_AIR, armDelay);
@@ -3930,6 +4130,8 @@ class AudioEngine {
       const bufferLength = reader ? reader.length : heads ? heads.get(clip.id)!.fullFrames : buffer!.length;
 
       let remounted: Pending['remounted'] = null;
+      // começo já processado (BPM ou tom mudado), só no reprodutor por faixa e sem o começo do disco
+      const head = ready || !this.trackModeFor(songId) ? null : this.processedHeadFor(clip, sampleRate, bufferLength, offsetSamples, tempo, pitch, processFor(params));
       const { node, clipGain, clipPan } = this.makeClipPlayer(ctx, track, target, tracks, lr, bufferLength, {
         sampleRate,
         offsetSamples,
@@ -3939,6 +4141,7 @@ class AudioEngine {
         primeTargetFrames: fastSeek ? 1024 : 2048,
         fadeInFrames: entryFade,
         ...(ready ? { renderedLeft: ready.left, renderedRight: ready.right, renderedTempo: tempo, renderedPitch: pitch, renderedValidFrames: ready.validFrames, renderedLeadFrames: this.headLeadFrames(clip, tempo, pitch, sampleRate) } : {}),
+        ...(head ? { head } : {}),
         ...(armCold ? { arm: armCold, armDelay } : {}),
       }, {
         feed: (n) => {
@@ -4323,6 +4526,7 @@ class AudioEngine {
       // começos guardados do projeto anterior: as chaves dele não servem mais (arquivos novos) e
       // só ocupavam o teto até sair pela fila
       clearStartCache();
+      clearProcessedStart();
       this.keepQueue.length = 0;
       this.resetWarm();
     });
@@ -5103,9 +5307,14 @@ class AudioEngine {
 
   /**
    * Busca com a música tocando no reprodutor por faixa (cursor na régua, região, medley, controle
-   * remoto). Cada pista vai calada ao ponto novo e avisa 'armed' quando o áudio dele chegou; a hora
-   * sai para todas juntas pelo relógio compartilhado. Antes a hora era marcada já e a pista que
-   * recebia a ordem tarde (thread de áudio ocupada) pulava áudio para alcançar.
+   * remoto). Cada pista vai calada ao ponto novo (a voz que soava sai num fade de 256 quadros) e a
+   * hora sai para todas juntas pelo relógio compartilhado, assim que as pistas que SOAM no ponto
+   * novo confirmarem o áudio dele (holdsSeekLaunch). As que entram até 2 s depois seguram só até o
+   * áudio da entrada estar nelas, sem pré-aquecer (holdsSeekEntry: com ele na memória, confirmam na
+   * chegada da ordem); as que entram mais adiante armam junto, sem segurar. Todas recebem a hora na
+   * mesma largada. Antes a hora era marcada já e a pista que recebia a ordem
+   * tarde (thread de áudio ocupada) pulava áudio para alcançar; depois a busca passou a esperar
+   * todas as pistas da música, e com BPM ou tom mudado ficava muda 82 blocos (219 ms).
    */
   private async seekArmed(songId: string, time: number, clips: AudioClip[]) {
     const ctx = this.ctx;
@@ -5116,7 +5325,11 @@ class AudioEngine {
     this.endedClips.clear();
     this.seekLock = { active: true, targetTime: time };
     this.launchPending = null;
-    this.disarmLoop(true);
+    const pool = this.ensureTrackPool(ctx);
+    // o salto de loop desarmado (cancelJump e o envelope do relógio de agora) vai numa mensagem por
+    // nó, não numa por pista; sem loop armado não há o que mandar
+    if (this.armedLoop) pool.batch(() => this.disarmLoop(true));
+    else this.disarmLoop(false);
     if (this.songEndTimeout) { clearTimeout(this.songEndTimeout); this.songEndTimeout = null; }
     const store = useStore.getState();
     const tracks = store.tracks;
@@ -5129,7 +5342,6 @@ class AudioEngine {
     this.playbackAlpha = alpha;
     this.playbackCents = cents;
     this.playbackOffset = time;
-    const pool = this.ensureTrackPool(ctx);
     // A thread de áudio decide a hora (relógio de 48 bytes): a busca soa assim que as pistas
     // confirmarem o áudio do ponto novo, sem a tela esperar. Pede "agora" (asked); o relógio da
     // música, o timecode e o fim da música são acertados na hora real ('launched').
@@ -5139,6 +5351,7 @@ class AudioEngine {
     this.playbackStartTime = (decided ? asked : asked + this.startLead(0.03)) - time * alpha;
     const songClips = store.clips.filter((c) => c.songId === songId);
     const arm = ++this.launchGen;
+    // só as pistas que seguram a largada (soam no ponto novo): a espera, a conta e o diário são delas
     const waits: Promise<void>[] = [];
     const ids: string[] = [];
     const targets: Array<{ clip: AudioClip; active: ActiveClip }> = [];
@@ -5154,14 +5367,22 @@ class AudioEngine {
         const track = tracks.find((t) => t.id === clip.trackId);
         const melodic = track ? isMelodicTrack(track, tracks) : true;
         const armDelay = armDelayFor(clip.startTime, time, alpha);
-        waits.push(this.armLane(active.node, arm));
-        ids.push(clip.id);
+        const hold = holdsSeekLaunch(offsetSamples, active.bufferLength, armDelay);
+        // entra logo depois do ponto novo: segura só até o áudio da entrada estar na pista (prime: false)
+        const entry = holdsSeekEntry(offsetSamples, active.bufferLength, armDelay);
         targets.push({ clip, active });
-        lanes.push({ clipId: clip.id, node: active.node });
+        if (hold || entry) {
+          waits.push(this.armLane(active.node, arm));
+          ids.push(clip.id);
+          lanes.push({ clipId: clip.id, node: active.node });
+        }
+        const pitch = melodic ? pitchFromCents(cents) : 1;
         try {
           active.node.port.postMessage({
             type: 'seek', offsetSamples, fadeInFrames: entryFadeFrames(track, 1024, true), dropPartial: true,
-            tempo, pitch: melodic ? pitchFromCents(cents) : 1, process, arm, armDelay,
+            tempo, pitch, process, arm, armDelay, hold: hold || entry, prime: !entry,
+            // volta à entrada da música (BPM ou tom mudado): o começo já processado dela
+            head: this.processedHeadFor(clip, active.sampleRate, active.bufferLength, offsetSamples, tempo, pitch, process),
           });
         } catch { /* ignore */ }
         this.focusFeed(active.node, offsetSamples, PRIORITY_ON_AIR, armDelay);

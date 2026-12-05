@@ -3,6 +3,7 @@
 // Recebe e devolve 16 bits quando pedido, para não dobrar a memória durante o processamento.
 import { SoundTouch, SimpleFilter } from '../lib/soundtouch.vendor.js';
 import { attackEnvelope, measureStretchOffsetMs, nominalStretchLeadMs, shiftSamples, stretchLeadMs } from '../lib/stretchLatency.ts';
+import { renderStretchHead, stretchHeadBuffers, type HeadInput } from '../lib/stretchHead.ts';
 
 type Samples = Int16Array | Float32Array;
 
@@ -27,6 +28,13 @@ type LeadReq = {
   pitch: number;
 };
 
+/** Começo já processado de um clipe, com o estado do SoundTouch no fim dele (stretchHead.ts). */
+type HeadReq = {
+  id: string;
+  kind: 'head';
+  input: HeadInput;
+};
+
 type Res =
   | { id: string; ok: true; left: Samples; right: Samples }
   | { id: string; ok: false; error: string };
@@ -35,20 +43,23 @@ const TAIL_PAD = 16384 * 2;
 
 class ArraySource {
   position = 0;
+  // escreve a partir do quadro `at`: o SoundTouch lê direto para a fila de entrada dele
+  readonly writesAtOffset = true;
   private k: number;
   constructor(public left: Samples, public right: Samples) {
     this.k = left instanceof Int16Array ? 1 / 32767 : 1;
   }
   // Silêncio extra no fim: o SoundTouch só processa blocos cheios e cortava o final da faixa.
-  extract(target: Float32Array, numFrames: number, position: number): number {
+  extract(target: Float32Array, numFrames: number, position: number, at = 0): number {
     this.position = position;
     const n = this.left.length;
     const available = Math.min(numFrames, Math.max(0, n + TAIL_PAD - position));
     const k = this.k;
-    for (let i = 0; i < available; i++) {
+    let w = (at > 0 ? at : 0) * 2;
+    for (let i = 0; i < available; i++, w += 2) {
       const p = i + position;
-      target[i * 2] = p < n ? this.left[p] * k : 0;
-      target[i * 2 + 1] = p < n ? this.right[p] * k : 0;
+      target[w] = p < n ? this.left[p] * k : 0;
+      target[w + 1] = p < n ? this.right[p] * k : 0;
     }
     return available;
   }
@@ -127,7 +138,18 @@ function processClip(req: Req): { left: Samples; right: Samples } {
   return { left: shiftSamples(outL, shift), right: shiftSamples(outR, shift) };
 }
 
-self.onmessage = (ev: MessageEvent<Req | LeadReq>) => {
+self.onmessage = (ev: MessageEvent<Req | LeadReq | HeadReq>) => {
+  if ('kind' in ev.data && ev.data.kind === 'head') {
+    const { id, input } = ev.data;
+    try {
+      const head = renderStretchHead(input);
+      if (head) (self as unknown as Worker).postMessage({ id, ok: true, head }, stretchHeadBuffers(head));
+      else (self as unknown as Worker).postMessage({ id, ok: false, error: 'trecho curto' });
+    } catch (e) {
+      (self as unknown as Worker).postMessage({ id, ok: false, error: (e as Error).message });
+    }
+    return;
+  }
   if ('kind' in ev.data) {
     const { id, input, output, rate, tempo, pitch } = ev.data;
     try {

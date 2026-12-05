@@ -2474,11 +2474,16 @@ function TimelinePanel() {
     let picked: string[] | null = null;
     // As linhas (trilhas e régua das falas) medidas uma vez, em px do conteúdo; a cada movimento só
     // entra quanto a timeline rolou. Antes eram todas lidas da tela a cada movimento do mouse.
+    // A medida só sai quando o arrasto começa: o clique simples (que leva o cursor e o som) não paga
+    // a leitura de todas as linhas da tela antes da busca.
     const laneRows: { id: string; top: number; bottom: number }[] = [];
-    content.querySelectorAll<HTMLElement>('[data-lane-track-id], [data-narration-lane]').forEach((el) => {
-      const b = el.getBoundingClientRect();
-      laneRows.push({ id: el.hasAttribute('data-narration-lane') ? NARRATION_ROW : (el.dataset.laneTrackId ?? ''), top: b.top - r0.top, bottom: b.bottom - r0.top });
-    });
+    const measureRows = () => {
+      const rc = content.getBoundingClientRect();
+      content.querySelectorAll<HTMLElement>('[data-lane-track-id], [data-narration-lane]').forEach((el) => {
+        const b = el.getBoundingClientRect();
+        laneRows.push({ id: el.hasAttribute('data-narration-lane') ? NARRATION_ROW : (el.dataset.laneTrackId ?? ''), top: b.top - rc.top, bottom: b.bottom - rc.top });
+      });
+    };
     const scroller = scrollRef.current;
     const scroll0 = { x: scroller?.scrollLeft ?? 0, y: scroller?.scrollTop ?? 0 };
     const scrolled = { x: 0, y: 0 };
@@ -2494,6 +2499,7 @@ function TimelinePanel() {
       const cx = ev.clientX - rect.left;
       const cy = ev.clientY - rect.top;
       if (!active && Math.hypot(cx - sx, cy - sy) < 5) return;
+      if (!active) measureRows();
       active = true;
       const left = Math.max(0, Math.min(sx, cx));
       const top = Math.max(0, Math.min(sy, cy));
@@ -3242,8 +3248,21 @@ function TimelinePanel() {
     const computeTime = (clientX: number, free = false) =>
       snapTime(Math.max(0, (clientX - origin()) / zoomH), grid, free ? 'off' : snapStep);
     const startTime = computeTime(e.clientX, e.altKey);
+    // tocando ou não, lido na hora: o painel não assina o Play (Play e Stop não redesenham a
+    // timeline inteira)
+    const playing = () => useStore.getState().transport.isPlaying && song;
+    // Na régua o som vai junto com o cursor, já no pointerdown: com a música tocando, a busca sai
+    // antes de qualquer trabalho da tela (gravar no store redesenha). Antes ela só saía ao soltar
+    // o botão, e o tempo com o botão apertado (60 a 150 ms num clique de verdade) somava no atraso.
+    // Arrastando, o som fica no ponto do pointerdown até soltar (lá busca o ponto final).
+    let soundAt: number | null = null;
     if (moved) {
-      audioEngine.beginUserSeek(startTime);
+      if (playing()) {
+        audioEngine.seekTo(startTime);
+        soundAt = startTime;
+      } else {
+        audioEngine.beginUserSeek(startTime);
+      }
       setCurrentTime(startTime);
     }
 
@@ -3279,6 +3298,9 @@ function TimelinePanel() {
       lastAlt = ev.altKey;
       if (Math.abs(ev.clientX - downX) >= 3) dragging = true;
       if (!moved && !dragging) return;
+      // o som já saiu do ponto do pointerdown: tremida de menos de 3 px não mexe no cursor (senão o
+      // cursor parava num ponto que o som não tocou)
+      if (soundAt !== null && !dragging) return;
       moved = true;
       queue(computeTime(ev.clientX, ev.altKey));
       if (dragging && !edgeRaf) edgeRaf = requestAnimationFrame(edgeStep);
@@ -3292,14 +3314,15 @@ function TimelinePanel() {
       target.removeEventListener('pointercancel', up);
       if (!moved) return;
       const finalT = computeTime(ev.clientX, ev.altKey);
-      setCurrentTime(finalT);
-      // tocando ou não, lido na hora de soltar: o painel não assina o Play (Play e Stop não
-      // redesenham a timeline inteira)
-      if (useStore.getState().transport.isPlaying && song) {
+      // clique parado na régua com a música tocando: o som e o cursor já foram no pointerdown
+      if (soundAt !== null && !dragging) return;
+      // tocando ou não, lido na hora de soltar. A busca sai antes de gravar no store (que redesenha).
+      if (playing()) {
         audioEngine.seekTo(finalT);
       } else {
         audioEngine.endUserSeek();
       }
+      setCurrentTime(finalT);
     };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', up);
@@ -3642,9 +3665,10 @@ function TimelinePanel() {
                       const rect = e.currentTarget.getBoundingClientRect();
                       const clickX = e.clientX - rect.left;
                       const clickTime = snapTime(Math.max(0, clickX / zoomH), grid, e.altKey ? 'off' : snapStep);
+                      // a busca sai antes de gravar no store, que redesenha a timeline
                       onClick = () => {
-                        setCurrentTime(clickTime);
                         if (useStore.getState().transport.isPlaying && song) audioEngine.seekTo(clickTime);
+                        setCurrentTime(clickTime);
                       };
                     }
                     // arrastar na grade vazia desenha o retângulo de seleção (Shift: soma; Cmd: troca, e assim desmarca)

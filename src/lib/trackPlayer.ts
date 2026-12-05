@@ -8,6 +8,10 @@
 // - connect / disconnect: o portão de estacionamento (parkNode/unparkNode) só marca o estado,
 //   porque o nó da faixa já não roda pista parada. disconnect() sem destino solta a pista;
 // - onprocessorerror: um 'laneError' da pista tem o mesmo tratamento de um clip-player que caiu.
+//   A pista que quebra na thread de áudio primeiro passa para a reserva (clipPlayerProcessor.js,
+//   FAILOVER_FADE_FRAMES): ela segue no mesmo ponto, no mesmo bloco, e o aviso 'laneFailover' chega
+//   à ClipHandle como qualquer outra mensagem (o motor só registra). O laneError fica para a pista
+//   em que a reserva não resolveu.
 // O ganho do clipe (clipGain) vira um GainShim: as chamadas de AudioParam do motor (fades,
 // rampas, o fade de 12 ms do Stop) vão para a pista na mensagem 'env', na mesma ordem.
 //
@@ -48,6 +52,40 @@ export function readTrackPlayerKey(): boolean {
   } catch {
     return true;
   }
+}
+
+/**
+ * Teto (bytes) das vozes guardadas nas pistas paradas, por thread de áudio (parkedSpareCap em
+ * clipPlayerProcessor.js), pela memória da máquina: 16 MB até 4 GB, 32 MB até 8 GB e 64 MB acima.
+ * Sem a medida, conta como 8 GB.
+ */
+export function parkedSpareBytesFor(totalMemory: number | undefined): number {
+  const gb = typeof totalMemory === 'number' && totalMemory > 0 ? totalMemory / 1024 ** 3 : 8;
+  const mb = gb <= 4.5 ? 16 : gb <= 8.5 ? 32 : 64;
+  return mb * 1024 * 1024;
+}
+
+function machineMemory(): number | undefined {
+  try {
+    return (globalThis as { vsDesktop?: { totalMemory?: number } }).vsDesktop?.totalMemory;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Depois de cada largada, o pool pede a cada nó uma voz guardada para as pistas que soam com
+ * SoundTouch ('spares', clipPlayerProcessor.js fillSpares): a primeira busca, salto de loop ou troca de
+ * BPM com a música tocando reaproveita a voz em vez de criar um SoundTouch por pista no mesmo lote.
+ * Duas rodadas (ms depois da largada): a primeira com as pistas já soando, a segunda para as que
+ * entraram depois ou não couberam na vez da thread. Um nó por vez, SPARE_STEP_MS entre eles (~2
+ * blocos): a criação fica repartida, fora do clique.
+ */
+export const SPARE_ROUNDS_MS = [250, 1250];
+export const SPARE_STEP_MS = 6;
+
+function unrefTimer(t: ReturnType<typeof setTimeout>) {
+  (t as unknown as { unref?: () => void }).unref?.();
 }
 
 /** Mensagem que chega do nó (ou da pista). */
@@ -256,6 +294,11 @@ export class TrackPlayer {
   onLaunched: ((arm: number, at: number, asked: number, info?: LaunchInfo) => void) | null = null;
   /** Largada em cujo relógio provisório o motor marca envelopes agora (o pool diz; 0: relógio real). */
   envTag: () => number = () => 0;
+  /**
+   * Erro do nó fora das pistas ('nodeFault'): o nó segurou o erro e seguiu tocando (só um erro que se
+   * repete vários blocos seguidos o derruba, e aí vem o processorerror). O pool repassa ao motor.
+   */
+  onFault: ((message: string) => void) | null = null;
   private readonly onNodeDead: ((p: TrackPlayer) => void) | null;
 
   constructor(node: TrackNodeLike, onNodeDead?: (p: TrackPlayer) => void) {
@@ -354,6 +397,10 @@ export class TrackPlayer {
     }
     if (type === 'clockOk') {
       this.clockOk = true;
+      return;
+    }
+    if (type === 'nodeFault') {
+      try { this.onFault?.(typeof d.message === 'string' ? d.message : 'nodeFault'); } catch { /* o aviso não pode impedir o resto */ }
       return;
     }
     // avisos de várias pistas do mesmo bloco de som, numa mensagem só
@@ -471,6 +518,8 @@ export class TrackPlayerPool {
   private batching = 0;
   /** Hora real de cada largada (o primeiro nó que a decidiu avisa; repetidas são ignoradas). */
   onLaunched: ((arm: number, at: number, asked: number, info?: LaunchInfo) => void) | null = null;
+  /** Erro no nó de uma faixa fora das pistas, que o nó segurou e seguiu ('nodeFault'). */
+  onNodeFault: ((trackId: string, message: string) => void) | null = null;
   private lastLaunched = 0;
   /**
    * Largada em cujo relógio provisório o motor está marcando envelopes (withEnvArm). Os eventos
@@ -509,6 +558,33 @@ export class TrackPlayerPool {
     if (arm === this.lastLaunched) return;
     this.lastLaunched = arm;
     this.onLaunched?.(arm, at, asked, info);
+    this.scheduleSpares();
+  }
+
+  private spareTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+  /** As rodadas de 'spares' desta largada (SPARE_ROUNDS_MS); as de uma largada anterior saem. */
+  private scheduleSpares() {
+    for (const t of this.spareTimers) clearTimeout(t);
+    this.spareTimers = [];
+    for (const delay of SPARE_ROUNDS_MS) {
+      const t = setTimeout(() => this.spareRound(), delay);
+      unrefTimer(t);
+      this.spareTimers.push(t);
+    }
+  }
+
+  /** 'spares' a cada nó vivo, um por vez (SPARE_STEP_MS entre eles). */
+  private spareRound() {
+    const players = Array.from(this.entries.values(), (e) => e.player);
+    let i = 0;
+    const step = () => {
+      while (i < players.length && players[i].dead) i++;
+      if (i >= players.length) return;
+      players[i++].send({ type: 'spares' });
+      if (i < players.length) unrefTimer(setTimeout(step, SPARE_STEP_MS));
+    };
+    step();
   }
 
   /**
@@ -594,7 +670,8 @@ export class TrackPlayerPool {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [2],
-      processorOptions: {},
+      // teto das vozes guardadas nas pistas paradas, pela memória da máquina
+      processorOptions: { parkedSpareBytes: parkedSpareBytesFor(machineMemory()) },
     }) as unknown as PoolEntry['node'];
   }
 
@@ -616,6 +693,7 @@ export class TrackPlayerPool {
       e = { player, node, dest: null, panner: null };
       this.entries.set(trackId, e);
       player.onLaunched = (arm, at, asked, info) => this.noteLaunched(arm, at, asked, info);
+      player.onFault = (message) => this.onNodeFault?.(trackId, message);
       player.envTag = () => this.envArmNow;
       if (this.clock) player.attachClock(this.clock);
       // nó criado dentro de um lote: entra no lote também
