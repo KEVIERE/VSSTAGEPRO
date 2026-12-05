@@ -23,6 +23,8 @@ export interface DispatchEnv {
   handlers: (id: string) => CommandHandler[];
   /** 'capture' roda antes de todo mundo; 'bubble' é o normal. */
   phase: 'capture' | 'bubble';
+  /** Janela modal aberta: só estes comandos valem (modalAllowedCommands). Sem isto, todos. */
+  only?: ReadonlySet<string> | null;
 }
 
 type TargetLike = { tagName?: string; type?: string; isContentEditable?: boolean; blur?: () => void };
@@ -37,6 +39,7 @@ export function dispatchKey(e: KeyboardEventLike, env: DispatchEnv): string | nu
   for (const id of ids) {
     const def = COMMAND_BY_ID.get(id);
     if (!def || def.native || def.locked) continue;
+    if (env.only && !env.only.has(id)) continue;
     if ((def.capture ? 'capture' : 'bubble') !== env.phase) continue;
     if (inText && !def.inText) continue;
     if (inSelect && !def.inSelect) continue;
@@ -82,6 +85,43 @@ export function createCommandGate(now: () => number = () => Date.now(), windowMs
     noteCaptured() { captured = now(); },
     capturedRecently() { return now() - captured < windowMs; },
   };
+}
+
+/**
+ * Janela modal na tela: a marcação aria-modal="true" (Criar Show, Volume, Revisar saídas, as
+ * perguntas de salvar e importar...). Com uma delas aberta nenhum atalho do programa roda por trás,
+ * nem os da fase de captura (o Delete da fala do Maestro). O Esc fica para a própria janela fechar.
+ */
+export const MODAL_WINDOW_SELECTOR = '[aria-modal="true"]';
+/**
+ * Atalhos que a janela modal deixa passar, separados por espaço. Ex.: a janela de Volume deixa o
+ * Desfazer e o Refazer do programa: data-shortcuts-pass="edit.undo edit.redo".
+ */
+export const MODAL_PASS_ATTR = 'data-shortcuts-pass';
+
+export interface ModalRootLike {
+  querySelectorAll(selector: string): ArrayLike<{ getAttribute(name: string): string | null }>;
+}
+
+/**
+ * Comandos que valem agora com janela modal aberta: null sem janela modal (vale tudo); conjunto
+ * vazio, nenhum. Com mais de uma aberta, só o que todas deixam. Sem documento (node), null.
+ */
+export function modalAllowedCommands(root: ModalRootLike | null | undefined): ReadonlySet<string> | null {
+  let modals: ArrayLike<{ getAttribute(name: string): string | null }>;
+  try {
+    modals = root?.querySelectorAll(MODAL_WINDOW_SELECTOR) ?? [];
+  } catch {
+    return null;
+  }
+  if (modals.length === 0) return null;
+  const passOf = (i: number) => (modals[i].getAttribute(MODAL_PASS_ATTR) ?? '').split(/\s+/).filter(Boolean);
+  const allowed = new Set<string>(passOf(0));
+  for (let i = 1; i < modals.length; i++) {
+    const own = new Set(passOf(i));
+    for (const id of [...allowed]) if (!own.has(id)) allowed.delete(id);
+  }
+  return allowed;
 }
 
 export type MenuDecision = 'run' | 'close-dialog' | 'ignore';

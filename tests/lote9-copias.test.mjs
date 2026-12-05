@@ -93,6 +93,12 @@ const stubs = {
     '  if (globalThis.__lib.failNext) { globalThis.__lib.failNext = false; return null; }',
     '  const a = new Int16Array(n); a.fill(7); return [a, a];',
     '};',
+    // leitura pelos workers direto no bloco: sem workers aqui, a cópia é lida como antes
+    'export const workersRead = () => false;',
+    // como o de verdade: avisa que nada vai escrever no bloco (solta o bloco segurado)
+    'export const readRangeInto = async (blob, rate, s, n, into) => { into?.settled?.(); return null; };',
+    'export const readRangeShared = async () => null;',
+    'export const readRawRange = async () => null;',
   ].join('\\n'),
 };
 export async function resolve(spec, ctx, next) {

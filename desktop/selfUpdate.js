@@ -152,6 +152,18 @@ async function checkForUpdate(_supabaseUrl) {
   }
 }
 
+const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
+/**
+ * O Finder e o Dock guardam o ícone do app pelo caminho dele. Com o .app trocado no mesmo lugar,
+ * podem seguir mostrando o ícone guardado (velho ou em branco) até o Mac registrar o app de novo.
+ * Mudar a data do pacote e registrar na hora faz o Mac ler o icon.icns novo. Não é crítico.
+ */
+async function refreshAppIcon(appPath) {
+  await execFileAsync('touch', [appPath]).catch(() => {});
+  await execFileAsync(LSREGISTER, ['-f', appPath]).catch(() => {});
+}
+
 /**
  * Baixa o .dmg da versão nova, monta, copia o .app por cima do atual, assina ad-hoc
  * e devolve o caminho do app atualizado, pronto para relançar. Reporta progresso (0 a 1).
@@ -228,6 +240,7 @@ async function downloadAndInstall({ version, buildNumber, build }, onProgress) {
         throw e;
       }
       await execFileAsync('rm', ['-rf', backupApp]).catch(() => { /* não crítico */ });
+      await refreshAppIcon(currentAppPath);
       onProgress(1);
 
       return currentAppPath;

@@ -219,6 +219,10 @@ jobs:
             MNT=$(mktemp -d)
             hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT"
             codesign --verify --deep --strict "$MNT/VS Stage.app"
+            # ícone do VS Stage no app (Info.plist + icon.icns) e no volume do instalador, igual ao
+            # build/icon.icns: falha se sair o ícone do Electron, nenhum ou um velho
+            node ../scripts/checkAppIcon.cjs mac "$MNT/VS Stage.app" ../build/icon.icns || { hdiutil detach "$MNT" -quiet; exit 1; }
+            node ../scripts/checkAppIcon.cjs volume "$MNT" ../build/icon.icns || { hdiutil detach "$MNT" -quiet; exit 1; }
             # o motor de IA dentro do instalador é do mesmo processador e tem as versões travadas
             if [ "$ARCH" = arm64 ]; then WANT=arm64; else WANT=x86_64; fi
             ENGINE="$MNT/VS Stage.app/Contents/Resources/ai-engine/python"
@@ -484,6 +488,9 @@ jobs:
           hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT"
           APP="$MNT/VS Stage.app"
           codesign --verify --deep --strict "$APP"
+          # ícone do VS Stage no app e no volume do instalador, igual ao build/icon.icns
+          node ../scripts/checkAppIcon.cjs mac "$APP" ../build/icon.icns || { hdiutil detach "$MNT" -quiet; exit 1; }
+          node ../scripts/checkAppIcon.cjs volume "$MNT" ../build/icon.icns || { hdiutil detach "$MNT" -quiet; exit 1; }
           MIN=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
           [ "$MIN" = "10.15" ] || { echo "::error::LSMinimumSystemVersion é $MIN, esperado 10.15"; hdiutil detach "$MNT" -quiet; exit 1; }
           FW="$APP/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"
@@ -612,6 +619,10 @@ jobs:
           ls "$R/ai-engine/python/Lib/site-packages" | grep -q '^qwen_tts-0\.1\.1\.dist-info$' || { echo "::error::o motor de IA não tem a voz do Maestro (qwen-tts)"; exit 1; }
           [ -f "$R/app.asar.unpacked/maestroVoiceCpu.py" ] || { echo "::error::falta o maestroVoiceCpu.py"; exit 1; }
           [ -s "$R/maestro-voice-engine/voices/feminina.wav" ] || { echo "::error::faltam as vozes do Maestro IA"; exit 1; }
+          # ícone do VS Stage no programa (barra de tarefas, atalho, Iniciar): falha se sair o do
+          # Electron. No instalador (.exe do NSIS) só avisa: o ícone dele não muda o programa.
+          node ../scripts/checkAppIcon.cjs win "win-unpacked/VS Stage.exe" ../build/icon.ico
+          node ../scripts/checkAppIcon.cjs setup "$EXE" ../build/icon.ico || true
           echo "windows ok: $EXE"
 
       - uses: actions/upload-artifact@v4

@@ -44,16 +44,21 @@ import {
 import { showKindLabel, unitReference } from '@/lib/instrumentReference';
 import { cancelSongTotals, onSongTotals, requestSongTotals, songTotal, songTotalsRevision } from '@/lib/songTotals';
 import { advise, type AdvisorNote, type NoteAction, type NoteLevel } from '@/lib/trackLevelAdvisor';
-import { applyBlock, canUndoHere, levelMatchOffBlock, lockReason, restoreBlock, type UndoMark } from '@/lib/volumeControlGates';
 import {
-  absentLine, appliedLimitLine, APPLYING_LINE, applyingLine, applyKey, asTargetKey, cvTag, failedCountLine, failureLine,
+  appliesBlind, applyBlock, canUndoHere, closesAfterApply, levelMatchOffBlock, lockReason, PENDING, restoreBlock, rowCounts,
+  type RowState, type UndoMark,
+} from '@/lib/volumeControlGates';
+import { dismissVolumeControlDoneFor, lastDoneMark, showVolumeControlDone } from '@/lib/volumeControlStatus';
+import {
+  absentLine, appliedLimitLine, APPLYING_LINE, applyingLine, applyKey, asTargetKey, BLIND_ROW_TAG, checkedCountTitle,
+  CLEAR_ALL_KEY, CLEAR_ALL_TITLE, cvTag, failedCountLine, failureLine,
   fmt1, fmtSigned, fmtTime, FORCE_KEY, FORCE_TITLE, GAIN_TITLE, IDENTIFYING_ROW, inTrack, LIMIT_NOW_TITLE, majorityLine,
   MEASURING_ROW, mixLine, mixPendingLine, moveLine, mutedRowLine, NO_ORIGINAL_TITLE, noSongCountedLine, notAdjustedLine,
-  nothingAppliedLine, NOW_TITLE, originalTitle, outPeakTitle, partialLine, PAUSED_LINE, BUSY_LINE, peakFewLine,
+  nothingAppliedLine, NOW_TITLE, originalTitle, outPeakTitle, partialLine, PAUSED_LINE, peakFewLine,
   progressLine, referenceLine, referenceWhyLine, REMEASURING_TAG, restoreChildHint, restoredChildLine, restoredLine,
-  restoreFolderHint, rowLabel, silentRowLine, spreadSummaryLine, STALE_ROW, targetLegend, theTrack, titleText, trackNoun,
-  UNDO_GONE_HINT, UNDO_HINT, undoneLine, UNFORCE_KEY, UNFORCE_TITLE, valueText, WAITING_ROW, WILL_LIMIT_TITLE, WILL_TITLE,
-  willApplyLine, type TrackNoun,
+  restoreFolderHint, rowLabel, SELECT_ALL_KEY, SELECT_ALL_TITLE, silentRowLine, spreadSummaryLine, STALE_ROW, targetLegend,
+  theTrack, titleText, trackNoun, UNDO_GONE_HINT, UNDO_HINT, undoneLine, UNFORCE_KEY, UNFORCE_TITLE, valueText,
+  WAITING_ROW, WILL_LIMIT_TITLE, WILL_TITLE, willApplyLine, withWaitTag, type TrackNoun,
 } from '@/lib/trackLevelText';
 import { deviceSampleRate } from '@/lib/audioDecoder';
 import { routableTrackIds } from '@/lib/userGroups';
@@ -73,9 +78,6 @@ const NOTE_COLOR: Record<NoteLevel, string> = {
   warn: 'text-logic-lcd-amber',
   info: 'text-white/60',
 };
-
-type RowState = 'measured' | 'silent' | 'muted' | 'failed' | 'measuring' | 'stale' | 'waiting' | 'identifying';
-const PENDING: ReadonlySet<RowState> = new Set<RowState>(['waiting', 'stale', 'measuring', 'identifying']);
 
 /** Uma música em que a trilha tem clipe. */
 interface SongView {
@@ -244,7 +246,8 @@ function SongRow({ v, noun, orig, now, plan, mode, target, mark, notes, child, f
   const preview = target !== null;
   const will = preview && plan.moves;
   const p = plan.p;
-  const status = shown ? '' : statusText(v, noun);
+  // ainda conferindo ou medindo, com medida guardada: vai ao alvo mesmo assim (o Aplicar lê o original)
+  const status = shown ? '' : will && plan.blind ? `${statusText(v, noun)} · ${BLIND_ROW_TAG}` : statusText(v, noun);
   const note = notes[0];
   const origV = orig.measured ? orig.value : null;
   const nowV = now.value as number;
@@ -389,7 +392,11 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
   });
   const [notice, setNotice] = useState<{ text: string; clips: AudioClip[]; extra?: string[] } | null>(null);
   /** A última mudança desta janela (para o Desfazer dela). */
-  const [undoMark, setUndoMark] = useState<UndoMark | null>(null);
+  // reaberta logo depois de fechar sozinha: o Desfazer da janela continua valendo (canUndoHere confere)
+  const [undoMark, setUndoMark] = useState<UndoMark | null>(() => lastDoneMark(unitId));
+  // a janela mostra esta trilha (abriu de novo ou trocou para ela): o aviso do canto dela sai; o de
+  // outra trilha fica até o X
+  useEffect(() => { dismissVolumeControlDoneFor(unitId); }, [unitId]);
   /** O Aplicar rodando: o andamento e quando começou (para a previsão). */
   const [applying, setApplying] = useState<{ p: VolumeTargetProgress; startedAt: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -459,7 +466,9 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
     boostRoomDb: Infinity, songSec: v.song.duration,
   })), [views, route.format, mode, excluded]);
 
-  const pendingCount = views.filter((v) => PENDING.has(v.state)).length;
+  // só as marcadas contam; o Aplicar só espera marcada sem nenhuma medida guardada (rc.blocking)
+  const rc = rowCounts(views.map((v) => ({ state: v.state, hasEntry: !!v.job.entry, checked: !excluded.has(v.song.id) })));
+  const pendingCount = rc.pending;
   const doneCount = views.filter((v) => v.state === 'measured' || v.state === 'silent' || v.state === 'muted').length;
   const failedCount = views.filter((v) => v.state === 'failed').length;
   const partial = pendingCount > 0;
@@ -507,7 +516,11 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
   const plans = useMemo(() => views.map((v, i): RowPlan => {
     const orig = origRows[i];
     const now = nowRows[i];
-    if (target === null || !now.included || !now.measured || now.value === null) return NO_PLAN;
+    if (target === null || !now.included) return NO_PLAN;
+    // conferindo os arquivos ou mudada desde a medida, com medida guardada: vai ao alvo sem esperar;
+    // o núcleo confere e, se a medida não valer, lê o original dentro da vez da música
+    if (appliesBlind({ state: v.state, hasEntry: !!v.job.entry, checked: true })) return { p: null, moves: true, blind: true };
+    if (!now.measured || now.value === null) return NO_PLAN;
     const force = forced.has(v.song.id);
     // já aplicada neste alvo, com a mesma escolha do teto: o núcleo não mexe nela
     if (v.limited && mode === 'lufs' && sameRoute && appliedHere(v.job.plan, v.unitClips, unitId, target, force, now)) return NO_PLAN;
@@ -630,6 +643,20 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
       return next;
     });
   };
+  /** Marcar ou desmarcar todas: a mesma trava da caixa de cada música (nunca durante o Aplicar). */
+  const checkable = views.filter((v) => v.state !== 'muted');
+  const checkedCount = checkable.filter((v) => !excluded.has(v.song.id)).length;
+  const selectAll = () => {
+    if (busy) return;
+    setNotice(null);
+    setExcluded(new Set());
+  };
+  const clearAll = () => {
+    if (busy) return;
+    setNotice(null);
+    // a muda fica de fora: ela não tem caixa para voltar, e o Voltar ao original continua tirando as marcas dela
+    setExcluded(new Set(checkable.map((v) => v.song.id)));
+  };
 
   // travas: Aplicar e Voltar nunca com a música tocando, a timeline travada ou o Aplicar rodando
   const lock = lockReason({ timelineLocked, isPlaying, applying: busy });
@@ -639,7 +666,9 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
     else if (a.kind === 'use-target') takeTarget(a.value);
     else if (a.kind === 'level-match-off' && levelOffBlock === null) useStore.getState().setLevelMatch(false);
   };
-  const applyReason = applyBlock({ lock, pending: pendingCount, parsed, moving: moving.length, noun, mode });
+  const applyReason = applyBlock({
+    lock, checked: checkable.length > 0 ? checkedCount : undefined, pending: rc.blocking, parsed, moving: moving.length, noun, mode,
+  });
   const canApply = applyReason === null;
   const restoreViews = views.filter((v) => !excluded.has(v.song.id) && v.unitClips.some(marked));
   const restoreReason = restoreBlock({ lock, count: restoreViews.length });
@@ -653,8 +682,12 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
     setNotice({ text, clips: after, extra });
   };
 
-  /** O núcleo do limitador nas músicas pedidas, num passo só de Desfazer; o aviso diz o que mudou. */
-  const runApply = async (list: VolumeTargetSong[], value: number, forcedNow: ReadonlySet<string>) => {
+  /**
+   * O núcleo do limitador nas músicas pedidas, num passo só de Desfazer; o aviso diz o que mudou.
+   * `closeWhenDone` (só a tecla âmbar): deu certo em tudo, a janela fecha e o resumo vai para o
+   * aviso do canto; senão fica aberta com o motivo.
+   */
+  const runApply = async (list: VolumeTargetSong[], value: number, forcedNow: ReadonlySet<string>, closeWhenDone = false) => {
     if (list.length === 0 || abortRef.current) return;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -704,7 +737,18 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
     const failText = failed.length > 0 ? notAdjustedLine(failed.length, failed[0].error ?? 'não consegui ajustar.') : '';
     if (report.applied) {
       setShowRemembered(false);
-      remember(`${appliedLimitLine(noun, changed.length, limitedCount, cappedCount, undoText())}${failText ? ` ${failText}` : ''}`, report.notices);
+      const text = `${appliedLimitLine(noun, changed.length, limitedCount, cappedCount, undoText())}${failText ? ` ${failText}` : ''}`;
+      // música marcada que não foi lida ficou de fora: a janela fica aberta para mostrar
+      const unreadChecked = views.filter((v) => v.state === 'failed' && !excluded.has(v.song.id)).length;
+      if (closesAfterApply({ closeWhenDone, applied: report.applied, stopped: !!report.stopped, failed: failed.length, unreadChecked })) {
+        showVolumeControlDone({
+          unitId, trackName: unitName, text, notices: report.notices,
+          mark: { past: lastPastState(), clips: useStore.getState().clips },
+        });
+        closeVolumeControl();
+        return;
+      }
+      remember(text, report.notices);
     } else {
       setNotice({ text: failText || nothingAppliedLine(noun), clips: after, extra: report.notices });
     }
@@ -712,7 +756,7 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
 
   const apply = () => {
     if (!canApply || target === null) return;
-    void runApply(moving.map((songId) => ({ songId, force: forced.has(songId) })), target, forced);
+    void runApply(moving.map((songId) => ({ songId, force: forced.has(songId) })), target, forced, true);
   };
 
   /** IGUALAR MESMO ASSIM: a escolha da música; já aplicada neste alvo, leva só ela agora. */
@@ -786,7 +830,7 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
       <div className="console-display mx-3 mt-3 px-3 py-2 flex flex-col gap-1 shrink-0" aria-live="polite">
         <div className="flex items-center gap-2">
           <span className="console-legend uppercase text-logic-lcd-amber">Sugestão</span>
-          {partial && <span className="text-2xs text-logic-lcd-amber">{partialLine(doneCount, doneCount + pendingCount)}</span>}
+          {partial && <span className="text-2xs text-logic-lcd-amber">{partialLine(rc.done, rc.done + rc.pending)}</span>}
         </div>
         <div className={`flex flex-col gap-1 ${partial ? 'opacity-45' : ''}`}>
           {sugLines.map((s) => <span key={s} className="text-xs text-logic-lcd-text">{s}</span>)}
@@ -838,7 +882,30 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
       <div className="console-well mx-3 mt-2 flex-1 min-h-0 flex flex-col">
         <div className={`${GRID} px-2 h-8 border-b border-black shrink-0 console-legend uppercase`}>
           <span />
-          <span className="truncate">{noun.name} em cada música</span>
+          <span className="flex items-center gap-1.5 min-w-0">
+            <span className="truncate">{noun.name} em cada música</span>
+            <span className="console-readout shrink-0 text-logic-lcd-text" title={checkedCountTitle(checkedCount, checkable.length)}>
+              {checkedCount}/{checkable.length}
+            </span>
+            <button
+              type="button"
+              className="console-key h-5 px-1.5 text-2xs text-white/80 shrink-0 disabled:opacity-40"
+              disabled={busy || checkedCount === checkable.length}
+              onClick={selectAll}
+              title={busy ? APPLYING_LINE : SELECT_ALL_TITLE}
+            >
+              {SELECT_ALL_KEY}
+            </button>
+            <button
+              type="button"
+              className="console-key h-5 px-1.5 text-2xs text-white/80 shrink-0 disabled:opacity-40"
+              disabled={busy || checkedCount === 0}
+              onClick={clearAll}
+              title={busy ? APPLYING_LINE : CLEAR_ALL_TITLE}
+            >
+              {CLEAR_ALL_KEY}
+            </button>
+          </span>
           <span>Nível</span>
           <span className="text-right leading-tight" title={originalTitle(noun, child, null)}>Original<br />({unitWord})</span>
           <span className="text-right leading-tight" title={preview ? WILL_TITLE : NOW_TITLE}>
@@ -914,10 +981,10 @@ function UnitBody({ unitId, unitName, folder, noun, route, targetInputRef, confi
             <div className="led-bar-fill" style={{ width: `${Math.max(3, Math.round((progress.done / Math.max(1, progress.total)) * 100))}%` }} />
           </div>
           <span className="text-2xs text-white/75" role="status">
+            {/* espera longa de verdade (outro trabalho com a vez, a música abrindo): o andamento fica e ganha o motivo */}
             {progress.waiting === 'play' ? PAUSED_LINE
-              : progress.waiting === 'busy' ? BUSY_LINE
-                : progress.total === 0 ? `${IDENTIFYING_ROW.charAt(0).toUpperCase()}${IDENTIFYING_ROW.slice(1)} ${inTrack(noun)}...`
-                  : progressLine(noun, progress.done, progress.total, songName(progress.currentSongId) || null, progress.etaSec)}
+              : progress.total === 0 ? `${IDENTIFYING_ROW.charAt(0).toUpperCase()}${IDENTIFYING_ROW.slice(1)} ${inTrack(noun)}...`
+                : withWaitTag(progressLine(noun, progress.done, progress.total, songName(progress.currentSongId) || null, progress.etaSec), progress.waiting)}
           </span>
         </div>
       )}
@@ -1086,7 +1153,8 @@ function VolumeControlWindow({ request }: { request: VolumeControlRequest }) {
   if (!unitId || !unitTrack || !folder || !route || !noun) return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[250] flex items-center justify-center bg-black/60 animate-[fadeIn_150ms_ease-out]" role="dialog" aria-modal="true" aria-labelledby="vs-volume-control-title">
+    // Desfazer e Refazer do programa passam pela trava de janela modal dos atalhos (runtime.ts)
+    <div className="fixed inset-0 z-[250] flex items-center justify-center bg-black/60 animate-[fadeIn_150ms_ease-out]" role="dialog" aria-modal="true" aria-labelledby="vs-volume-control-title" data-shortcuts-pass="edit.undo edit.redo">
       <div ref={boxRef} tabIndex={-1} className="console-face w-[64rem] max-w-[calc(100vw-2rem)] h-[38rem] max-h-[calc(100vh-2rem)] flex flex-col rounded-lg border border-black shadow-2xl font-stage text-white outline-none">
         <div className="flex items-center gap-2 h-11 px-3 border-b border-black shrink-0">
           <SlidersHorizontal size={14} className="text-logic-lcd-amber shrink-0" aria-hidden />
@@ -1142,7 +1210,10 @@ export default function VolumeControlDialog() {
   const [open, setOpen] = useState<{ req: VolumeControlRequest; seq: number } | null>(null);
   useEffect(() => {
     let seq = 0;
-    return onVolumeControl((req) => setOpen(req ? { req, seq: ++seq } : null));
+    // o aviso do canto sai só quando a janela mostra a mesma trilha (UnitBody); outra trilha não o apaga
+    return onVolumeControl((req) => {
+      setOpen(req ? { req, seq: ++seq } : null);
+    });
   }, []);
   if (!open) return null;
   return <VolumeControlWindow key={open.seq} request={open.req} />;

@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useStore } from '@/store';
 import { audioEngine } from '@/lib/audioEngine';
 import { bpmAdjustToAlpha } from '@/lib/timeStretch';
 import { useFrame } from '@/lib/frameClock';
+import { usePanelActive } from '@/lib/panelScope';
 
 /** Segundos (arredondados) que faltam agora na música em uso, ou null quando não há música. */
 function remainingNow(): number | null {
@@ -26,13 +27,23 @@ function remainingNow(): number | null {
 export function useSongRemaining(): number | null {
   const [left, setLeft] = useState<number | null>(null);
   const last = useRef<number | null | undefined>(undefined);
-  useFrame(() => {
-    const next = remainingNow();
+  const publish = (next: number | null) => {
     if (next !== last.current) {
       last.current = next;
       setLeft(next);
     }
+  };
+  useFrame(() => {
+    publish(remainingNow());
   });
+  // Ao aparecer (e ao montar à vista), o valor de agora já no primeiro desenho: escondido (Modo
+  // Show), o display ficava com o número de quando sumiu, e o relógio de quadro só corrigia depois
+  // da primeira pintura (o React desenha o que vem do quadro com prioridade normal).
+  const active = usePanelActive();
+  useLayoutEffect(() => {
+    if (active) publish(remainingNow());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
   return left;
 }
 

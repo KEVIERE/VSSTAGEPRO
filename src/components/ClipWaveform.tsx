@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AudioClip } from '@/types';
-import { getClipAudio, type ClipAudio } from '@/lib/audioLibrary';
+import { getClipAudio, subscribeClipBuffers, type ClipAudio } from '@/lib/audioLibrary';
 import { FINE_FRAMES_PER_PEAK, waveColumnsCached, type FinePeaks } from '@/lib/waveColumns';
 import { finePeaksPending, finePeaksSnapshot, peekFinePeaks, requestFinePeaks, subscribeFinePeaks } from '@/lib/finePeaks';
 import { buildWaveIndexStep, wantWaveIndex, waveIndexPending, WAVE_INDEX_MIN_FRAMES_PER_PX } from '@/lib/waveIndex';
@@ -10,6 +10,7 @@ import { useTimelineVisible } from '@/lib/timelineView';
 import { waveScaleX } from '@/lib/zoomGeometry';
 import { fineColumnsInto, liveHeightsInto, peaksColumnsInto, pickLiveKind, sampleColumnsInto, type LiveSpan } from '@/lib/liveWave';
 import { liveWaveActive, liveWaveSettling, registerLiveWave, type LiveWaveEntry, type LiveWaveSpanInput } from '@/lib/liveWaveHub';
+import { onPanelVisibility, panelHiddenNow, usePanelScope } from '@/lib/panelScope';
 
 export const WAVE_TILE_PX = 2048;
 const SETTLE_MS = 160;
@@ -30,8 +31,25 @@ const SWAP_FALLBACK_MS = 2000;
 // tela estão no canvas do gesto, e o quadro fica para ele.
 const drawQueue = new Set<() => void>();
 let drawFrame = 0;
+// Timeline escondida pelo Modo Show: a fila e o índice das ondas esperam (o canvas escondido
+// guarda o desenho que já tem). A volta da timeline retoma a fila de onde parou.
+let resumeOnShow: (() => void) | null = null;
+function waitTimelineShown() {
+  if (resumeOnShow) return;
+  resumeOnShow = onPanelVisibility((scope, hidden) => {
+    if (scope !== 'mesa' || hidden) return;
+    const off = resumeOnShow;
+    resumeOnShow = null;
+    off?.();
+    if (!drawFrame && (drawQueue.size > 0 || waveIndexPending())) drawFrame = requestAnimationFrame(flushDrawQueue);
+  });
+}
 function flushDrawQueue() {
   drawFrame = 0;
+  if (panelHiddenNow('mesa')) {
+    waitTimelineShown();
+    return;
+  }
   const live = liveWaveActive();
   const deadline = performance.now() + (live ? 2 : 4);
   while (drawQueue.size > 0 && performance.now() < deadline) {
@@ -495,7 +513,26 @@ export function ClipWaveform({ clip, left, width, height, visible, color: propCo
   const color = propColor || routingColorOf(clip);
   // redesenha com as amostras quando o áudio da música termina de abrir
   const songLoading = useStore((s) => s.loadingSongIds.includes(clip.songId));
-  const audio = songLoading ? null : getClipAudio(clip.id);
+  // e quando o áudio do clipe entra ou sai da memória (subscribeClipBuffers): a timeline escondida
+  // pelo Modo Show não redesenha pela store, e os blocos, o canvas do gesto e o índice das ondas
+  // seguravam o áudio das músicas já soltas (a memória não voltava). Agora largam no mesmo desenho.
+  const audioSnapshot = useCallback(() => (songLoading ? null : getClipAudio(clip.id)), [songLoading, clip.id]);
+  const audio = useSyncExternalStore(subscribeClipBuffers, audioSnapshot);
+  // Áudio solto com a timeline escondida: a onda fica com o desenho que já tem e não pede resumo
+  // detalhado nem leitura do disco (não disputa o disco com a música tocando). Lido no desenho; a
+  // volta da timeline desenha de novo e aí, sim, pede o que faltar.
+  const scope = usePanelScope();
+  const parked = !audio && panelHiddenNow(scope);
+  const [, wake] = useState(0);
+  useEffect(() => {
+    if (!parked) return;
+    const off = onPanelVisibility((changed, hidden) => {
+      if (changed === scope && !hidden) wake((n) => n + 1);
+    });
+    // voltou entre o desenho e este efeito
+    if (!panelHiddenNow(scope)) wake((n) => n + 1);
+    return off;
+  }, [parked, scope]);
   // target: a escala em que se quer desenhar; shown: a camada que está na tela
   const [target, setTarget] = useState<Base>({ w: width, h: height });
   const [shown, setShown] = useState<Base>(target);
@@ -533,9 +570,10 @@ export function ClipWaveform({ clip, left, width, height, visible, color: propCo
   // do gesto usa ele.
   const audioFine = !wantFine && !!audio && peakCount > 0 && clip.sampleRate > 0;
   useEffect(() => {
+    if (parked) return;
     if (wantFine) requestFinePeaks(clip, !songLoading);
     else if (audioFine) requestFinePeaks(clip, false);
-  }, [wantFine, audioFine, songLoading, clip]);
+  }, [parked, wantFine, audioFine, songLoading, clip]);
   const liveFine = fine || (audioFine ? peekFinePeaks(clip) || null : null);
 
   // Zoom aproximado com o áudio na memória (os blocos leem as amostras): pede o índice de máximos,
@@ -653,7 +691,8 @@ export function ClipWaveform({ clip, left, width, height, visible, color: propCo
               offset={offset}
               width={Math.min(WAVE_TILE_PX, Math.ceil(base.w - offset))}
               height={base.h}
-              preciseClipId={precise ? clip.id : null}
+              // com a timeline escondida, nunca lê do disco (ver `parked`)
+              preciseClipId={precise && !parked ? clip.id : null}
               fine={zoomedIn ? fine ?? null : null}
               hold={hold}
               preciseSongId={clip.songId}

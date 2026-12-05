@@ -189,7 +189,39 @@ export function progressLine(t: TrackNoun, done: number, total: number, song: st
 }
 
 export const PAUSED_LINE = 'Pausado: a música está tocando. A análise continua sozinha quando parar.';
-export const BUSY_LINE = 'Esperando a vez: o programa está ocupado.';
+/**
+ * Vai no fim do andamento (a análise e o Aplicar) quando outro trabalho do programa segura a vez há
+ * um tempo: o tom, o IGUALAR, uma cópia, uma versão limitada (o "5 de 25" fica).
+ */
+export const WAIT_TURN_TAG = 'esperando a vez (outro trabalho do programa na frente)';
+/** A mesma espera quando é a música que vem primeiro (abrindo ou começando a tocar, sem o Play aceso). */
+export const WAIT_SHOW_TAG = 'esperando a vez (a música vem primeiro)';
+
+/** O motivo da espera longa no fim do andamento ('' sem aviso; 'play' tem a linha própria na análise). */
+export function waitTag(waiting: 'play' | 'busy' | 'show' | null): string {
+  if (waiting === 'busy') return WAIT_TURN_TAG;
+  if (waiting === 'show') return WAIT_SHOW_TAG;
+  return '';
+}
+
+/** O andamento com o motivo da espera longa no fim, quando há. */
+export function withWaitTag(line: string, waiting: 'play' | 'busy' | 'show' | null): string {
+  const tag = waitTag(waiting);
+  return tag ? `${line} · ${tag}` : line;
+}
+
+/** Teclas da coluna de marcar: todas entram no Aplicar e na sugestão, ou nenhuma. */
+export const SELECT_ALL_KEY = 'Selecionar todas';
+export const CLEAR_ALL_KEY = 'Desmarcar todas';
+export const SELECT_ALL_TITLE = 'Marca todas as músicas: todas entram no Aplicar e na sugestão.';
+export const CLEAR_ALL_TITLE = 'Desmarca todas as músicas: depois marque só as que vão mudar.';
+/** Contador da coluna de marcar: "5 de 25 músicas marcadas". */
+export const checkedCountTitle = (checked: number, total: number) =>
+  `${checked} de ${total} ${total === 1 ? 'música marcada' : 'músicas marcadas'}`;
+/** Nenhuma música marcada: o Aplicar não tem onde mexer. */
+export const NONE_CHECKED_LINE = 'Nenhuma música marcada: marque as que vão mudar (ou Selecionar todas).';
+/** Linha que ainda confere ou mede, com alvo: vai ao alvo mesmo assim, o Aplicar lê o original dela. */
+export const BLIND_ROW_TAG = 'vai ao alvo ao aplicar';
 
 /** "Aplicado nos Violões de 12 músicas. ⌘Z desfaz." */
 export const appliedLine = (t: TrackNoun, n: number, undo: string) => `Aplicado ${inTrack(t)} de ${songs(n)}. ${undo} desfaz.`;
@@ -507,11 +539,13 @@ const PHASE_TEXT: Record<ApplyPhase, string> = {
 
 /** "Aplicando nos Violões: 2 de 5 músicas · Asa Branca · gravando a versão limitada · faltam cerca de 2 min". */
 export function applyingLine(t: TrackNoun, o: {
-  done: number; total: number; song: string | null; phase: ApplyPhase | null; waiting: 'play' | 'busy' | null; etaSec: number | null;
+  done: number; total: number; song: string | null; phase: ApplyPhase | null; waiting: 'play' | 'busy' | 'show' | null; etaSec: number | null;
 }): string {
   const parts = [`Aplicando ${inTrack(t)}: ${Math.min(o.total, o.done + 1)} de ${songs(o.total)}`];
   if (o.song) parts.push(o.song);
-  if (o.waiting === 'busy') parts.push('esperando a vez: o programa está ocupado');
+  // espera longa: o mesmo texto da análise, na mesma janela
+  const tag = waitTag(o.waiting);
+  if (tag) parts.push(tag);
   else if (o.phase) parts.push(PHASE_TEXT[o.phase]);
   const eta = o.etaSec !== null ? etaText(o.etaSec) : '';
   if (eta) parts.push(eta);

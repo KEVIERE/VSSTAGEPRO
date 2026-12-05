@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Clapperboard, Copy, Globe, KeyRound, Laptop, Loader2, MonitorPlay, Music, RefreshCw, Router, Smartphone, UserX, Wifi, WifiOff, X,
 } from 'lucide-react';
@@ -20,9 +20,22 @@ const ROLE_TONE: Record<LocalRole, string> = {
 export default function LocalNetworkDialog({ local, referenceSync, onClose }: { local: LocalBroadcast; referenceSync?: ReferenceSync; onClose: () => void }) {
   const [view, setView] = useState<'main' | 'assistant'>('main');
 
+  // Esc: no assistente volta para a rede; na rede fecha a janela. Com ela aberta (aria-modal) os
+  // atalhos do programa não rodam por trás.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.repeat) return;
+      e.preventDefault();
+      if (view === 'assistant') setView('main');
+      else onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [view, onClose]);
+
   return (
     <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 p-4 animate-[fadeIn_150ms_ease-out]" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-xl overflow-hidden">
+      <div role="dialog" aria-modal="true" aria-label="Rede Local do palco" className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-xl overflow-hidden">
         <header className="flex items-center gap-3 px-5 h-14 border-b border-logic-border-dark shrink-0">
           <div className="w-8 h-8 rounded-lg bg-logic-accent/15 text-logic-accent-hover flex items-center justify-center">
             {view === 'assistant' ? <Router size={16} /> : <Wifi size={16} />}

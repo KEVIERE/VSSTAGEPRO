@@ -257,6 +257,9 @@ export default function AiStemSeparatorDialog({ open, onClose }: AiStemSeparator
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Criar VS com IA"
         className="w-full max-w-lg max-h-[calc(100vh-2rem)] bg-[#121319] border border-white/15 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDrop}

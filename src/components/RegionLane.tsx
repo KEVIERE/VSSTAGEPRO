@@ -1,6 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Trash2, CornerDownRight, Repeat, SkipForward, Pencil } from 'lucide-react';
-import { createPortal } from 'react-dom';
 import { useStore } from '@/store';
 import type { Song, SongRegion } from '@/types';
 import {
@@ -13,6 +12,8 @@ import { snapTime, songGrid } from '@/lib/grid';
 import { seekToPosition } from '@/lib/transportControl';
 import { zoomPx, zoomPxMin } from '@/lib/zoomGeometry';
 import { regionDragView, useViewValue, type RegionDrag } from '@/lib/timelineView';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 // O arraste da região mora em timelineView (regionDragView); o tipo continua saindo daqui também.
 export type { RegionDrag };
@@ -328,6 +329,9 @@ function RegionEditor({ song, region, queued, onClose }: { song: Song; region: S
   };
   const closeRef = useRef(close);
   closeRef.current = close;
+  // Modo Show aberto com o editor aberto: fecha guardando o nome, como o clique fora (escondido,
+  // ele seguiria tomando o Esc e o clique do Modo Show e voltaria aberto ao sair dele)
+  useCloseWhenHidden(() => closeRef.current());
 
   useLayoutEffect(() => {
     const anchor = document.querySelector(`[data-region-id="${region.id}"]`);
@@ -371,7 +375,8 @@ function RegionEditor({ song, region, queued, onClose }: { song: Song; region: S
   if (!coords) return null;
 
   // no <body>, fora da faixa que rola para o lado (senão a janela abre no lugar errado)
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={panelRef}
       className="fixed z-[100] w-64 rounded-md border border-logic-border-light bg-logic-bg-panel shadow-2xl p-3 flex flex-col gap-3 animate-[fadeIn_120ms_ease-out] cursor-default"
@@ -481,8 +486,8 @@ function RegionEditor({ song, region, queued, onClose }: { song: Song; region: S
           Excluir
         </button>
       </div>
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }
 

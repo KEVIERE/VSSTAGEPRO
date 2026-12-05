@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { createPortal } from 'react-dom';
 import { useStore } from '@/store';
 import { useHoverDismiss } from '@/lib/useHoverDismiss';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 import { interfaceMissing, masterReservedOutputs, resolveMasterOutput } from '@/lib/outputRoute';
 import { channelRouteLook, masterRouteLook, ROUTE_LOOK_CLASS, routeShowsMaster, trackAlsoMaster, type RouteLook } from '@/lib/routeDisplay';
 import {
@@ -63,6 +64,9 @@ function OutputPicker({ label, title, look, plusMaster = false, plainText = fals
   // Encolher tirava o mouse de cima dela (a lista abre para cima) e ela fechava sozinha.
   const [lockedHeight, setLockedHeight] = useState<number | null>(null);
   const hover = useHoverDismiss(open, () => setOpen(false));
+  // A lista vai no <body>: o mixer escondido embaixo dos pads (Modo Show) não esconde ela. Fecha
+  // quando o painel de onde ela saiu some.
+  useCloseWhenHidden(() => setOpen(false), open);
 
   useLayoutEffect(() => {
     if (!open || !buttonRef.current) return;
@@ -232,7 +236,9 @@ function OutputPicker({ label, title, look, plusMaster = false, plainText = fals
 
 /** Lista de saída de um canal do mixer: com vários canais marcados no mixer, todos vão juntos. */
 export default function OutputMenu({ track }: { track: Track }) {
-  const tracks = useStore((s) => s.tracks);
+  // Sem assinar a lista de faixas: ela só serve para montar as opções, e a lista só é montada
+  // aberta (abrir já redesenha). Antes cada fader, mute ou solo mexido criava outra lista de
+  // faixas e redesenhava a saída dos 68 canais a cada movimento do mouse.
   const count = useStore((s) => s.outputChannelCount);
   const setOutputChannel = useStore((s) => s.setOutputChannelLinked);
   const setAlsoMaster = useStore((s) => s.setAlsoMasterLinked);
@@ -291,7 +297,7 @@ export default function OutputMenu({ track }: { track: Track }) {
       alsoMaster={alsoMaster}
       startStereo={!isTc && !!track.outputStereo}
       count={count}
-      options={(stereo) => outputOptions(track, tracks, count, stereo, masterReservedOutputs(masterInput))}
+      options={(stereo) => outputOptions(track, useStore.getState().tracks, count, stereo, masterReservedOutputs(masterInput))}
       isCurrent={(opt) => isCurrentOutput(track, opt)}
       onPick={(opt) => setOutputChannel(track.id, opt.value, opt.stereo, 'mixer')}
     />

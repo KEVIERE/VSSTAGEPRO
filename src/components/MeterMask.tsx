@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { meterLevel, meterMaskCover, subscribeMeters } from '@/lib/meterBus';
+import { usePanelScope, whileVisible } from '@/lib/panelScope';
 
 /**
  * Parte apagada do medidor, por cima do degradê. O nível chega umas 30 vezes por segundo com o
@@ -16,6 +17,9 @@ export default function MeterMask({ id, className, horizontal = false, smooth = 
   smooth?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Na parte da tela escondida (timeline no Modo Show, mixer embaixo dos pads) o medidor sai do
+  // meterBus; ao voltar ele lê o nível de agora antes de pintar e volta a ouvir.
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -31,9 +35,11 @@ export default function MeterMask({ id, className, horizontal = false, smooth = 
         el.style.transform = horizontal ? `scaleX(${cover})` : `scaleY(${cover})`;
       }
     };
-    apply();
-    return subscribeMeters(apply);
-  }, [id, horizontal, smooth]);
+    return whileVisible(scope, () => {
+      apply();
+      return subscribeMeters(apply);
+    });
+  }, [id, horizontal, smooth, scope]);
   // Deitado (coluna das faixas da timeline): a parte apagada fica à direita.
   if (smooth) {
     return <div ref={ref} className={`absolute ${horizontal ? 'top-0 bottom-0 right-0' : 'top-0 left-0 right-0'} ${className}`} />;

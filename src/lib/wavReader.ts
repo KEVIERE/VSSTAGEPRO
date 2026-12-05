@@ -5,7 +5,39 @@ export interface WavRead extends ClipAudio {
   totalFrames: number;
 }
 
-type Reply = { id: number; ok: boolean; failed?: boolean; sampleRate?: number; sourceRate?: number; totalFrames?: number; channels?: Int16Array[]; channelCount?: number; peaks?: Uint8Array };
+type Reply = { id: number; ok: boolean; failed?: boolean; sampleRate?: number; sourceRate?: number; totalFrames?: number; channels?: Int16Array[]; channelCount?: number; peaks?: Uint8Array; frames?: number };
+
+/** Cópia pronta do programa (readyStore): byte do quadro 0 de cada canal e quadros por canal. */
+export interface RawLayout {
+  offsets: number[];
+  frames: number;
+}
+
+/**
+ * Canais do bloco compartilhado do reprodutor (right null no mono) e o quadro onde o trecho entra;
+ * com `ready`, o worker marca os pedaços que cobriu inteiros (ver SharedTarget em audioStreamer).
+ */
+export interface ShareTarget {
+  left: Int16Array;
+  right: Int16Array | null;
+  at: number;
+  ready?: Int32Array;
+  slotShift?: number;
+  total?: number;
+  /** Chamado uma vez quando o worker não pode mais escrever por este pedido (fica na tela). */
+  settled?: () => void;
+}
+
+/** Pedido além do básico: cópia pronta, escrita direta no bloco ou resultado em memória compartilhada. */
+interface AskExtra {
+  raw?: RawLayout;
+  into?: ShareTarget;
+  shared?: boolean;
+}
+
+// Memória compartilhada com os workers de leitura: some (null) se o navegador recusar mandar um
+// SharedArrayBuffer para eles; aí a leitura volta a entregar o trecho para a tela copiar.
+let sharedToWorkers: boolean | null = null;
 
 const POOL_SIZE = Math.min(3, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
 const IDLE_TERMINATE_MS = 30_000;
@@ -136,7 +168,7 @@ function ensureWorkers() {
   for (let i = 0; i < POOL_SIZE; i++) workers.push(makeWorker());
 }
 
-function ask(blob: Blob, targetRate: number, maxFrames: number, probeOnly: boolean, startFrame?: number, background = false, peaksPer?: number): Promise<Reply> {
+function ask(blob: Blob, targetRate: number, maxFrames: number, probeOnly: boolean, startFrame?: number, background = false, peaksPer?: number, extra?: AskExtra): Promise<Reply> {
   if (idleTimer !== null) { window.clearTimeout(idleTimer); idleTimer = null; }
   let worker: Worker;
   // trecho para desenhar (background) não ocupa os workers da música no ar
@@ -161,8 +193,72 @@ function ask(blob: Blob, targetRate: number, maxFrames: number, probeOnly: boole
       };
       setTimeout(check, RANGE_TIMEOUT_MS);
     }
-    worker.postMessage({ id, blob, targetRate, maxFrames, probeOnly, startFrame, peaksPer, key: keyOf(blob) });
+    try {
+      worker.postMessage({ id, blob, targetRate, maxFrames, probeOnly, startFrame, peaksPer, key: keyOf(blob), ...extra });
+    } catch (err) {
+      // bloco compartilhado que o navegador não deixa passar para o worker: este caminho sai de uso
+      pending.delete(id);
+      settled(worker);
+      if (extra?.into || extra?.shared) sharedToWorkers = false;
+      else console.warn('[wavReader] pedido não enviado ao worker', err);
+      resolve({ id, ok: false, failed: true });
+    }
   });
+}
+
+/** Os workers de leitura podem escrever na memória compartilhada (e existem, fora dos testes). */
+export function workersWriteShared(): boolean {
+  if (sharedToWorkers === null) sharedToWorkers = typeof Worker !== 'undefined' && typeof SharedArrayBuffer !== 'undefined';
+  return sharedToWorkers;
+}
+
+/** Existem workers de leitura (no Node dos testes, não). */
+export function workersRead(): boolean {
+  return typeof Worker !== 'undefined';
+}
+
+/**
+ * Trecho de uma cópia pronta lido no worker de trechos: a fatia do arquivo (um pedido síncrono ao
+ * navegador por canal) e o bloco temporário ficam fora da tela. null: falhou.
+ */
+export async function readRawRange(blob: Blob, raw: RawLayout, targetRate: number, startFrame: number, frames: number): Promise<Int16Array[] | null> {
+  // nada pedido: nada lido (o worker nem é chamado)
+  if (!(frames > 0)) return raw.offsets.slice(0, 2).map(() => new Int16Array(0));
+  const r = await ask(blob, targetRate, frames, false, startFrame, false, undefined, { raw });
+  return r.ok && r.channels?.length ? r.channels : null;
+}
+
+/**
+ * Trecho escrito pelo worker direto no bloco compartilhado do reprodutor. Devolve os quadros
+ * escritos; null: este caminho não serve agora (quem chamou lê pelo caminho normal).
+ * `into.settled` é chamado quando o pedido ao worker termina de verdade (resposta, worker encerrado
+ * ou pedido que nem saiu), mesmo que quem chamou já tenha desistido de esperar.
+ */
+export async function readRangeInto(blob: Blob, targetRate: number, startFrame: number, frames: number, into: ShareTarget, raw?: RawLayout): Promise<number | null> {
+  // função não vai em mensagem (DataCloneError): o aviso fica aqui
+  const { settled, ...target } = into;
+  try {
+    if (!workersWriteShared()) return null;
+    if (!(frames > 0)) return 0;
+    // a promessa do ask só resolve quando o pedido sai da lista: o worker respondeu (já escreveu),
+    // foi encerrado (retire) ou a mensagem nem foi mandada
+    const r = await ask(blob, targetRate, frames, false, startFrame, false, undefined, { raw, into: target });
+    if (r.ok && typeof r.frames === 'number') return r.frames;
+    if (!r.failed || !workersWriteShared()) return null;
+    throw new Error('leitura do trecho falhou');
+  } finally {
+    settled?.();
+  }
+}
+
+/**
+ * O trecho inteiro em blocos compartilhados criados e preenchidos num worker geral (não ocupa os de
+ * trecho da música no ar). null: não deu por este caminho.
+ */
+export async function readRangeShared(blob: Blob, targetRate: number, startFrame: number, frames: number, raw?: RawLayout): Promise<Int16Array[] | null> {
+  if (!workersWriteShared() || !(frames > 0)) return null;
+  const r = await ask(blob, targetRate, frames, false, startFrame, true, undefined, { raw, shared: true });
+  return r.ok && r.channels?.length ? r.channels : null;
 }
 
 function probe(blob: Blob, targetRate: number): Promise<Reply> {

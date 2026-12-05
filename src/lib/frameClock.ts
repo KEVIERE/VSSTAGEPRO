@@ -1,5 +1,6 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useContext, useEffect, useRef, type RefObject } from 'react';
 import { useStore } from '@/store';
+import { PanelScopeContext, whileVisible } from './panelScope.ts';
 
 /**
  * Relógio de quadro único das barras de progresso e dos contadores de tempo.
@@ -90,11 +91,16 @@ export function frameClock(): FrameClock {
   return clock;
 }
 
-/** Roda `fn` no relógio de quadro enquanto o componente está montado. */
+/**
+ * Roda `fn` no relógio de quadro enquanto o componente está montado e à vista. Na parte da tela
+ * escondida pelo Modo Show (src/lib/panelScope.ts) a assinatura sai; ao voltar, assina de novo e
+ * o relógio acorda um quadro, então a barra e o tempo já aparecem certos na primeira pintura.
+ */
 export function useFrame(fn: FrameFn): void {
   const ref = useRef(fn);
   ref.current = fn;
-  useEffect(() => frameClock().subscribe((now) => ref.current(now)), []);
+  const scope = useContext(PanelScopeContext);
+  useEffect(() => whileVisible(scope, () => frameClock().subscribe((now) => ref.current(now))), [scope]);
 }
 
 /** Barra de progresso ao vivo: escreve o transform do elemento só quando o valor muda. */

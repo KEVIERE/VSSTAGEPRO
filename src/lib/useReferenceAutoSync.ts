@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '@/store';
 import {
-  directorReferenceStatus, directorStartSend, directorTakeRepertoireRequest, encodeWav16, parseReferenceStatus,
+  directorReferenceStatus, directorStartSend, directorTakeRepertoireRequest, encodeWav16Sliced, parseReferenceStatus,
   renderReference, uploadReferenceBlob, uploadSongWords, type ReferenceStatus,
 } from '@/lib/prompterAudio';
 import { renderGuideForSong, songHasGuide } from '@/lib/bounceEngine';
+import { createSlicer } from '@/lib/workSlicer';
+import { transcribeLyricsWav } from '@/lib/lyricsWavSend';
+
+/** Parado pelo Play (render em pedaços): não é falha, tenta de novo com o programa parado. */
+const isAbort = (err: unknown) => (err as { name?: string } | null)?.name === 'AbortError';
 import { localBridge, useNetworkMode, type LyricsReaderStatus } from '@/lib/localNetwork';
 import type { SavedShow } from '@/lib/useLiveBroadcast';
 import type { ProjectState, Song } from '@/types';
@@ -334,7 +339,10 @@ export function useReferenceAutoSync(show: SavedShow | null): ReferenceSync {
         const sig = soundSignature(fresh, now);
         setWorking(fresh.name);
         try {
-          await backend.putAudio(fresh.id, await renderReference(fresh));
+          // o Play (ou parar o envio) interrompe o render no próximo pedaço: não é falha, sobe
+          // de novo quando o programa ficar parado
+          const stop = () => useStore.getState().transport.isPlaying || haltRef.current;
+          await backend.putAudio(fresh.id, await renderReference(fresh, undefined, stop));
           // O som mudou (corte, BPM, tom): a letra lida antes não bate mais com o áudio.
           const before = sigs[fresh.id];
           if (before !== undefined && before !== sig) {
@@ -351,7 +359,8 @@ export function useReferenceAutoSync(show: SavedShow | null): ReferenceSync {
             return next;
           });
           setFailedSigs((prev) => { const next = { ...prev }; delete next[fresh.id]; return next; });
-        } catch {
+        } catch (err) {
+          if (isAbort(err)) break;
           setFailedSigs((prev) => ({ ...prev, [fresh.id]: sig }));
         }
       }
@@ -387,9 +396,13 @@ export function useReferenceAutoSync(show: SavedShow | null): ReferenceSync {
       setReading(next.name);
       try {
         // Só a faixa Guia (a voz), no mesmo tempo do áudio do produtor: sem separar nada.
-        const wav = encodeWav16(await renderGuideForSong(next, useStore.getState()));
+        // Render e WAV em pedaços; o Play interrompe no próximo pedaço (não é falha).
+        const stop = () => useStore.getState().transport.isPlaying || haltRef.current;
+        const wav = await encodeWav16Sliced(await renderGuideForSong(next, useStore.getState(), stop), createSlicer(stop));
         if (useStore.getState().transport.isPlaying || haltRef.current) return;
-        const res = await desk.lyricsTranscribe!(wav, { separate: false });
+        // O WAV (dezenas de MB) vai em partes de 1 MB, com a tela livre entre elas: numa mensagem
+        // só, a cópia segurava a tela uns 170 ms por música. Programa antigo: mensagem única.
+        const res = await transcribeLyricsWav(desk, wav, { separate: false }, { stop });
         if ('why' in res) {
           // Play começou ou o modelo ainda está baixando: tenta de novo depois, sem marcar erro.
           if (res.why !== 'canceled' && res.why !== 'model_missing' && res.why !== 'busy') {
@@ -404,8 +417,8 @@ export function useReferenceAutoSync(show: SavedShow | null): ReferenceSync {
           saveMap(wordKey(backend.scope), m);
           return m;
         });
-      } catch {
-        setFailedWords((prev) => ({ ...prev, [next.id]: sig }));
+      } catch (err) {
+        if (!isAbort(err)) setFailedWords((prev) => ({ ...prev, [next.id]: sig }));
       } finally {
         readingNow.current = false;
         setReading(null);

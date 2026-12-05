@@ -4,20 +4,25 @@ import { memo, useEffect, useSyncExternalStore } from 'react';
 import { Sparkles } from 'lucide-react';
 import { useStore } from '@/store';
 import { acceptAiSuggestion, currentAiSuggestion, dismissAiSuggestion, subscribeAiSuggestion } from '@/lib/aiRouter';
+import { panelHiddenNow, usePanelScope } from '@/lib/panelScope';
 
 const AiRouteSuggestion = memo(function AiRouteSuggestion() {
   const s = useSyncExternalStore(subscribeAiSuggestion, currentAiSuggestion);
   const trackName = useStore((st) => (s ? st.tracks.find((t) => t.id === s.result.target)?.name : undefined));
+  const scope = usePanelScope();
 
   useEffect(() => {
     if (!s) return;
     const onKey = (e: KeyboardEvent) => {
+      // timeline escondida (Modo Show): a sugestão fica guardada e volta com ela, mas não toma a
+      // tecla. O Enter escondido aceitaria a sugestão e mudaria o clipe de faixa sem ninguém ver.
+      if (panelHiddenNow(scope)) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismissAiSuggestion(); }
       if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); acceptAiSuggestion(); }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [s]);
+  }, [s, scope]);
 
   if (!s) return null;
   const dest = trackName ?? s.result.childName;

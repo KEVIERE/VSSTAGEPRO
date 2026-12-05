@@ -2,9 +2,10 @@
  * Atalhos no programa: guarda os do usuário no computador, liga o tratador único de teclado,
  * registra a ação de cada comando e avisa o menu do Mac/Windows quando um atalho muda.
  */
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useRef, useSyncExternalStore } from 'react';
+import { PanelScopeContext, panelHiddenNow, type PanelScope } from '../panelScope.ts';
 import { comboLabel, detectPlatform, type Platform } from './combo.ts';
-import { createCommandGate, dispatchKey, menuCommandDecision, type CommandHandler, type KeyboardEventLike } from './dispatchCore.ts';
+import { createCommandGate, dispatchKey, menuCommandDecision, modalAllowedCommands, type CommandHandler, type KeyboardEventLike } from './dispatchCore.ts';
 import { COMMAND_BY_ID, computeOverrides, menuAccelerators, resolveBindings, type Bindings, type Overrides } from './registry.ts';
 
 const STORAGE_KEY = 'vsstage.atalhos.v1';
@@ -90,15 +91,30 @@ function handlersFor(id: string): CommandHandler[] {
   });
 }
 
-/** Hook: registra a ação; a função pode mudar a cada desenho sem registrar de novo. */
+/**
+ * A ação de um comando presa a uma parte da tela: com ela escondida pelo Modo Show, devolve
+ * "não fiz" sem rodar, e a tecla segue para a próxima ação registrada (a que está à vista).
+ * Sem escopo, é a própria ação.
+ */
+export function scopedHandler(scope: PanelScope | null | undefined, fn: CommandHandler): CommandHandler {
+  return (e) => (panelHiddenNow(scope) ? false : fn(e));
+}
+
+/**
+ * Hook: registra a ação; a função pode mudar a cada desenho sem registrar de novo.
+ * Na parte da tela escondida pelo Modo Show (timeline, barra de menu) a ação não toma a tecla:
+ * devolve "não fiz" e a tecla segue para quem está à vista. Ex.: o Delete da timeline apagaria
+ * clipes da música no ar sem ninguém ver. O registro fica (a ordem entre as ações não muda).
+ */
 export function useCommand(id: string, fn: CommandHandler, opts: { priority?: number; enabled?: boolean } = {}): void {
   const ref = useRef(fn);
   ref.current = fn;
+  const scope = useContext(PanelScopeContext);
   const { priority = 0, enabled = true } = opts;
   useEffect(() => {
     if (!enabled) return;
-    return registerCommand(id, (e) => ref.current(e), priority);
-  }, [id, priority, enabled]);
+    return registerCommand(id, scopedHandler(scope, (e) => ref.current(e)), priority);
+  }, [id, priority, enabled, scope]);
 }
 
 /** Chama o comando sem tecla (menu do sistema, botão). true se alguém fez. */
@@ -110,8 +126,26 @@ export function runCommand(id: string): boolean {
   return false;
 }
 
+/**
+ * Janela modal aberta (aria-modal="true"): os atalhos do programa não rodam por trás dela, em
+ * nenhuma fase. Antes os da fase de captura (o Delete da fala do Maestro) passavam, porque o
+ * ouvinte deles no window vem antes do da janela. O Esc continua com a janela, que fecha. A janela
+ * pode deixar passar alguns (data-shortcuts-pass). null: nenhuma janela modal, vale tudo.
+ */
+export function modalShortcutsAllowed(): ReadonlySet<string> | null {
+  return modalAllowedCommands(globalThis.document);
+}
+
+/** Tem janela modal aberta (aria-modal="true") na tela? */
+export function modalWindowIsOpen(): boolean {
+  return modalShortcutsAllowed() !== null;
+}
+
 /** Comando que chegou pelo menu do Mac/Windows. */
 function onMenuCommand(id: string): void {
+  // ⌘M e ⌥K pelo menu do sistema também não mexem em nada por trás de uma janela modal
+  const allowed = modalShortcutsAllowed();
+  if (allowed && !allowed.has(id)) return;
   const d = menuCommandDecision(id, { recording, dialogOpen, gate });
   if (d === 'close-dialog') { gate.noteRan(id); closeKeyCommands(); return; }
   if (d === 'run') runCommand(id);
@@ -142,7 +176,10 @@ export function installShortcuts(): () => void {
     const make = (phase: 'capture' | 'bubble') => (e: KeyboardEvent) => {
       // janela de atalhos aberta: as teclas são dela (gravar, buscar), nenhum comando dispara
       if (recording || dialogOpen) return;
-      dispatchKey(e as unknown as KeyboardEventLike, { platform, bindings, handlers: handlersFor, phase });
+      // outra janela modal aberta: as teclas e o Esc são dela; só passa o que ela deixar
+      const only = modalShortcutsAllowed();
+      if (only && only.size === 0) return;
+      dispatchKey(e as unknown as KeyboardEventLike, { platform, bindings, handlers: handlersFor, phase, only });
     };
     const cap = make('capture');
     const bub = make('bubble');

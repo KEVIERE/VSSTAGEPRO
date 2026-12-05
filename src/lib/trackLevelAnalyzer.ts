@@ -13,7 +13,7 @@
 // A fila (ordem, portão, Play no meio, falhas, progresso) está em trackLevelQueue, testada no Node
 // com store, portão e medidor falsos; aqui ficam só as peças de verdade.
 import { useStore } from '@/store';
-import { acquireBackgroundTurn } from '@/lib/backgroundGate';
+import { acquireBackgroundTurn, backgroundWaitReason } from '@/lib/backgroundGate';
 import { getClipAudio, getClipSource, openClipAudio, type ClipAudio } from '@/lib/audioLibrary';
 import { deviceSampleRate } from '@/lib/audioDecoder';
 import { canReadWavDirect, readWavRangeBackground, wavLayoutAtRate } from '@/lib/wavReader';
@@ -195,6 +195,9 @@ export function makeReader(songId: string, rate: number, opts: ReaderOptions = {
   const read: PartReader = async (q) => {
     const src = await opened(q.clipId);
     if (src.kind === 'memory') {
+      // as partes da janela são pedidas todas juntas: sem ceder a vez, as cópias de dezenas de
+      // clipes saíam numa tarefa só (uns 20 ms com 55 clipes num i9). Cada uma vai na sua vez
+      await yieldToUi();
       const a = src.audio;
       const from = Math.min(a.length, q.srcFrame);
       const to = Math.min(a.length, q.srcFrame + q.frames);
@@ -234,7 +237,8 @@ export const sourceIdOf = (clipId: string): string | null => knownSourceId(getCl
 const queue = createTrackLevelQueue({
   getState: () => useStore.getState(),
   setTrackLoudness: (unitId, songId, entry) => useStore.getState().setTrackLoudness(unitId, songId, entry),
-  acquireTurn: () => acquireBackgroundTurn(),
+  acquireTurn: (opts) => acquireBackgroundTurn(opts),
+  waitReason: () => backgroundWaitReason(),
   rate: () => deviceSampleRate(),
   sourceOf: (clipId) => getClipSource(clipId) ?? null,
   identify: (blob) => identifySource(blob),

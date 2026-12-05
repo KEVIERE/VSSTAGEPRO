@@ -28,6 +28,7 @@ import { isUserGroupId } from '@/lib/userGroups';
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
 import { openVolumeControl } from '@/lib/volumeControlDialog';
 import { collectFolderIds } from '@/lib/trackLevelCore';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 const DAW_COLORS = [
   '#30d158', // Verde
@@ -79,6 +80,9 @@ interface TrackContextMenuProps {
 
 export default function TrackContextMenu({ track, x, y, onClose, scope = 'timeline' }: TrackContextMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
+  // Modo Show aberto com o menu aberto: fecha. Vale para a timeline e para o mixer escondido
+  // embaixo dos pads (escondido, voltaria aberto ao sair dele).
+  useCloseWhenHidden(onClose);
   const tracks = useStore((s) => s.tracks);
   const count = useStore((s) => s.outputChannelCount);
   const renameTrack = useStore((s) => s.renameTrack);

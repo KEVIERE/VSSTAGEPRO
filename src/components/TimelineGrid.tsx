@@ -1,6 +1,5 @@
 import { shortcutLabel } from '@/lib/shortcuts/runtime';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Magnet, RefreshCw, Loader2, CheckCheck, Scissors } from 'lucide-react';
 import { useStore } from '@/store';
 import type { Song } from '@/types';
@@ -13,6 +12,8 @@ import { currentSkin } from '@/lib/skins';
 import { timelineWidthFor } from '@/lib/zoomPreview';
 import { canvasSpan, canvasX, canvasXAt, formatRulerTick, rulerStepFor, rulerTicks, stepLinesPx, textBaseline, zoomPx, type CanvasSpan, type ZoomCanvasHub } from '@/lib/zoomGeometry';
 import { draggedGrid, tempoDragView, useTimelineVisible, useViewValue } from '@/lib/timelineView';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 /**
  * A grade como aparece agora: com a placa de BPM sendo arrastada, a mudança de andamento já no
@@ -546,6 +547,8 @@ function TempoChangeMenu({ song, grid, x, y, time, onEdit, onClose }: {
   const removeTempoAt = useStore((s) => s.removeTempoAt);
   const removeAllTempoChanges = useStore((s) => s.removeAllTempoChanges);
   const ref = useRef<HTMLDivElement>(null);
+  // Modo Show aberto com o menu aberto: fecha (escondido, voltaria aberto ao sair dele)
+  useCloseWhenHidden(onClose);
 
   useEffect(() => {
     const onDown = (e: PointerEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onClose(); };
@@ -564,7 +567,8 @@ function TempoChangeMenu({ song, grid, x, y, time, onEdit, onClose }: {
   const offMs = Math.round((onBeat - time) * 1000);
 
   const item = 'w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left hover:bg-logic-accent hover:text-white transition-colors duration-75 disabled:opacity-40 disabled:pointer-events-none';
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={ref}
       className="fixed z-[300] min-w-52 py-1 bg-logic-bg-panel border border-logic-border-light shadow-2xl rounded text-xs text-logic-text"
@@ -600,8 +604,8 @@ function TempoChangeMenu({ song, grid, x, y, time, onEdit, onClose }: {
         <span>Remover todos os marcadores</span>
         <span className="text-[10px] opacity-60 font-mono">{Math.max(0, segs.length - 1)}</span>
       </button>
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }
 
@@ -620,6 +624,7 @@ function SongEndMenu({ x, y, hasSong, onPick, onClose }: {
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  useCloseWhenHidden(onClose);
   useEffect(() => {
     const onDown = (e: PointerEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onClose(); };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -631,7 +636,8 @@ function SongEndMenu({ x, y, hasSong, onPick, onClose }: {
     };
   }, [onClose]);
   const item = 'w-full flex items-center px-3 py-1.5 text-left hover:bg-logic-accent hover:text-white transition-colors duration-75 disabled:opacity-40 disabled:pointer-events-none';
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={ref}
       className="fixed z-[300] min-w-56 py-1 bg-logic-bg-panel border border-logic-border-light shadow-2xl rounded text-xs text-logic-text"
@@ -654,8 +660,8 @@ function SongEndMenu({ x, y, hasSong, onPick, onClose }: {
       >
         Ajustar fim de todas as músicas
       </button>
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }
 

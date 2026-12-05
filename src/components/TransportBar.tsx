@@ -15,6 +15,7 @@ import DiskLagNotice from '@/components/DiskLagNotice';
 import { clockText, useSongRemaining } from '@/lib/useSongRemaining';
 import { useLiveFill } from '@/lib/frameClock';
 import ShowModeSwitch from '@/components/ShowModeSwitch';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 const FLOW_LABELS: Record<PlayFlow, string> = {
   'continuo': 'Contínuo',
@@ -29,6 +30,8 @@ function KeyBadge({ songId, tuner }: { songId: string | null | undefined; tuner:
   const updateSong = useStore((s) => s.updateSong);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  // Modo Show aberto com o campo aberto: fecha (escondido, voltaria aberto ao sair dele)
+  useCloseWhenHidden(() => setEditing(false), editing);
   if (!song) return null;
   const original = song.musicKey || detected || '';
   const label = original ? songKeyLabel({ musicKey: original, tuner }) : '';

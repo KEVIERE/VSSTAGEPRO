@@ -1,6 +1,6 @@
 import { watchAppProblems } from '@/lib/appErrorReport';
 import AiStemSeparatorDialog from '@/components/AiStemSeparatorDialog';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Radio } from 'lucide-react';
 import { useStore } from '@/store';
 import { isPixReturnSearch } from '@/lib/pixReturn';
@@ -27,8 +27,13 @@ import { openProjectFromPath } from '@/lib/projectSaver';
 import { metaPageView, metaRegistrationFromSession } from '@/lib/metaPixel';
 import { friendlyError } from '@/lib/friendlyError';
 import BounceDialog from '@/components/BounceDialog';
+import ShowPdfHost from '@/components/ShowPdfHost';
 import MixerPanel from '@/components/MixerPanel';
-import { PadsOrMixer } from '@/components/SamplePadPanel';
+import { SamplePadPanel, ShowPadsKeys } from '@/components/SamplePadPanel';
+import ProjectDialogs from '@/components/ProjectDialogs';
+import { getPadsState, subscribePads } from '@/lib/samplePads';
+import { PanelScopeContext, startPanelScopes } from '@/lib/panelScope';
+import { whenIdleAndFree } from '@/lib/afterPaint';
 import ContextMenu from '@/components/ContextMenu';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import ShowManagerDialog from '@/components/ShowManagerDialog';
@@ -70,7 +75,7 @@ import RouteReviewDialog from '@/components/RouteReviewDialog';
 import UserGroupDialog from '@/components/UserGroupDialog';
 import VolumeControlDialog from '@/components/VolumeControlDialog';
 import { confirmLeaveProject, watchUnsavedChanges } from '@/lib/unsavedChanges';
-import { installShortcuts, shortcutsDialogBusy } from '@/lib/shortcuts/runtime';
+import { installShortcuts, modalWindowIsOpen, shortcutsDialogBusy } from '@/lib/shortcuts/runtime';
 import { registerAppCommands } from '@/lib/shortcuts/appCommands';
 import KeyCommandsDialog from '@/components/KeyCommandsDialog';
 import { trackFeature, useFeatureTracking } from '@/lib/featureUsage';
@@ -86,6 +91,7 @@ import { usePendingRequests } from '@/lib/usePendingRequests';
 import JoinRequestsBanner from '@/components/JoinRequestsBanner';
 import StemSplitStatus from '@/components/StemSplitStatus';
 import ClickStatus from '@/components/ClickStatus';
+import VolumeControlStatus from '@/components/VolumeControlStatus';
 import ClickSoundChooser from '@/components/ClickSoundChooser';
 import { useProjectLyricsSync } from '@/lib/useProjectLyricsSync';
 import { startAudioOutputWatcher } from '@/lib/audioOutput';
@@ -396,11 +402,110 @@ function App() {
   );
 }
 
+/**
+ * Barra de menu e transporte: escondidas no Modo Show, sem desmontar. A troca só muda a classe do
+ * invólucro; o escopo 'mesa' faz elas pararem de redesenhar e de tomar teclas enquanto somem
+ * (src/lib/panelScope.ts). Recebe as barras prontas do App: só este pedaço redesenha na troca.
+ */
+const MesaBars = memo(function MesaBars({ children }: { children: ReactNode }) {
+  const playlistMaximized = useStore((s) => s.playlistMaximized);
+  return (
+    <div className={playlistMaximized ? 'hidden' : 'contents'}>
+      <PanelScopeContext.Provider value="mesa">{children}</PanelScopeContext.Provider>
+    </div>
+  );
+});
+
+/** Salvar como e Abrir: no App (e não na barra de menu) para abrir também no Modo Show. */
+function ProjectDialogsHost() {
+  const saveDialogOpen = useStore((s) => s.saveDialogOpen);
+  const openDialogOpen = useStore((s) => s.openDialogOpen);
+  const close = useCallback(() => {
+    const st = useStore.getState();
+    st.setSaveDialogOpen(false);
+    st.setOpenDialogOpen(false);
+  }, []);
+  return <ProjectDialogs mode={saveDialogOpen ? 'save' : openDialogOpen ? 'open' : null} onClose={close} />;
+}
+
+/**
+ * Miolo da tela nos dois modos: playlist, timeline, mixer, pads e o painel do Modo Show.
+ *
+ * Antes, cada troca do Modo Show desmontava uma metade e montava a outra inteira dentro do clique
+ * (fechar remontava a timeline com 68 faixas, clipes e ondas, e o mixer com 68 canais): a tela
+ * demorava a trocar. Agora tudo fica montado em posições fixas da árvore e a troca só alterna a
+ * visibilidade dos invólucros ('hidden' ou 'contents', que não mexe no layout de quem está à vista).
+ * O lado escondido para de trabalhar pelo escopo de cada ramo (src/lib/panelScope.ts): seletores
+ * da store congelam, medidores, cursor e barras saem do relógio, atalhos não tomam a tecla.
+ * - O mixer é um só: embaixo da timeline fora do Modo Show e com `fit` dentro dele (escondido
+ *   embaixo dos pads quando eles estão abertos).
+ * - O painel do Modo Show monta escondido logo depois de o programa abrir (ou no primeiro ⌘M):
+ *   abrir é só mostrar, inclusive na primeira vez.
+ * Fora do Modo Show o desenho é o de antes: a coluna da esquerda ocupa a largura toda (playlist e
+ * timeline em cima, mixer de ponta a ponta embaixo).
+ */
+const ShowWorkspace = memo(function ShowWorkspace({ showName, openAiSeparator }: { showName: string; openAiSeparator: () => void }) {
+  const playlistMaximized = useStore((s) => s.playlistMaximized);
+  const playlistVisible = useStore((s) => s.playlistVisible || s.showBpmTower || s.showTunerTower);
+  const padsVisible = useSyncExternalStore(subscribePads, () => getPadsState().visible);
+  const showPads = playlistMaximized && padsVisible;
+  const [showMounted, setShowMounted] = useState(playlistMaximized);
+  useEffect(() => {
+    if (showMounted) return;
+    if (playlistMaximized) { setShowMounted(true); return; }
+    // Numa folga de verdade e sem música carregando, sem prazo: o primeiro ⌘M já encontra o painel
+    // pronto, e montar não disputa o processador com a abertura do programa (com prazo de 2 s ele
+    // montava no meio da carga das músicas quando a folga não vinha). O ⌘M monta na hora (acima).
+    return whenIdleAndFree(() => setShowMounted(true), () => useStore.getState().loadingSongIds.length > 0);
+  }, [showMounted, playlistMaximized]);
+
+  return (
+    <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-col flex-1 min-w-0 min-h-0">
+        {/* A playlist fica no mesmo lugar da árvore nos dois modos: no Modo Show ela ocupa a coluna
+            (caixa em bloco), fora dele fica ao lado da timeline (caixa em linha). Com a lateral
+            fechada fora do Modo Show ela fica montada e escondida (escopo 'playlist'). */}
+        <div className={playlistMaximized ? 'flex-1 min-h-0 overflow-hidden' : 'flex flex-1 min-h-0 overflow-hidden'}>
+          <div className={playlistMaximized || playlistVisible ? 'contents' : 'hidden'}>
+            <PanelScopeContext.Provider value="playlist">
+              <PlaylistPanel maximized={playlistMaximized} onOpenAiSeparator={openAiSeparator} />
+            </PanelScopeContext.Provider>
+          </div>
+          <div className={playlistMaximized ? 'hidden' : 'contents'}>
+            <PanelScopeContext.Provider value="mesa">
+              <TimelinePanel />
+            </PanelScopeContext.Provider>
+          </div>
+        </div>
+        {/* Pads (tecla P) no lugar do mixer (tecla M): o mixer fica montado, escondido embaixo */}
+        {showPads && <SamplePadPanel />}
+        <PanelScopeContext.Provider value="mixer">
+          <MixerPanel fit={playlistMaximized} concealed={showPads} />
+        </PanelScopeContext.Provider>
+        {playlistMaximized && <ShowPadsKeys />}
+      </div>
+      {(showMounted || playlistMaximized) && (
+        <div className={playlistMaximized ? 'contents' : 'hidden'}>
+          <PanelScopeContext.Provider value="show">
+            <ShowModePanel showName={showName} />
+          </PanelScopeContext.Provider>
+        </div>
+      )}
+    </div>
+  );
+});
+
+// Partes da tela escondidas pelo Modo Show, fora do React: medidores, relógio de quadro, atalhos
+// e janelas no <body> sabem na mesma troca (dentro do set da store, antes do desenho).
+startPanelScopes(useStore, { visible: () => getPadsState().visible, subscribe: subscribePads });
+
 // O ⌘M pode chegar pelo menu do app do Mac e pelo teclado ao mesmo tempo: um aperto troca uma vez só.
 let lastShowToggle = 0;
 function toggleShowMode() {
   // janela de atalhos aberta (ou gravando): o ⌘M do menu do sistema não troca o Modo Show
   if (shortcutsDialogBusy()) return;
+  // nem por trás de outra janela modal (Criar Show, Volume...)
+  if (modalWindowIsOpen()) return;
   const now = Date.now();
   if (now - lastShowToggle < 300) return;
   lastShowToggle = now;
@@ -424,8 +529,8 @@ export function DirectorApp({ license }: { license: License }) {
   const referenceSync = useReferenceAutoSync(broadcast.show);
   // Troca do Modo Show na hora: adiar com startTransition não servia, porque tocando a store
   // muda a cada 100 ms (prioridade síncrona) e descartava a montagem adiada; só atrasava a troca.
-  const playlistMaximized = useStore((s) => s.playlistMaximized);
-  const playlistVisible = useStore((s) => s.playlistVisible || s.showBpmTower || s.showTunerTower);
+  // Por isso nada é montado na troca: ShowWorkspace e MesaBars só mudam o que está à vista, e o
+  // App nem lê o Modo Show (não redesenha na troca).
   const audioDeviceDialogOpen = useStore((s) => s.audioDeviceDialogOpen);
   // Funções e o selo do teste estáveis: a barra de menu, o transporte, a playlist e o Modo Show
   // estão em memo e não redesenham só porque o App redesenhou (consulta da rede, janela aberta).
@@ -794,17 +899,15 @@ export function DirectorApp({ license }: { license: License }) {
   return (
     <ErrorBoundary>
       <div className="flex flex-col h-screen bg-logic-bg-deep text-logic-text overflow-hidden relative" onMouseDown={handleBackdropMouseDown}>
-        {!playlistMaximized && (
-          <>
-            <MenuBar
-              trialBadge={trialBadge}
-              onOpenShowManager={openShowManager} onOpenPrompter={openPrompter}
-              onOpenLocal={openLocal} onOpenAiSeparator={openAiSeparator} broadcast={broadcast} local={local}
-              pendingRequests={pendingRequests}
-            />
-            <TransportBar />
-          </>
-        )}
+        <MesaBars>
+          <MenuBar
+            trialBadge={trialBadge}
+            onOpenShowManager={openShowManager} onOpenPrompter={openPrompter}
+            onOpenLocal={openLocal} onOpenAiSeparator={openAiSeparator} broadcast={broadcast} local={local}
+            pendingRequests={pendingRequests}
+          />
+          <TransportBar />
+        </MesaBars>
         <ReopenLastBar />
         <UpdateBanner />
         {lyricsNotSaved && (
@@ -837,34 +940,25 @@ export function DirectorApp({ license }: { license: License }) {
           </div>
         )}
 
-        <div className="flex flex-1 overflow-hidden">
-          {/* A playlist fica no mesmo lugar da árvore nos dois modos (fora do Modo Show as caixas
-              viram display: contents e o layout é o de antes): abrir o Modo Show só atualiza a
-              playlist, sem desmontar e montar tudo de novo no mesmo quadro (era a travada ao abrir). */}
-          <div className={playlistMaximized ? 'flex flex-col flex-1 min-w-0 min-h-0' : 'contents'}>
-            <div className={playlistMaximized ? 'flex-1 min-h-0 overflow-hidden' : 'contents'}>
-              {(playlistMaximized || playlistVisible) && <PlaylistPanel maximized={playlistMaximized} onOpenAiSeparator={openAiSeparator} />}
-            </div>
-            {/* Pads (tecla P) no lugar do mixer (tecla M) */}
-            {playlistMaximized && <PadsOrMixer />}
-          </div>
-          {playlistMaximized ? <ShowModePanel showName={broadcast.showName} /> : <TimelinePanel />}
-        </div>
-
-        {!playlistMaximized && <MixerPanel />}
+        {/* playlist, timeline, mixer, pads e o painel do Modo Show: todos montados, a troca do
+            Modo Show só muda o que está à vista (ShowWorkspace, acima) */}
+        <ShowWorkspace showName={broadcast.showName} openAiSeparator={openAiSeparator} />
         <ContextMenu />
         {/* Avisos do canto (Separar stems, Recriar metrônomo...) numa pilha: antes cada um era
             desenhado no mesmo lugar e um escondia o outro (a separação parecia não fazer nada). */}
         <div className="fixed bottom-4 right-4 z-[120] flex flex-col-reverse gap-2 pointer-events-none">
           <StemSplitStatus />
           <ClickStatus />
+          <VolumeControlStatus />
         </div>
         {/* janela de sons do click: fora da pilha do canto, que ignora o mouse */}
         <ClickSoundChooser />
         <BounceDialog />
+        <ShowPdfHost />
         <ShowManagerDialog open={showManagerOpen} onClose={() => setShowManagerOpen(false)} broadcast={broadcast} />
         {/* fica aqui (e não na barra de menu) para abrir também no Modo Show */}
         <AudioDeviceDialog open={audioDeviceDialogOpen} onClose={() => useStore.getState().setAudioDeviceDialogOpen(false)} />
+        <ProjectDialogsHost />
         <KeyCommandsDialog />
         {localOpen && <LocalNetworkDialog local={local} referenceSync={referenceSync} onClose={() => setLocalOpen(false)} />}
         {prompterOpen && (

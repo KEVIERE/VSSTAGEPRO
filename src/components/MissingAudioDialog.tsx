@@ -126,7 +126,7 @@ export default function MissingAudioDialog() {
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-[fadeIn_150ms_ease-out]">
-      <div className="flex flex-col w-full max-w-xl max-h-[85vh] rounded-xl border border-logic-border-light bg-logic-bg-panel shadow-2xl overflow-hidden">
+      <div role="dialog" aria-modal="true" aria-label="Áudios não encontrados no projeto" className="flex flex-col w-full max-w-xl max-h-[85vh] rounded-xl border border-logic-border-light bg-logic-bg-panel shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center gap-3 px-5 py-4 border-b border-logic-border-dark bg-logic-bg-deep shrink-0">
           <div className="flex items-center justify-center w-8 h-8 rounded-lg bg-logic-lcd-amber/15 text-logic-lcd-amber">

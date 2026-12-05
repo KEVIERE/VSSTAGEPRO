@@ -13,7 +13,7 @@ import { audioEngine } from '@/lib/audioEngine';
 import { audioMemoryBudget } from '@/lib/audioLibrary';
 import { afterPaint } from '@/lib/afterPaint';
 import { decodeBlob } from '@/lib/audioDecoder';
-import { padLatencyHint } from '@/lib/engineLatency';
+import { padHintNow, padLatencyHint, shortensCard } from '@/lib/engineLatency';
 import { faderToGain } from '@/lib/faderScale';
 import { bpmAt } from '@/lib/grid';
 import { paramsAt } from '@/lib/medley';
@@ -210,32 +210,74 @@ function route(o: PadOut) {
  * 110+): abrir na padrão e trocar depois com setSinkId reabria a saída logo no começo. Se o
  * construtor não aceitar, abre na padrão e `sink` volta null (openPadOutput troca com setSinkId).
  */
-function newPadContext(sink: string): { ctx: AudioContext; sink: string | null } {
+function newPadContext(sink: string, hint: AudioContextLatencyCategory): { ctx: AudioContext; sink: string | null } {
   if (sink) {
     try {
-      // bloco curto: pad tocado na hora (ver padLatencyHint)
-      const ctx = new AudioContext({ latencyHint: padLatencyHint(), sinkId: sink } as AudioContextOptions);
+      // bloco do momento: o curto com a música parada, o do motor com ela tocando (ver padHintNow)
+      const ctx = new AudioContext({ latencyHint: hint, sinkId: sink } as AudioContextOptions);
       return { ctx, sink: (ctx as unknown as { sinkId?: unknown }).sinkId === sink ? sink : null };
     } catch { /* placa recusada no construtor: abre na padrão e tenta com setSinkId */ }
   }
-  const ctx = new AudioContext({ latencyHint: padLatencyHint() });
+  const ctx = new AudioContext({ latencyHint: hint });
   return { ctx, sink: sink ? null : '' };
 }
 
-/** Saída dos pads: abre junto com o painel, para o primeiro toque já sair sem espera. */
+/** Resposta da sala do reverb e curva da proteção de pico, calculadas uma vez (não no toque). */
+let reverbIr: { rate: number; l: Float32Array; r: Float32Array } | null = null;
+function reverbImpulse(rate: number): { l: Float32Array; r: Float32Array } {
+  if (!reverbIr || reverbIr.rate !== rate) {
+    const [l, r] = makeReverbImpulse(rate);
+    reverbIr = { rate, l, r };
+  }
+  return reverbIr;
+}
+let clipCurveCache: ReturnType<typeof padClipCurve> | null = null;
+function clipCurve(): ReturnType<typeof padClipCurve> {
+  if (!clipCurveCache) clipCurveCache = padClipCurve();
+  return clipCurveCache;
+}
+
+/**
+ * Rodar esta saída agora encurtaria o bloco da placa no meio da música: ela está parada, é de
+ * bloco menor que o do motor e a música toca. Nesse caso ela é trocada por uma no bloco do motor.
+ */
+function shrinksCardNow(o: PadOut): boolean {
+  return o.ctx.state !== 'running' && useStore.getState().transport.isPlaying && shortensCard(o.hint);
+}
+
+/** Fecha a saída dos pads (o próximo pedido abre outra). */
+function dropOutput(o: PadOut): void {
+  if (o.keepAlive) {
+    try { o.keepAlive.stop(); } catch { /* já parou */ }
+    o.keepAlive.disconnect();
+    o.keepAlive = null;
+  }
+  if (out === o) out = null;
+  void o.ctx.close().catch(() => { /* já fechou */ });
+}
+
+/**
+ * Saída dos pads: abre junto com o painel e o Modo Show, para o primeiro toque já sair sem espera.
+ * Também com música tocando: aí ela abre no bloco do motor, que não muda a placa (padHintNow).
+ */
 export function openPadOutput(): PadOut {
-  // bloco velho (o motor trocou de modo) e nada tocando: abre de novo com o bloco certo
+  // bloco que não é o curto e a música parada há um tempo: abre de novo com o curto
   retireStaleOutput();
+  // parada e de bloco curto com a música tocando: rodar ela mudaria a placa. Fechar uma saída
+  // parada não mexe na placa; a nova abre no bloco do motor
+  if (out && out.ctx.state !== 'closed' && shrinksCardNow(out)) dropOutput(out);
   if (!out || out.ctx.state === 'closed') {
-    const hint = padLatencyHint();
-    const made = newPadContext(audioEngine.getOutputSinkId());
+    const playing = useStore.getState().transport.isPlaying;
+    if (playing) playingSeenAt = performance.now();
+    const hint = padHintNow(playing);
+    const made = newPadContext(audioEngine.getOutputSinkId(), hint);
     const ctx = made.ctx;
     const bus = ctx.createGain();
     bus.gain.value = busGain();
     // reverb: sala com cauda de ~2 s
     const reverbSend = ctx.createGain();
     const convolver = ctx.createConvolver();
-    const [l, r] = makeReverbImpulse(ctx.sampleRate);
+    const { l, r } = reverbImpulse(ctx.sampleRate);
     const ir = ctx.createBuffer(2, l.length, ctx.sampleRate);
     ir.getChannelData(0).set(l);
     ir.getChannelData(1).set(r);
@@ -279,7 +321,7 @@ export function openPadOutput(): PadOut {
     const clipIn = ctx.createGain();
     clipIn.gain.value = 1 / PAD_CLIP_RANGE;
     const clip = ctx.createWaveShaper();
-    clip.curve = padClipCurve();
+    clip.curve = clipCurve();
     clip.oversample = 'none';
     const post = ctx.createGain();
     bus.connect(low).connect(high).connect(clipIn).connect(clip).connect(post);
@@ -302,13 +344,9 @@ export function openPadOutput(): PadOut {
       .finally(() => { o.routeKey = ''; route(o); reportLatency(o.ctx); });
   }
   route(o);
-  // Saída parada (ou recém-criada) com música tocando: não roda no meio da música (ver
-  // resumeWhenStopped). Só o toque num pad cria e roda a saída na hora (triggerPad).
-  if (o.ctx.state !== 'running' && useStore.getState().transport.isPlaying) {
-    resumeWhenStopped(o);
-    return o;
-  }
-  // o atraso da saída (placa e sistema) só aparece depois que o som começa a correr
+  // Roda já, também com música tocando: daqui ela nunca tem bloco menor que o do motor com a
+  // música no ar (shrinksCardNow acima). O atraso da saída (placa e sistema) só aparece depois que
+  // o som começa a correr
   void o.ctx.resume().then(() => {
     reportLatency(o.ctx);
     setTimeout(() => reportLatency(o.ctx), 500);
@@ -322,28 +360,28 @@ function reportLatency(ctx: AudioContext) {
   if (ms !== getPadsState().latencyMs) setPadsState({ latencyMs: ms });
 }
 
+/** Última vez que a música foi vista tocando (a troca para o bloco curto espera ela parar de vez). */
+let playingSeenAt = -Infinity;
+/** Música parada há esse tempo: a próxima do repertório, dada logo em seguida, não pega a troca. */
+const SWAP_AFTER_STOP_MS = 2000;
+
 /**
- * O motor trocou de modo (estável/rápido) depois que a saída dos pads abriu: ela ficou com o bloco
- * antigo. Bloco menor que o do motor encurta a folga das músicas (estalo); por isso fecha e abre
- * de novo, mas só com a música parada e nenhum pad tocando. Devolve se fechou.
+ * A saída dos pads não está no bloco curto: abriu com música tocando (no bloco do motor, ver
+ * padHintNow) ou o motor trocou de modo depois. Com a música parada há 2 s e nenhum pad tocando,
+ * fecha para abrir de novo no bloco curto. Devolve se fechou.
  */
 function retireStaleOutput(): boolean {
   const o = out;
   if (!o || o.ctx.state === 'closed' || o.hint === padLatencyHint()) return false;
-  if (voices.size > 0 || useStore.getState().transport.isPlaying) return false;
+  if (useStore.getState().transport.isPlaying) { playingSeenAt = performance.now(); return false; }
+  if (voices.size > 0 || performance.now() - playingSeenAt < SWAP_AFTER_STOP_MS) return false;
   // sem voz, mas a cauda do reverb/delay ainda soa: fechar agora cortaria (mesmo teste de suspendWhenQuiet)
   if (o.ctx.state === 'running') {
     const data = new Float32Array(o.meter.fftSize);
     o.meter.getFloatTimeDomainData(data);
     if (peakOf(data) >= 1e-5) return false;
   }
-  if (o.keepAlive) {
-    try { o.keepAlive.stop(); } catch { /* já parou */ }
-    o.keepAlive.disconnect();
-    o.keepAlive = null;
-  }
-  out = null;
-  void o.ctx.close().catch(() => { /* já fechou */ });
+  dropOutput(o);
   return true;
 }
 
@@ -378,65 +416,19 @@ function stopQuietTimer(): void {
   quietTimer = null;
 }
 
-/** Saída parada esperando a música parar para rodar de novo (ver resumeWhenStopped). */
-let unsubResume: (() => void) | null = null;
-let resumeTimer: ReturnType<typeof setTimeout> | null = null;
-/** Música parada há esse tempo: a próxima do repertório, dada logo em seguida, não pega a troca. */
-const RESUME_AFTER_STOP_MS = 2000;
-
-function cancelResumeWhenStopped(): void {
-  unsubResume?.();
-  unsubResume = null;
-  if (resumeTimer !== null) clearTimeout(resumeTimer);
-  resumeTimer = null;
-}
-
-/**
- * A saída parou fora do Modo Show (suspendWhenQuiet) e o Modo Show voltou com a música tocando.
- * Voltar a rodar agora mudaria o bloco da placa no meio da música, que é o que a parada evita.
- * Espera a música parar (e ficar parada 2 s) e só então roda de novo, ainda antes do primeiro
- * toque. Um toque num pad antes disso roda na hora (triggerPad): é o operador pedindo o som.
- */
-function resumeWhenStopped(o: PadOut | null): void {
-  if (unsubResume) return;
-  const check = () => {
-    resumeTimer = null;
-    if (useStore.getState().transport.isPlaying) return;
-    cancelResumeWhenStopped();
-    // a saída nem existia (Modo Show aberto com música tocando): abre agora, com a música parada
-    if (!o) { if (showReady) armPads(); return; }
-    if (showReady && out === o && o.ctx.state === 'suspended') {
-      void o.ctx.resume().then(() => reportLatency(o.ctx)).catch(() => { /* o toque num pad tenta de novo */ });
-    }
-  };
-  unsubResume = useStore.subscribe((s) => {
-    if (s.transport.isPlaying) {
-      // voltou a tocar antes dos 2 s: espera a próxima parada
-      if (resumeTimer !== null) { clearTimeout(resumeTimer); resumeTimer = null; }
-      return;
-    }
-    if (resumeTimer === null) resumeTimer = setTimeout(check, RESUME_AFTER_STOP_MS);
-  });
-}
-
 /**
  * Deixa a saída aberta, rodando e acordada com um sinal inaudível (-120 dB). Só com algum pad com
  * som: sem pad nenhum não há o que tocar, e a saída de bloco mínimo aberta à toa encurta o bloco
  * da placa para as músicas também. O primeiro som (importado, do computador ou do projeto) já liga.
+ * Com música tocando, a saída abre (ou volta) no bloco do motor, que não muda a placa: o primeiro
+ * toque já sai sem esperar a saída abrir (padHintNow). Antes ela esperava a música parar.
  */
 function armPads(): void {
   if (!showReady || getPadsState().infos.size === 0) return;
   stopQuietTimer();
   retireStaleOutput();
-  // sem saída aberta e com música tocando: criar um AudioContext agora mexe na placa no meio da
-  // música (engasgo). Espera a música parar; um toque num pad antes disso cria na hora
-  if (!hasPadOutput() && useStore.getState().transport.isPlaying) { resumeWhenStopped(null); return; }
   const o = padOut();
-  // voltou ao Modo Show depois de a saída parar: roda de novo antes do primeiro toque. Com música
-  // tocando, espera ela parar (ver resumeWhenStopped); o sinal inaudível já fica ligado e passa a
-  // correr quando a saída voltar
-  if (o.ctx.state !== 'running' && useStore.getState().transport.isPlaying) resumeWhenStopped(o);
-  else if (o.ctx.state !== 'running') void o.ctx.resume();
+  if (o.ctx.state !== 'running') void o.ctx.resume();
   if (o.keepAlive) return;
   const k = o.ctx.createConstantSource();
   k.offset.value = 1e-6;
@@ -480,7 +472,6 @@ function suspendWhenQuiet(): void {
 export function keepPadsReady(on: boolean): void {
   showReady = on;
   if (!on) {
-    cancelResumeWhenStopped();
     if (out?.keepAlive) {
       try { out.keepAlive.stop(); } catch { /* já parou */ }
       out.keepAlive.disconnect();
@@ -573,21 +564,14 @@ function applyRoll(slot: number, v: Voice, startAt?: number): void {
 }
 
 function padOut(): PadOut {
-  return out && out.ctx.state !== 'closed' && out.sink === audioEngine.getOutputSinkId() ? out : openPadOutput();
-}
-
-/** Já existe um AudioContext dos pads (aberto, rodando ou parado). */
-function hasPadOutput(): boolean {
-  return !!out && out.ctx.state !== 'closed';
+  return out && out.ctx.state !== 'closed' && out.sink === audioEngine.getOutputSinkId() && !shrinksCardNow(out) ? out : openPadOutput();
 }
 
 /**
- * O painel de pads apareceu: deixa a saída pronta para o primeiro toque, mas sem criar um
- * AudioContext novo com música tocando (mexe na placa no meio da música). Nesse caso espera a
- * música parar (resumeWhenStopped); um toque num pad antes disso cria na hora.
+ * O painel de pads apareceu: deixa a saída pronta para o primeiro toque. Com música tocando, ela
+ * abre no bloco do motor, que não mexe na placa (padHintNow), e passa ao bloco curto na parada.
  */
 export function warmPadOutput(): void {
-  if (!hasPadOutput() && useStore.getState().transport.isPlaying) { resumeWhenStopped(null); return; }
   openPadOutput();
 }
 

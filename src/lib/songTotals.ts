@@ -5,6 +5,7 @@
 // música por vez, só as que a janela aberta pede, e grava como o vigia do IGUALAR grava: a medida
 // serve aos dois. Falha fica guardada pela assinatura do áudio da banda e só tenta de novo quando
 // ele mudar. Play no meio ou janela fechada: não é falha, para e mede de novo quando pedir.
+// Medida que passou do tempo máximo da vez do portão é falha (não mede de novo sem fim).
 import { useStore } from '@/store';
 import { measureSongLoudness } from '@/lib/bounceEngine';
 import { RENDER_VERSION, isFixedLevelTrack, loudnessSignature, loudnessStructure, usableLoudness } from '@/lib/songLevel';
@@ -70,7 +71,8 @@ async function run(): Promise<void> {
     for (;;) {
       const next = wanted.find((id) => songTotal(useStore.getState(), id) === undefined);
       if (!next) break;
-      const turn = await acquireBackgroundTurn();
+      // pedido pela janela aberta do Controle de volume: passa na frente do trabalho invisível
+      const turn = await acquireBackgroundTurn({ priority: 'foreground' });
       try {
         // o estado é lido depois da espera: a música pode ter mudado
         const st = useStore.getState();
@@ -84,7 +86,10 @@ async function run(): Promise<void> {
             now.setSongLoudness(next, { ...m, sig, struct: loudnessStructure(next, st.clips, st.tracks), render: RENDER_VERSION });
           }
         } catch (err) {
-          if (!(turn.stale() || isAbort(err))) {
+          // Play no meio ou janela fechada: não é falha. Passou do tempo máximo da vez (o portão
+          // soltou): cada nova tentativa pararia no mesmo ponto, então vira falha (antes media de
+          // novo sem fim com a janela aberta). Quem diz é o portão, não um relógio daqui
+          if (!(turn.stale() || (isAbort(err) && !turn.expired()))) {
             console.warn('[controle de volume] não consegui medir o total da música', song.name, err);
             failed.set(next, sig);
           }

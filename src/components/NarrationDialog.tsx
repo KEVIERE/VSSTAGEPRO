@@ -22,6 +22,7 @@ import { formatRegionTime } from '@/lib/regions';
 import { friendlyError } from '@/lib/friendlyError';
 import { seekToPosition } from '@/lib/transportControl';
 import { useFitOnScreen } from '@/lib/useFitOnScreen';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 interface NarrationDialogProps {
   song: Song;
@@ -237,6 +238,9 @@ export default function NarrationDialog({ song, narration, onClose, onCount }: N
   };
   const closeRef = useRef(close);
   closeRef.current = close;
+  // Modo Show aberto com a janela aberta (aberta da timeline): fecha como o X. Escondida, ela
+  // seguia tomando o Esc do Modo Show e consultando a voz a cada 2 s, e voltava aberta depois.
+  useCloseWhenHidden(() => closeRef.current());
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

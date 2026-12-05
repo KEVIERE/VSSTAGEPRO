@@ -4,6 +4,7 @@
 // de capa preta fosca com a linha colorida, com o medidor de LEDs fino ao lado. Só aparecem com a
 // Grafite vestida; a Analógica continua com as peças de sempre.
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { usePanelScope, whileVisible } from '@/lib/panelScope';
 import { bindMeter, holdDeadline, holdStep, levelDb, type MeterHold } from '@/components/EstudioPieces';
 
 export type GfCapTone = 'band' | 'cue' | 'master' | 'tc';
@@ -147,12 +148,16 @@ export function GfFaderMeter({ id, height, off, clipping, onClick }: {
   const ref = useRef<HTMLDivElement>(null);
   const hold = useRef<MeterHold>({ v: 0, at: 0 });
   const isOff = !!off;
+  // escondido (timeline no Modo Show, mixer embaixo dos pads): sai do meterBus e volta lendo o nível de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const segs = el.querySelectorAll<HTMLElement>(':scope > i:not(.gf-fmeter-clip)');
-    return bindMeter(id, gfFaderMeterPaint(segs, isOff, hold.current));
-  }, [id, isOff]);
+    return whileVisible(scope, () => {
+      return bindMeter(id, gfFaderMeterPaint(segs, isOff, hold.current));
+    });
+  }, [id, isOff, scope]);
   return (
     <div ref={ref} className="gf-fmeter" style={{ height }} onClick={onClick} title={clipping ? 'Clique para apagar o indicador de clip' : undefined}>
       <i className={`gf-fmeter-clip ${clipping ? 'is-on' : ''}`} />

@@ -297,7 +297,7 @@ test('Modo Show: a parte do medley vem de um seletor que só muda quando a parte
   assert.doesNotMatch(src, /currentAndNextSlice\(current, isPlaying && audioEngine\.isRunning\(\)/);
   const start = src.indexOf('const selShowSlices = ');
   const body = src.slice(start, src.indexOf('};\n', start) + 2);
-  const sel = new Function('currentAndNextSlice', `${stripTypeScriptTypes(body.replace(/\(s: StoreState\)/, '(s)'))}\nreturn selShowSlices;`)(medley.currentAndNextSlice);
+  const sel = new Function('currentAndNextSlice', 'showPointOf', `${stripTypeScriptTypes(body.replace(/\(s: StoreState\)/, '(s)'))}\nreturn selShowSlices;`)(medley.currentAndNextSlice, medley.showPointOf);
   const song = {
     id: 'm', duration: 300,
     medley: [{ id: 'p1', name: 'Um', start: 0 }, { id: 'p2', name: 'Dois', start: 100 }, { id: 'p3', name: 'Três', start: 200, enabled: false }],
@@ -306,7 +306,9 @@ test('Modo Show: a parte do medley vem de um seletor que só muda quando a parte
   assert.equal(sel(state({ currentTime: 10 })), 'p1|p2');
   assert.equal(sel(state({ currentTime: 99.9 })), 'p1|p2', 'dentro da mesma parte: mesmo texto, nada redesenha');
   assert.equal(sel(state({ currentTime: 150 })), 'p2|', 'a parte pulada não é a próxima');
-  assert.equal(sel(state({ currentTime: 150, isPlaying: false })), 'p1|p2', 'pausado: como antes, vale o começo');
+  // pausado: vale o cursor (o tom do cartão também vem dele); antes o nome vinha do começo
+  assert.equal(sel(state({ currentTime: 150, isPlaying: false, isPaused: true })), 'p2|', 'pausado na parte 2: a parte 2');
+  assert.equal(sel(state({ currentTime: 150, isPlaying: false, isPaused: false })), 'p1|p2', 'sem cursor: onde o Play entra');
   assert.equal(sel(state({ isPlaying: false, isStopped: true })), '|', 'parado: sem música no ar');
   assert.equal(sel({ songs: [{ id: 'x', duration: 10 }], transport: { currentSongId: 'x', currentTime: 3, isPlaying: true, isStopped: false } }), '|', 'música comum');
 });

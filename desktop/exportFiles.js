@@ -12,11 +12,22 @@ function remember(dir) {
   return id;
 }
 
+/**
+ * O caminho fica dentro da pasta? Pelo path.relative: vale também para a raiz de um disco ou pen
+ * drive (E:\) e para pasta de rede (\\SERVIDOR\Publico), que já terminam na barra.
+ */
+function isInside(root, target, p = path) {
+  const rel = p.relative(root, target);
+  if (rel === '') return true;
+  // ("..algo" é um nome de arquivo; ".." ou "../" é subir de pasta)
+  return rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
+}
+
 function resolveInside(id, rel) {
   const root = roots.get(String(id));
   if (!root) throw new Error('pasta_desconhecida');
   const target = path.resolve(root, String(rel || ''));
-  if (target !== root && !target.startsWith(root + path.sep)) throw new Error('caminho_invalido');
+  if (!isInside(root, target)) throw new Error('caminho_invalido');
   return target;
 }
 
@@ -38,12 +49,19 @@ async function pickFolder(win, title) {
   return { id: remember(dir), path: dir };
 }
 
-async function pickFile(win, suggestedName) {
+// Tipos de arquivo do "Salvar como": o WAV do áudio exportado (o de sempre) e o PDF do show.
+const FILE_KINDS = {
+  wav: { title: 'Salvar áudio', fallback: 'audio.wav', filter: { name: 'Áudio WAV', extensions: ['wav'] } },
+  pdf: { title: 'Salvar PDF do show', fallback: 'Show.pdf', filter: { name: 'Documento PDF', extensions: ['pdf'] } },
+};
+
+async function pickFile(win, suggestedName, kind) {
+  const k = FILE_KINDS[kind] || FILE_KINDS.wav;
   const r = await dialog.showSaveDialog(win, {
-    title: 'Salvar áudio',
+    title: k.title,
     buttonLabel: 'Salvar',
-    defaultPath: String(suggestedName || 'audio.wav'),
-    filters: [{ name: 'Áudio WAV', extensions: ['wav'] }],
+    defaultPath: String(suggestedName || k.fallback),
+    filters: [k.filter],
   });
   if (r.canceled || !r.filePath) return null;
   const full = path.resolve(r.filePath);
@@ -131,4 +149,4 @@ async function reveal(id, rel) {
   await shell.openPath(st ? target : resolveInside(id, ''));
 }
 
-module.exports = { pickFolder, pickFile, writeFile, freeSpace, reveal, streamOpen, streamAppend, streamClose, streamAbort };
+module.exports = { pickFolder, pickFile, writeFile, freeSpace, reveal, streamOpen, streamAppend, streamClose, streamAbort, isInside };

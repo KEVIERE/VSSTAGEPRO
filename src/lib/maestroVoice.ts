@@ -29,6 +29,7 @@ import { friendlyError } from '@/lib/friendlyError';
 import { FALLBACK_MARK, beatTimesFrom, clipPlacement, countWords, crossesTempoChange, currentSignature, fitTempo, isCountPackWord, narrationSignature, pitchCents, sortedNarrations, wpmForSpan } from '@/lib/narrations';
 import type { AudioClip, MaestroNarration, Song, VoicePitch } from '@/types';
 import type { MaestroVoiceStatus } from '@/lib/localNetwork';
+import { fadeOutAndStop, previewCloseDelayMs, previewFadeSeconds } from '@/lib/previewFade';
 import { DEFAULT_READY_VOICE, READY_INTENSITIES, findReadyCue, offeredReadyVoices, readyCueSource, setVoicePacks, voiceHasCue, voicePackRevision, voiceSampleTexts, wordsMissingInVoice, readyVoice, voiceFromOldChoice, type ReadyCue, type ReadyVoiceChoice } from '@/lib/maestroCues';
 
 /** Voz pronta padrão (a da contagem): o Maestro, id pronta:felipe. */
@@ -920,6 +921,10 @@ let previewHint: AudioContextLatencyCategory | null = null;
 /** Placa em que a prévia abriu ('' = saída padrão do Mac). */
 let previewSink: string | null = null;
 let previewSource: AudioBufferSourceNode | null = null;
+/** Ganho do que toca agora na prévia: parar desce ele em rampa (sem estalo), não corta seco. */
+let previewGain: GainNode | null = null;
+/** Quando a rampa da última parada acaba (performance.now): fechar o contexto espera por ela. */
+let previewFadeUntil = 0;
 /** Último áudio gerado de cada marcação (para ouvir sem decodificar de novo). */
 const lastBuffers = new Map<string, AudioBuffer>();
 const LAST_BUFFERS_MAX = 24;
@@ -934,12 +939,68 @@ function keepLastBuffer(clipId: string, buffer: AudioBuffer): void {
 let previewOwner = 0;
 const previewWatchers = new Set<() => void>();
 
+/** A música do show está no ar (ou largando): a prévia que sai agora usa a rampa mínima. */
+function showOnAir(): boolean {
+  try {
+    return useStore.getState().transport.isPlaying || audioEngine.isRunning();
+  } catch {
+    return false;
+  }
+}
+
+/** Desliga o vigia do show. Ele só existe enquanto algo toca na pré-escuta. */
+let offShowWatch: (() => void) | null = null;
+
+/**
+ * Com uma fala tocando na pré-escuta, o show entrou no ar (transport.isPlaying virou true por
+ * qualquer caminho: Play, pad, controle remoto): a fala para na hora, com a rampa mínima, e não
+ * toca por cima do show. Parado o som, o vigia sai junto (nada fica ouvindo a store à toa).
+ */
+function watchShowStart(): void {
+  if (offShowWatch) return;
+  try {
+    offShowWatch = useStore.subscribe((s, prev) => {
+      if (s.transport.isPlaying && !prev.transport.isPlaying) stopPreview();
+    });
+  } catch {
+    offShowWatch = null;
+  }
+}
+
+function unwatchShowStart(): void {
+  const off = offShowWatch;
+  offShowWatch = null;
+  off?.();
+}
+
+/**
+ * Para o que toca na prévia sem estalo: o ganho desce em rampa curta (15 ms) e a fonte para no fim
+ * dela. Com o show no ar a rampa é a mínima (3 ms): a fala zera antes do primeiro som do show.
+ * Nada espera a rampa: quem chamou segue na hora.
+ */
 function haltPreview(): void {
   if (previewSource) {
     const src = previewSource;
+    const gain = previewGain;
     previewSource = null;
-    try { src.stop(); } catch { /* já parou */ }
+    previewGain = null;
+    unwatchShowStart();
+    const seconds = previewFadeSeconds(showOnAir());
+    fadeOutAndStop(src.context.currentTime, gain?.gain ?? null, src, seconds);
+    previewFadeUntil = Math.max(previewFadeUntil, performance.now() + seconds * 1000);
   }
+}
+
+/**
+ * Fecha um contexto da prévia que saiu de uso, depois da rampa de quem ainda está descendo nele
+ * e do que ainda está a caminho da caixa (a latência de saída do próprio contexto): fechar antes
+ * seria o mesmo estalo do corte seco. Rodando, sempre espera (com a rampa já acabada no relógio,
+ * o som dela ainda pode estar saindo); suspenso ou fechado, nada sai na caixa e fecha na hora.
+ */
+function retireContext(ctx: AudioContext): void {
+  const close = () => { void ctx.close().catch(() => { /* já fechou */ }); };
+  if (ctx.state !== 'running') { close(); return; }
+  setTimeout(close, previewCloseDelayMs(previewFadeUntil - performance.now(), ctx.baseLatency, ctx.outputLatency));
 }
 
 /** Para o que toca e invalida quem ainda estava carregando para tocar. */
@@ -993,7 +1054,7 @@ export function warmPreview(): void {
     const hint = engineLatencyHint();
     const sink = audioEngine.getOutputSinkId();
     if (previewCtx && previewCtx.state !== 'closed' && previewHint === hint && previewSink === sink) return;
-    if (previewCtx) void previewCtx.close().catch(() => { /* já fechou */ });
+    if (previewCtx) retireContext(previewCtx);
     previewCtx = newPreviewContext(hint, sink);
     previewHint = hint;
     previewSink = sink;
@@ -1016,12 +1077,12 @@ export function playPreview(buffer: AudioBuffer, onEnd?: () => void, owner?: num
     const hint = engineLatencyHint();
     const sink = audioEngine.getOutputSinkId();
     if (previewCtx && previewHint !== hint) {
-      void previewCtx.close().catch(() => { /* já fechou */ });
+      retireContext(previewCtx);
       previewCtx = null;
     }
     // a placa da música mudou (ou o contexto fechou): a prévia vai junto para a placa nova
     if (previewCtx && (previewCtx.state === 'closed' || previewSink !== sink)) {
-      void previewCtx.close().catch(() => { /* já fechou */ });
+      retireContext(previewCtx);
       previewCtx = null;
     }
     if (!previewCtx) {
@@ -1032,24 +1093,34 @@ export function playPreview(buffer: AudioBuffer, onEnd?: () => void, owner?: num
     const ctx = previewCtx;
     const src = ctx.createBufferSource();
     src.buffer = buffer;
-    src.connect(ctx.destination);
+    // o som passa por um ganho próprio: parar desce ele em rampa (haltPreview), sem estalo
+    const gain = ctx.createGain();
+    src.connect(gain);
+    gain.connect(ctx.destination);
     let finished = false;
     const end = () => {
       if (finished) return;
       finished = true;
-      if (previewSource === src) previewSource = null;
+      if (previewSource === src) { previewSource = null; previewGain = null; unwatchShowStart(); }
+      try { gain.disconnect(); } catch { /* já solto */ }
       onEnd?.();
     };
     src.onended = end;
     previewSource = src;
+    previewGain = gain;
+    watchShowStart();
     // Contexto suspenso (aberto fora de um clique, ou o Mac suspendeu o áudio): só começa depois de
     // voltar a rodar. Começando antes, o tempo de início já tinha passado e a fala saía cortada ou muda.
     // o contexto não voltou a rodar em alguns segundos: encerra, para o ▶ não ficar preso tocando
+    // (parada antes, pelo ■ ou pelo show entrando, a fonte nem começou e o onended nunca vem:
+    // o end daqui é quem avisa o fim)
     const giveUp = ctx.state === 'running' ? 0
-      : window.setTimeout(() => { if (previewSource === src) { stopPreview(); end(); } }, 4000);
+      : window.setTimeout(() => { if (previewSource === src) stopPreview(); end(); }, 4000);
     const begin = () => {
       window.clearTimeout(giveUp);
-      if (previewSource !== src) return; // parado enquanto o contexto voltava
+      // parado enquanto o contexto voltava: a fonte não começou e o onended não vem, então o fim
+      // sai daqui (senão quem mostra o ■ fica preso nele)
+      if (previewSource !== src) { end(); return; }
       try { src.start(); } catch { end(); }
     };
     if (ctx.state === 'running') begin();

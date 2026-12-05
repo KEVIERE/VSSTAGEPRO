@@ -93,7 +93,14 @@ export default function PrompterDialog({ broadcast, lyricSongs, referenceSync, o
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 p-4" onMouseDown={onClose}>
+      {/* aria-modal: os atalhos do programa não rodam por trás (o Esc só fecha, não para a música).
+          Passa só o Espaço (tocar/pausar): com os acessos na tela dá para conferir se a letra
+          acompanha o play na TV sem fechar a janela. */}
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Teleprompter"
+        data-shortcuts-pass="transport.playPause"
         className="w-full max-w-xl max-h-[85vh] overflow-hidden bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-lg flex flex-col animate-[fadeIn_160ms_ease-out]"
         onMouseDown={(e) => e.stopPropagation()}
       >

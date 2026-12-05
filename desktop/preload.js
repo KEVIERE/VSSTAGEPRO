@@ -75,6 +75,8 @@ contextBridge.exposeInMainWorld('vsDesktop', {
   exportStreamAppend: call('exportStreamAppend'),
   exportStreamClose: call('exportStreamClose'),
   exportStreamAbort: call('exportStreamAbort'),
+  // PDF do show: HTML montado pela tela -> { data (bytes do PDF), pages (folhas do PDF), scale, cols, head, plan }
+  showPdfRender: call('showPdfRender'),
   projectPickOpen: call('projectPickOpen'),
   projectPickSave: call('projectPickSave'),
   projectInfo: call('projectInfo'),
@@ -132,6 +134,10 @@ contextBridge.exposeInMainWorld('vsDesktop', {
   lyricsReaderStatus: call('lyricsReaderStatus'),
   lyricsReaderPrepare: call('lyricsReaderPrepare'),
   lyricsTranscribe: call('lyricsTranscribe'),
+  // o WAV da letra em partes de 1 a 2 MB (a mensagem única de dezenas de MB segurava a tela)
+  lyricsWavBegin: call('lyricsWavBegin'),
+  lyricsWavPart: call('lyricsWavPart'),
+  lyricsTranscribeFile: call('lyricsTranscribeFile'),
   lyricsTranscribeCancel: call('lyricsTranscribeCancel'),
   structureReaderStatus: call('structureReaderStatus'),
   structureAnalyze: call('structureAnalyze'),

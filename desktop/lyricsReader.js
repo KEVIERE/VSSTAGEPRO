@@ -30,6 +30,13 @@ const download = createModelDownload({
 
 let child = null;
 let canceled = false;
+/**
+ * Leitura em curso, desde o pedido até o fim (inclui a preparação antes de o Python abrir: pasta,
+ * cabeçalho do WAV). O cancel() também vale nesse meio, quando ainda não há `child` para parar.
+ */
+let active = false;
+/** Música tocando (setPlaying): leitura nenhuma começa até ela parar. */
+let playingNow = false;
 /** Andamento da leitura em curso, para a barra da tela: etapa, fração ouvida e início. */
 let current = null;
 
@@ -65,6 +72,21 @@ function wavSeconds(buf) {
     return byteRate > 0 ? dataLen / byteRate : 0;
   } catch {
     return 0;
+  }
+}
+
+/** Duração (s) de um arquivo WAV PCM: lê só o cabeçalho (44 bytes). */
+async function wavFileSeconds(file) {
+  let fh = null;
+  try {
+    fh = await fsp.open(file, 'r');
+    const head = Buffer.alloc(44);
+    const { bytesRead } = await fh.read(head, 0, 44, 0);
+    return bytesRead === 44 ? wavSeconds(head) : 0;
+  } catch {
+    return 0;
+  } finally {
+    await fh?.close().catch(() => {});
   }
 }
 let supportedCache = null;
@@ -144,23 +166,33 @@ async function prepare() {
 
 /**
  * Lê a letra de uma música.
- * @param {ArrayBuffer|Buffer} wav  o áudio em WAV (a faixa Guia da música)
+ * @param {ArrayBuffer|Buffer|string} wav  o áudio em WAV (a faixa Guia da música), ou o caminho de
+ *   um arquivo WAV já no disco (o áudio que a tela mandou em partes, ver lyricsWavFiles.js). O
+ *   arquivo é lido direto, sem cópia, e quem o criou é quem apaga.
  * @param {{separate?: boolean}} [opts]  separate: tirar a voz da banda antes (para mixagem
  *   inteira). A faixa Guia já é a voz, então por padrão não separa (e fica bem mais rápido).
  * @returns {Promise<{segments: object[], seconds: number} | {why: string}>}
  */
 async function transcribe(wav, opts = {}) {
+  if (playingNow) return { why: 'canceled' };
   if (!(await supported())) return { why: 'unsupported' };
   if (!modelReady()) { download.start(); return { why: 'model_missing' }; }
-  if (child) return { why: 'busy' };
-  const eng = engine();
-  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vs-letra-'));
-  const input = path.join(workDir, 'musica.wav');
-  const output = path.join(workDir, 'letra.json');
+  if (active) return { why: 'busy' };
+  active = true;
   canceled = false;
-  current = { stage: 'load', pct: 0, shown: 0, startedAt: Date.now(), loadedAt: 0, reportedAt: 0, audioSec: wavSeconds(wav) };
+  let workDir = null;
   try {
-    await fsp.writeFile(input, Buffer.from(wav));
+    const eng = engine();
+    const fromFile = typeof wav === 'string' ? wav : null;
+    workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vs-letra-'));
+    const input = fromFile ?? path.join(workDir, 'musica.wav');
+    const output = path.join(workDir, 'letra.json');
+    current = { stage: 'load', pct: 0, shown: 0, startedAt: Date.now(), loadedAt: 0, reportedAt: 0, audioSec: fromFile ? 0 : wavSeconds(wav) };
+    if (fromFile) current.audioSec = await wavFileSeconds(fromFile);
+    else await fsp.writeFile(input, Buffer.from(wav));
+    // O Play (ou o cancelamento da tela) pode chegar enquanto a pasta e o arquivo ficam prontos,
+    // quando ainda não há Python para parar: a leitura, de minutos e pesada, não começa no show.
+    if (canceled || playingNow) { console.log('[leitor de letra] não começou: o play começou'); return { why: 'canceled' }; }
     const reply = await new Promise((resolve) => {
       let out = '';
       const args = ['-I', script(), '--in', input, '--model', modelDir(), '--out', output];
@@ -215,22 +247,26 @@ async function transcribe(wav, opts = {}) {
   } finally {
     child = null;
     current = null;
-    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    active = false;
+    if (workDir) await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-/** Para a leitura em andamento (o play começou ou o programa vai fechar). */
+/** Para a leitura em andamento (o play começou ou o programa vai fechar), também antes de o Python abrir. */
 function cancel() {
-  if (!child) return false;
+  if (!active) return false;
   canceled = true;
-  try { child.kill('SIGKILL'); } catch { /* já saiu */ }
+  if (child) {
+    try { child.kill('SIGKILL'); } catch { /* já saiu */ }
+  }
   return true;
 }
 
-/** Música tocando: o download do modelo também pausa. */
+/** Música tocando: o download do modelo também pausa, e leitura nova não começa. */
 function setPlaying(playing) {
-  download.setPaused(!!playing);
-  if (playing) cancel();
+  playingNow = !!playing;
+  download.setPaused(playingNow);
+  if (playingNow) cancel();
 }
 
 function stop() {
@@ -238,4 +274,4 @@ function stop() {
   download.stop();
 }
 
-module.exports = { status, prepare, transcribe, cancel, setPlaying, stop, MANIFEST, smoothProgress, wavSeconds };
+module.exports = { status, prepare, transcribe, cancel, setPlaying, stop, MANIFEST, smoothProgress, wavSeconds, wavFileSeconds };

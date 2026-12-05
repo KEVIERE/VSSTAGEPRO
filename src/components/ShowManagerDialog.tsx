@@ -110,6 +110,20 @@ export default function ShowManagerDialog({ open, onClose, broadcast }: {
 
   useEffect(() => { if (!open) setConfirmStop(false); }, [open]);
 
+  // Esc: desiste da pergunta de tirar o show do ar, ou fecha a janela. Com a janela aberta (aria-modal)
+  // os atalhos do programa não rodam por trás; antes o Esc daqui parava a música ou saía do Modo Show.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.repeat) return;
+      e.preventDefault();
+      if (confirmStop) setConfirmStop(false);
+      else onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, confirmStop, onClose]);
+
   const handleCreate = async () => {
     setBusy(true); setError(null);
     try {
@@ -232,6 +246,9 @@ export default function ShowManagerDialog({ open, onClose, broadcast }: {
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70" onMouseDown={onClose}>
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Show Online: músicos"
         className="w-full max-w-2xl max-h-[85vh] overflow-hidden bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-lg flex flex-col"
         onMouseDown={(e) => e.stopPropagation()}
       >

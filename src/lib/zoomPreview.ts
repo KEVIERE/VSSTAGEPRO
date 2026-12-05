@@ -101,6 +101,19 @@ export function visibleWindow(scrollLeft: number, clientWidth: number, margin: n
   return quantized(scrollLeft - margin, scrollLeft + clientWidth + margin);
 }
 
+/** Rolagem guardada da timeline à vista, com a música que ela mostrava. */
+export interface ShownScroll { left: number; top: number; songId: string | null }
+
+/**
+ * Rolagem da timeline na volta do Modo Show (ela fica montada e escondida no show). Mesma música:
+ * a rolagem de antes. Trocou de música no show: a horizontal volta ao começo, como quando a
+ * timeline remontava na saída (a posição de antes era de outra música); a vertical (as faixas)
+ * fica onde estava.
+ */
+export function scrollAfterShow(last: ShownScroll, songId: string | null): { left: number; top: number } {
+  return last.songId === songId ? { left: last.left, top: last.top } : { left: 0, top: last.top };
+}
+
 /**
  * Janela (em px do zoom de verdade `base`) que monta tudo o que o zoom ao vivo pode trazer para a
  * tela afastando até `low` px/s com o instante `anchorTime` na tela. Qualquer tela com o instante

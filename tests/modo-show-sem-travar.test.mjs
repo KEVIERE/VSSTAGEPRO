@@ -33,8 +33,9 @@ test('afterPaint usa requestIdleCallback com o limite de tempo quando existe', (
 
 test('a playlist fica na mesma posição da árvore nos dois modos', () => {
   const app = read('App.tsx');
-  assert.match(app, /className=\{playlistMaximized \? 'flex flex-col flex-1 min-w-0 min-h-0' : 'contents'\}/);
-  assert.match(app, /\{\(playlistMaximized \|\| playlistVisible\) && <PlaylistPanel /);
+  // a caixa de cima vira bloco no Modo Show e linha fora dele; a playlist fica montada nos dois
+  assert.match(app, /className=\{playlistMaximized \? 'flex-1 min-h-0 overflow-hidden' : 'flex flex-1 min-h-0 overflow-hidden'\}/);
+  assert.match(app, /<div className=\{playlistMaximized \|\| playlistVisible \? 'contents' : 'hidden'\}>\s*<PanelScopeContext\.Provider value="playlist">\s*<PlaylistPanel maximized=\{playlistMaximized\}/);
   assert.equal(app.match(/<PlaylistPanel /g).length, 1, 'um PlaylistPanel só');
 });
 

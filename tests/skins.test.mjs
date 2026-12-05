@@ -281,7 +281,8 @@ test('skin padrão com cara de equipamento: chassi, placa saltada, trilho de alu
   assert.match(def, /--vs-lime: #b8e85c;/);
   assert.doesNotMatch(def, /vs-purple|189, 132, 255|168 104 232/, 'sem lilás: o destaque é o verde');
   const mixer = read('src', 'components', 'MixerPanel.tsx');
-  assert.match(mixer, /\{skin === 'analogica' && <MasterVuPanel \/>\}/, 'VU só na skin padrão');
+  // VU só na skin padrão, e não no mixer do Modo Show (fit), como antes
+  assert.match(mixer, /\{!fit && skin === 'analogica' && <MasterVuPanel \/>\}/, 'VU só na skin padrão');
   const { vuPosition, levelToVu, vuStep } = await import('../src/components/VuMeter.tsx').catch(() => ({}));
   if (vuPosition) {
     assert.equal(vuPosition(-20), 0);
@@ -319,7 +320,7 @@ test('placa de alumínio com a marca na sobra esquerda (sem o ícone quadrado)',
   assert.match(plate, /import \{ VS_PLAY_D, VS_WAVE_D \} from '@\/components\/VsLogo';/);
   assert.doesNotMatch(plate, /squircle/);
   assert.match(plate, /className="vs-brand vs-brand-name">VS Stage Pro</);
-  assert.match(mixer, /\{skin === 'analogica' && <BrandPlate \/>\}/, 'só na skin padrão');
+  assert.match(mixer, /\{!fit && skin === 'analogica' && <BrandPlate \/>\}/, 'só na skin padrão');
 });
 
 test('VU pela média (RMS), sem a hora; próxima em laranja; fader sem rastro; teclas acesas iguais', () => {

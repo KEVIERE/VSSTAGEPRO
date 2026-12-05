@@ -3,7 +3,8 @@
 // ligam falsos). Regras:
 // - uma unidade por vez; analisar outra (ou cancelar) para a anterior, que não grava mais nada;
 // - uma música por vez, pelo portão de fundo: com Play, música abrindo ou clique recente, para
-//   entre as janelas de 5 s e a música volta para a fila (não é falha);
+//   entre as janelas de 5 s e a música volta para a fila (não é falha). A janela aberta pede a vez
+//   na frente do trabalho invisível (tom, volume das músicas) e só avisa espera real e longa;
 // - antes de medir, a identidade do conteúdo de cada arquivo (5 fatias de 8 KB, sem o portão, uma
 //   por vez): é ela que diz se a medida guardada ainda vale;
 // - "Analisar de novo" (force) mede tudo de novo sem apagar nada: a medida antiga fica na tela e é
@@ -31,10 +32,24 @@ export interface Turn {
   stale(): boolean;
 }
 
+/** Por que a vez ainda não chegou: música tocando ou abrindo, outro trabalho com a vez, clique recente. */
+export type WaitReason = 'show' | 'queue' | 'input' | null;
+
+/**
+ * O aviso da espera na tela: 'play' a música está tocando; 'busy' outro trabalho do programa segura
+ * a vez; 'show' a música vem primeiro (abrindo ou começando a tocar, sem o Play aceso).
+ */
+export type WaitNotice = 'play' | 'busy' | 'show' | null;
+
 export interface QueueDeps {
   getState(): QueueState;
   setTrackLoudness(unitId: string, songId: string, entry: TrackLevelEntry): void;
-  acquireTurn(): Promise<Turn>;
+  /** A vez no portão; a análise da janela aberta pede 'foreground' (passa na frente do trabalho invisível). */
+  acquireTurn(opts?: { priority?: 'foreground' | 'background' }): Promise<Turn>;
+  /** Por que a espera está acontecendo (sem isto, só a música tocando vira aviso). */
+  waitReason?(): WaitReason;
+  /** Espera mínima antes de dizer que outro trabalho está na frente (ms). Só os testes mudam. */
+  busyNoticeMs?: number;
   rate(): number;
   /** Arquivo do clipe; null: sem arquivo. */
   sourceOf(clipId: string): Blob | null;
@@ -67,8 +82,8 @@ export interface AnalysisProgress {
   total: number;
   /** Música sendo medida agora. */
   currentSongId: string | null;
-  /** Esperando a vez: música tocando ('play') ou o programa ocupado ('busy'). */
-  waiting: 'play' | 'busy' | null;
+  /** Esperando a vez: música tocando ('play'), outro trabalho na frente ('busy') ou a música abrindo ('show'). */
+  waiting: WaitNotice;
   /** Segundos que faltam (só depois da primeira música medida). */
   etaSec: number | null;
   /** "Analisar de novo": as medidas antigas ficam na tela até a nova chegar. */
@@ -89,9 +104,29 @@ export function songsInOrder(state: Pick<ProjectState, 'songs' | 'playlist'>): S
 }
 
 const failKey = (unitId: string, songId: string) => `${unitId}\u0000${songId}`;
-/** Espera antes de dizer na tela que a análise está esperando a vez. */
+/** Espera antes de dizer na tela que a música está tocando (a análise pausa). */
 const WAIT_NOTICE_MS = 150;
+/**
+ * Espera antes de dizer que outro trabalho do programa está na frente. Esperar a calma do mouse
+ * (1,5 s depois de um clique) não é estar ocupado: o aviso só sai em espera real e longa, e não
+ * pisca a cada música.
+ */
+export const BUSY_NOTICE_MS = 3000;
 const PLAYING_PACE_MS = 15;
+
+/**
+ * O aviso da espera pela vez (a análise e o Aplicar usam a mesma regra). Música tocando: 'play'
+ * logo. Senão, só depois de `busyMs`: outro trabalho com a vez dá 'busy', a música abrindo dá
+ * 'show'. A calma do mouse, ou espera sem motivo conhecido, nunca vira aviso; o que já foi avisado
+ * fica até a vez chegar (sem piscar entre uma conferência e outra).
+ */
+export function waitNotice(o: { playing: boolean; elapsedMs: number; busyMs: number; reason: WaitReason; shown: WaitNotice }): WaitNotice {
+  if (o.playing) return 'play';
+  if (o.elapsedMs < o.busyMs) return null;
+  if (o.reason === 'queue') return 'busy';
+  if (o.reason === 'show') return 'show';
+  return o.shown === 'busy' || o.shown === 'show' ? o.shown : null;
+}
 
 export function createTrackLevelQueue(deps: QueueDeps) {
   // ------------------------------------------------------------ falhas
@@ -146,17 +181,34 @@ export function createTrackLevelQueue(deps: QueueDeps) {
     }
   }
 
-  /** Espera a vez, avisando na tela se demorar (música tocando ou programa ocupado). */
+  /**
+   * Espera a vez (na frente do trabalho invisível), avisando na tela só o que é espera de verdade
+   * (waitNotice): música tocando ('play', logo), outro trabalho segurando a vez ou a música abrindo
+   * há mais de BUSY_NOTICE_MS. A calma do mouse depois de um clique não vira aviso, e sem
+   * `waitReason` nada além do Play vira aviso.
+   */
   async function waitTurn(base: Omit<AnalysisProgress, 'waiting'>, alive: () => boolean): Promise<Turn> {
     let got = false;
+    const started = deps.clock();
+    const busyMs = deps.busyNoticeMs ?? BUSY_NOTICE_MS;
+    let shown: WaitNotice = null;
     const mark = () => {
       if (got || !alive()) return;
-      setProgress({ ...base, waiting: deps.getState().transport.isPlaying ? 'play' : 'busy' });
+      const next = waitNotice({
+        playing: deps.getState().transport.isPlaying,
+        elapsedMs: deps.clock() - started,
+        busyMs,
+        reason: deps.waitReason ? deps.waitReason() : null,
+        shown,
+      });
+      if (next === shown) return;
+      shown = next;
+      setProgress({ ...base, waiting: next });
     };
     const timer = setTimeout(mark, WAIT_NOTICE_MS);
-    const ticker = setInterval(mark, 1000);
+    const ticker = setInterval(mark, Math.min(1000, Math.max(10, busyMs / 3)));
     try {
-      return await deps.acquireTurn();
+      return await deps.acquireTurn({ priority: 'foreground' });
     } finally {
       got = true;
       clearTimeout(timer);

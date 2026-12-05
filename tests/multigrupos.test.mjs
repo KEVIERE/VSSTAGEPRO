@@ -147,7 +147,9 @@ test('criar: faixa mãe igual às fixas, canal no mixer antes de Outros, e reorg
 
 test('mixer, timeline, Modo Show e Rede Local usam a lista com os grupos do projeto', () => {
   const mixer = read('../src/components/MixerPanel.tsx');
-  assert.match(mixer, /routableTrackIds\(s\.tracks\)\.filter\(\(id\) => s\.tracks\.some\(\(t\) => t\.id === id && !t\.parentId\)\)/);
+  // canais de topo na ordem do projeto, guardados pela lista de faixas (topChannelIds)
+  assert.match(mixer, /useStore\(useShallow\(\(s\) => topChannelIds\(s\.tracks\)\)\)/);
+  assert.match(mixer, /const ids = routableTrackIds\(tracks\)\.filter\(\(id\) => top\.has\(id\)\);/);
   assert.doesNotMatch(mixer, /ROUTABLE_TRACKS/);
   const tl = read('../src/components/TimelinePanel.tsx');
   assert.doesNotMatch(tl, /ROUTABLE_TRACKS/);

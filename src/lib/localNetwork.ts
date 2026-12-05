@@ -292,6 +292,14 @@ declare global {
       lyricsReaderStatus?: () => Promise<LyricsReaderStatus>;
       lyricsReaderPrepare?: () => Promise<LyricsReaderStatus>;
       lyricsTranscribe?: (wav: ArrayBuffer, opts?: { separate?: boolean }) => Promise<{ segments: unknown[]; seconds: number | null } | { why: string }>;
+      /**
+       * O mesmo WAV em partes (ver lyricsWavSend.ts): começa o envio (devolve o código), manda cada
+       * parte (devolve quantos bytes já chegaram) e lê a letra do arquivo juntado no principal.
+       * Programa antigo não tem: a tela usa lyricsTranscribe.
+       */
+      lyricsWavBegin?: () => Promise<string>;
+      lyricsWavPart?: (id: string, part: ArrayBuffer) => Promise<number>;
+      lyricsTranscribeFile?: (id: string, opts?: { separate?: boolean }) => Promise<{ segments: unknown[]; seconds: number | null } | { why: string }>;
       lyricsTranscribeCancel?: () => Promise<boolean>;
       separateStemsLocal?: {
         (filename: string, audioData: ArrayBuffer): Promise<LocalStemsBytes>;

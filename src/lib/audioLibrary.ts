@@ -73,11 +73,61 @@ export function clipAudioToBuffer(audio: ClipAudio): AudioBuffer {
   return buffer;
 }
 
+const TO_FLOAT_SLICE = 1 << 16;
+
+/**
+ * Igual a clipAudioToBuffer (mesma conta, mesmo resultado), mas em pedaços e direto no buffer,
+ * sem a cópia do meio. `step` cede a vez à tela e lança AbortError quando é para parar (ver
+ * workSlicer.ts). Na exportação e nas análises de fundo, converter um clipe inteiro de uma vez
+ * segurava a tela de 0,1 a 1,7 s. Sem import do workSlicer: este arquivo é testado no node.
+ */
+export async function clipAudioToBufferSliced(audio: ClipAudio, step: () => Promise<void>): Promise<AudioBuffer> {
+  const buffer = new AudioBuffer({ length: audio.length, numberOfChannels: audio.channels.length, sampleRate: audio.sampleRate });
+  for (let c = 0; c < audio.channels.length; c++) {
+    const src = audio.channels[c];
+    const dst = buffer.getChannelData(c);
+    const n = Math.min(src.length, dst.length);
+    for (let a = 0; a < n; a += TO_FLOAT_SLICE) {
+      const b = Math.min(n, a + TO_FLOAT_SLICE);
+      for (let i = a; i < b; i++) dst[i] = src[i] / 32767;
+      await step();
+    }
+  }
+  return buffer;
+}
+
 const entries = new Map<string, ClipEntry>();
 const songLoads = new Map<string, Promise<void>>();
 const loading = new Set<string>();
 let retained = new Set<string>();
 const lastUsed = new Map<string, number>();
+
+// ---------- quem desenha o áudio aberto ----------
+const bufferListeners = new Set<() => void>();
+let bufferNotice = false;
+
+/**
+ * Avisa quem desenha a onda (ClipWaveform) que o áudio aberto de algum clipe entrou ou saiu da
+ * memória. Um aviso só por microtask: soltar uma música inteira (dezenas de clipes) avisa uma vez.
+ * Sem o aviso, a timeline escondida pelo Modo Show (que não redesenha) segurava o áudio das
+ * músicas que já tinham sido soltas, e a memória não voltava.
+ */
+function buffersChanged() {
+  if (bufferNotice || bufferListeners.size === 0) return;
+  bufferNotice = true;
+  queueMicrotask(() => {
+    bufferNotice = false;
+    for (const fn of [...bufferListeners]) {
+      try { fn(); } catch (err) { console.warn('[audioLibrary] aviso do áudio aberto', err); }
+    }
+  });
+}
+
+/** Avisa quando o áudio aberto de algum clipe muda (abriu, foi solto ou esquecido). Devolve a função que desliga. */
+export function subscribeClipBuffers(fn: () => void): () => void {
+  bufferListeners.add(fn);
+  return () => { bufferListeners.delete(fn); };
+}
 
 const DECODE_CONCURRENCY = 3;
 
@@ -150,9 +200,14 @@ function isProtected(songId: string) {
 }
 
 function freeUnprotected() {
+  let freed = false;
   for (const e of entries.values()) {
-    if (e.buffer && !isProtected(e.songId)) e.buffer = null;
+    if (e.buffer && !isProtected(e.songId)) {
+      e.buffer = null;
+      freed = true;
+    }
   }
+  if (freed) buffersChanged();
 }
 
 function audioBytes(a: ClipAudio): number {
@@ -174,11 +229,18 @@ function trimToBudget() {
   const victims = Array.from(bySong.keys())
     .filter((id) => !isProtected(id))
     .sort((a, b) => (lastUsed.get(a) ?? 0) - (lastUsed.get(b) ?? 0));
+  let freed = false;
   for (const id of victims) {
     if (total <= budget) break;
-    for (const e of entries.values()) if (e.songId === id) e.buffer = null;
+    for (const e of entries.values()) {
+      if (e.songId === id && e.buffer) {
+        e.buffer = null;
+        freed = true;
+      }
+    }
     total -= bySong.get(id) ?? 0;
   }
+  if (freed) buffersChanged();
 }
 
 function entryFor(clipId: string, songId: string): ClipEntry {
@@ -198,24 +260,35 @@ export function registerClipSource(clipId: string, songId: string, source: Blob)
 }
 
 export function putClipAudio(clipId: string, songId: string, audio: ClipAudio) {
-  entryFor(clipId, songId).buffer = audio;
+  const e = entryFor(clipId, songId);
+  if (e.buffer === audio) return;
+  e.buffer = audio;
+  buffersChanged();
 }
 
 /** Solta do RAM só o buffer decodificado; mantém a referência ao arquivo para reabrir depois. */
 export function releaseClipAudio(clipId: string) {
   const entry = entries.get(clipId);
-  if (entry?.source && !retained.has(entry.songId) && !loading.has(entry.songId)) entry.buffer = null;
+  if (entry?.source && entry.buffer && !retained.has(entry.songId) && !loading.has(entry.songId)) {
+    entry.buffer = null;
+    buffersChanged();
+  }
 }
 
 /** Solta a cópia decodificada mesmo com a música aberta: o clipe saiu de uso e o arquivo continua. */
 export function dropClipBuffer(clipId: string) {
   const entry = entries.get(clipId);
-  if (entry?.source) entry.buffer = null;
+  if (entry?.source && entry.buffer) {
+    entry.buffer = null;
+    buffersChanged();
+  }
 }
 
 /** Esquece o áudio de um clipe (memória e arquivo). Só para áudio que o programa sabe montar de novo. */
 export function forgetClipAudio(clipId: string) {
+  const had = !!entries.get(clipId)?.buffer;
   entries.delete(clipId);
+  if (had) buffersChanged();
 }
 
 export function getClipSource(clipId: string): Blob | null {
@@ -291,6 +364,7 @@ export const PENDING_CLIP_GRACE_MS = 5 * 60_000;
 
 /** Solta o áudio aberto de faixas removidas; esquece o arquivo só quando nem o Desfazer pode trazê-las de volta. */
 export function pruneAudioLibrary(liveClipIds: Set<string>, historyClipIds: Set<string>, now = Date.now()) {
+  let changed = false;
   for (const [id, e] of entries) {
     if (liveClipIds.has(id)) {
       e.pendingSince = null;
@@ -299,9 +373,11 @@ export function pruneAudioLibrary(liveClipIds: Set<string>, historyClipIds: Set<
     if (loading.has(e.songId)) continue;
     // ainda sendo montado: o clipe vai entrar na timeline logo
     if (e.pendingSince !== null && now - e.pendingSince < PENDING_CLIP_GRACE_MS) continue;
+    if (e.buffer) changed = true;
     if (historyClipIds.has(id)) e.buffer = null;
     else entries.delete(id);
   }
+  if (changed) buffersChanged();
 }
 
 function classifyFailure(err: unknown): LoadFailure {
@@ -321,11 +397,14 @@ export function onAudioLibraryCleared(fn: () => void): () => void {
 
 export function clearAudioLibrary() {
   clearListeners.forEach((fn) => { try { fn(); } catch (err) { console.warn('[audioLibrary] limpeza', err); } });
+  let had = false;
+  for (const e of entries.values()) if (e.buffer) had = true;
   entries.clear();
   songLoads.clear();
   loading.clear();
   lastUsed.clear();
   retained = new Set();
+  if (had) buffersChanged();
 }
 
 const COPY_OPEN_TIMEOUT_MS = 15_000;
@@ -427,6 +506,7 @@ async function decodeMissing(songId: string, concurrency: number) {
         if (entries.get(clipId) === e) {
           e.buffer = audio;
           e.failure = null;
+          buffersChanged();
         }
       } catch (err) {
         e.failure = classifyFailure(err);
@@ -451,8 +531,13 @@ export async function withSongAudio<T>(songId: string, fn: () => Promise<T>): Pr
   try {
     return await fn();
   } finally {
+    let freed = false;
     for (const e of entries.values()) {
-      if (e.songId === songId && e.source && !isProtected(songId)) e.buffer = null;
+      if (e.songId === songId && e.source && e.buffer && !isProtected(songId)) {
+        e.buffer = null;
+        freed = true;
+      }
     }
+    if (freed) buffersChanged();
   }
 }

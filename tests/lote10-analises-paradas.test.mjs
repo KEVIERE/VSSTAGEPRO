@@ -152,7 +152,7 @@ test('IA de tom: tocando (já assentado) não analisa; parou, analisa e guarda o
     play(false);
     assert.ok(await until(() => calls.length === 1), 'parou: analisa');
     assert.ok(await until(() => useStore.getState().songKeys.k?.key === 'Am'));
-    assert.equal(useStore.getState().songKeys.k.sig, 'sig-k');
+    assert.equal(useStore.getState().songKeys.k.sig, 'est-k');
   } finally {
     off();
   }

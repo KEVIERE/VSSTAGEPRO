@@ -103,6 +103,30 @@ export async function identifySource(blob: Blob): Promise<string> {
   return id;
 }
 
+/** Identidade lida de verdade: "tamanho:impressão" (16 dígitos hexadecimais). */
+const SOURCE_ID_FORMAT = /^\d+:[0-9a-f]{16}$/;
+
+/**
+ * Passa a identidade já lida para o pedaço novo do MESMO conteúdo (salvar e abrir o projeto trocam
+ * o Blob de cada clipe; sem isto, toda medida esperava a conferência dos arquivos de novo). Só quem
+ * gravou os bytes como estavam pode chamar: o tamanho tem que bater com a identidade, e identidade
+ * de arquivo que não abriu ou de clipe sem arquivo não passa. Nunca troca uma identidade já lida.
+ * Em lote, com um aviso só (cada aviso recalcula as linhas da janela). Devolve quantas adotou.
+ */
+export function adoptSourceIds(pairs: Iterable<readonly [Blob | null | undefined, string | null | undefined]>): number {
+  let n = 0;
+  for (const [to, id] of pairs) {
+    if (!to || typeof id !== 'string' || !cacheableSource(id) || !SOURCE_ID_FORMAT.test(id) || sourceIds.has(to) || !id.startsWith(`${to.size}:`)) continue;
+    sourceIds.set(to, id);
+    n++;
+  }
+  if (n > 0) {
+    sourceRev++;
+    sourceListeners.forEach((l) => l());
+  }
+  return n;
+}
+
 export const sourceIdsRevision = () => sourceRev;
 export function onSourceIds(fn: () => void): () => void {
   sourceListeners.add(fn);

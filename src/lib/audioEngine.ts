@@ -220,6 +220,10 @@ const CLICK_STOCK_BYTES = 320 * 1024 * 1024;
 const CLICK_SWAP_GUARD = 0.03;
 /** Play com BPM/tom alterados espera até isto pelo click remontado, para a primeira batida não passar pelo SoundTouch. */
 const CLICK_STOCK_WAIT_MS = 450;
+/** Leitura do click inteiro no worker que passa disto (disco parado) volta para a leitura em trechos. */
+const CLICK_SHARED_READ_MS = 20_000;
+/** Com a música já aberta na memória, a leitura pelo worker espera menos: o áudio aberto serve na hora. */
+const CLICK_OPEN_SHARED_READ_MS = 3000;
 
 /**
  * Click remontado guardado em memória compartilhada (quando o programa usa: sharedTransportOn),
@@ -3909,6 +3913,9 @@ class AudioEngine {
       const launchLoop = () => { for (const p of bundle.pending) {
         const track = tracks.find((t) => t.id === p.trackId);
         if (!track) {
+          // a leitura do disco aberta no preparo para também: sem isso o worker continuava
+          // escrevendo a faixa apagada no bloco, que volta aos guardados e serve a outra pista
+          this.unfeed(p.node);
           try { p.node.port.postMessage({ type: 'stop' }); } catch { /* ignore */ }
           releaseSharedStore(p.node.port);
           try { p.node.disconnect(); } catch { /* ignore */ }
@@ -6437,7 +6444,8 @@ class AudioEngine {
         const audioKey = `${clip.id}|${clip.trimStart ?? 0}|${clip.trimEnd ?? 0}`;
         const made = await remountClickAudio(audioKey, source.channels, source.sampleRate, tempo).catch(() => null);
         if (!made) break;
-        placeRemountOnGrid(source.channels[0], source.channels[1] ?? source.channels[0], made, source.sampleRate, tempo);
+        // grid: o worker já pôs cada batida na grade, em memória compartilhada (nada a refazer aqui)
+        if (!made.grid) placeRemountOnGrid(source.channels[0], source.channels[1] ?? source.channels[0], made, source.sampleRate, tempo);
         this.clickStock.delete(key);
         this.clickStock.set(key, shareClickRemount(made));
         this.trimClickStock(songId);
@@ -6466,8 +6474,24 @@ class AudioEngine {
   /** O áudio tocável do clipe: da memória ou, com a música lida do disco, em blocos. */
   private async clickSamples(clip: AudioClip): Promise<{ channels: Int16Array[]; sampleRate: number } | null> {
     const open = getClipPlayAudio(clip);
+    const shared = sharedTransportOn();
+    // Com memória compartilhada, o click vem do disco pelo worker mesmo quando a música já está
+    // aberta na memória: o áudio aberto não é compartilhado, e com ele a tela copiava os dois
+    // canais para mandar ao worker, punha as batidas na grade e copiava de novo para um bloco
+    // compartilhado (3 tarefas longas na troca, ~180 ms a frio no i9). Pelo worker, nada disso.
+    const reader = open && !shared ? null : await openRangeReader(clip).catch(() => null);
+    // O click inteiro lido, alocado e preenchido num worker, em memória compartilhada: na tela, só
+    // nascer os dois blocos do tamanho da música levava ~100 ms parados, e a leitura em trechos mais
+    // a cópia outros ~450 ms (perfil de 15 trocas, 04/12). Sem esse caminho, segue como antes.
+    if (reader?.readShared && shared) {
+      const whole = await Promise.race([
+        reader.readShared(0, reader.length).catch(() => null),
+        new Promise<null>((r) => setTimeout(() => r(null), open ? CLICK_OPEN_SHARED_READ_MS : CLICK_SHARED_READ_MS)),
+      ]);
+      if (whole?.[0] && whole[0].length === reader.length) return { channels: whole, sampleRate: reader.sampleRate };
+    }
+    // sem leitor em trechos (ou o worker não deu): o áudio aberto, como antes
     if (open) return { channels: open.channels, sampleRate: open.sampleRate };
-    const reader = await openRangeReader(clip).catch(() => null);
     if (!reader) return null;
     const channels = Array.from({ length: Math.min(2, reader.channelCount) }, () => new Int16Array(reader.length));
     let chunk = 0;

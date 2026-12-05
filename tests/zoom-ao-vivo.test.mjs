@@ -199,7 +199,8 @@ test('no painel: o pendente entra antes do commit, o quadro não renderiza e o S
   // o commit usa o instante além do fim do começo do gesto (o scroll já é o do quadro)
   assert.match(src, /applyZoom\(p\.target, p\.anchorTime, p\.anchorScreen, sync, p\.reach\)/);
   // rolagem e janela visível ficam paradas durante o gesto (nenhuma render por quadro)
-  assert.match(src, /if \(!el \|\| liveRef\.current\) return;\n\s*setTimelineVisible\(visibleWindow\(/);
+  // (e com a timeline escondida no Modo Show, sem tamanho, a janela de antes fica guardada)
+  assert.match(src, /if \(!el \|\| liveRef\.current\) return;\n(?:\s*\/\/[^\n]*\n){0,3}\s*if \(el\.clientWidth === 0\) return;\n\s*lastScroll\.current = \{ left: el\.scrollLeft, top: el\.scrollTop, songId: songIdRef\.current \};\n\s*setTimelineVisible\(visibleWindow\(/);
   assert.match(src, /paused=\{isLiveZoom\}/);
   // rolar ou clicar durante o esticado aplica o pendente antes
   assert.match(src, /el\.addEventListener\('pointerdown', onPointerDownCapture, true\);/);

@@ -215,7 +215,8 @@ test('a janela usa as travas e as ações certas: a sugestão só preenche o alv
   assert.ok(!/takeTarget[^\n]*apply\(\)/.test(src), 'usar nunca aplica');
   assert.match(src, /useStore\(\(s\) => s\.transport\.isPlaying\)/, 'assinatura estreita no Play');
   assert.match(src, /const lock = lockReason\(\{ timelineLocked, isPlaying, applying: busy \}\);/);
-  assert.match(src, /applyBlock\(\{ lock, pending: pendingCount, parsed, moving: moving\.length, noun, mode \}\)/);
+  // o Aplicar só espera música marcada sem nenhuma medida guardada; sem marcada, diz para marcar
+  assert.match(src, /applyBlock\(\{\s*lock, checked: checkable\.length > 0 \? checkedCount : undefined, pending: rc\.blocking, parsed, moving: moving\.length, noun, mode,\s*\}\)/);
   assert.match(src, /restoreBlock\(\{ lock, count: restoreViews\.length \}\)/);
   assert.match(src, /canUndoHere\(\{ lock, mark: undoMark, pastTop, clips \}\)/);
   assert.match(src, /levelMatchOffBlock\(\{ timelineLocked, isPlaying, applying: busy \}\)/);
@@ -223,7 +224,8 @@ test('a janela usa as travas e as ações certas: a sugestão só preenche o alv
   assert.match(src, /a\.kind === 'level-match-off' && levelOffBlock === null/, 'e não age mesmo se clicada');
   // o Aplicar passa pelo núcleo do limitador: as músicas que mudam, cada uma com a sua escolha do teto
   assert.match(src, /applyVolumeTarget\(\{\s*unitId,\s*target: \{ value, mode, format: route\.format, at: Date\.now\(\), forced: \[\.\.\.forcedNow\] \},\s*songs: list,\s*capDb: LIMIT_CAP_DB,\s*signal: ctrl\.signal,/);
-  assert.match(src, /runApply\(moving\.map\(\(songId\) => \(\{ songId, force: forced\.has\(songId\) \}\)\), target, forced\)/);
+  // só a tecla âmbar fecha a janela quando dá certo (o IGUALAR MESMO ASSIM da linha deixa aberta)
+  assert.match(src, /runApply\(moving\.map\(\(songId\) => \(\{ songId, force: forced\.has\(songId\) \}\)\), target, forced, true\)/);
   assert.ok(!/applyVolumeMatch\(/.test(src), 'a janela não grava o ganho por fora do núcleo');
   assert.match(src, /onClick=\{\(\) => abortRef\.current\?\.abort\(\)\}/, 'Cancelar para o Aplicar');
   assert.match(src, /abortRef\.current\?\.abort\(\); onBusy\(false\);/, 'fechar a janela no meio para o Aplicar');

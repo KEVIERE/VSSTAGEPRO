@@ -4,11 +4,99 @@
 
 // key: identidade estável do arquivo na tela (o mesmo Blob dá sempre a mesma chave). O Blob chega
 // copiado em cada mensagem, então só a chave diz que é o mesmo arquivo de antes.
-type Req = { id: number; blob: Blob; targetRate: number; maxFrames: number; probeOnly: boolean; startFrame?: number; peaksPer?: number; key?: string };
+type Req = {
+  id: number; blob: Blob; targetRate: number; maxFrames: number; probeOnly: boolean; startFrame?: number; peaksPer?: number; key?: string;
+  /**
+   * Cópia pronta do programa (readyStore): sem cabeçalho WAV, cada canal em Int16 da máquina, um
+   * depois do outro. offsets: byte do quadro 0 de cada canal; frames: quadros de cada canal.
+   */
+  raw?: { offsets: number[]; frames: number };
+  /**
+   * Escreve o trecho direto no bloco compartilhado do reprodutor; a resposta só diz quantos quadros.
+   * Com `ready`, marca também os pedaços (2^slotShift quadros) que o trecho cobriu inteiros.
+   */
+  into?: { left: Int16Array; right: Int16Array | null; at: number; ready?: Int32Array; slotShift?: number; total?: number };
+  /** O trecho inteiro num bloco compartilhado criado aqui (a tela não aloca nem copia nada). */
+  shared?: boolean;
+};
 
 type Res =
-  | { id: number; ok: true; sampleRate: number; sourceRate: number; totalFrames: number; channels: Int16Array[]; channelCount?: number; peaks?: Uint8Array }
+  | { id: number; ok: true; sampleRate: number; sourceRate: number; totalFrames: number; channels: Int16Array[]; channelCount?: number; peaks?: Uint8Array; frames?: number }
   | { id: number; ok: false; /** a leitura deu erro (não é que o arquivo seja de outro formato) */ failed?: true };
+
+/** Pedaço lido de cada vez quando o trecho pedido é grande (leitura inteira em memória compartilhada). */
+const SHARED_PIECE_FRAMES = 1 << 20;
+
+/**
+ * Copia os canais lidos para o bloco compartilhado a partir de `into.at` (no máximo até o total).
+ * A última escrita é atômica: a tela lê o mesmo ponto com Atomics.load antes de marcar o pedaço
+ * como pronto, e assim tudo o que foi escrito aqui fica visível para o reprodutor. Os pedaços que
+ * o trecho cobriu inteiros são marcados aqui mesmo (Atomics.store depois dos dados), sem esperar a
+ * tela; as pontas que dependem de outro trecho ficam para a tela (markWritten).
+ */
+function writeInto(into: NonNullable<Req['into']>, channels: Int16Array[]): number {
+  const src = channels[0];
+  if (!src) return 0;
+  const at = Math.max(0, into.at | 0);
+  const limit = Math.min(into.left.length, typeof into.total === 'number' ? into.total : into.left.length);
+  const n = Math.max(0, Math.min(src.length, limit - at));
+  if (n <= 0) return 0;
+  into.left.set(n === src.length ? src : src.subarray(0, n), at);
+  if (into.right && into.right !== into.left) {
+    const r = channels[1] ?? src;
+    into.right.set(n === r.length ? r : r.subarray(0, n), at);
+    Atomics.store(into.right, at, into.right[at]);
+  }
+  Atomics.store(into.left, at, into.left[at]);
+  if (into.ready && typeof into.slotShift === 'number' && typeof into.total === 'number') markSlots(into.ready, into.slotShift, into.total, at, at + n);
+  return n;
+}
+
+/**
+ * Marca (1) os pedaços inteiramente dentro de [s, e). O último pedaço do clipe é menor que os
+ * outros: conta como inteiro quando o trecho vai até o fim do clipe. Nunca marca a posição final
+ * (clipe completo): essa é da tela, que sabe o que já chegou por outros trechos.
+ */
+function markSlots(ready: Int32Array, shift: number, total: number, s: number, e: number) {
+  const size = 1 << shift;
+  const slots = Math.ceil(total / size);
+  const first = Math.ceil(s / size);
+  for (let c = first; c < slots && c < ready.length - 1; c++) {
+    const cs = c * size;
+    const ce = Math.min(total, cs + size);
+    if (ce > e) break;
+    Atomics.store(ready, c, 1);
+  }
+}
+
+/** Trecho [from, from + count) de uma cópia pronta: um pedaço do arquivo por canal (até 2 canais). */
+async function rawChannels(blob: Blob, raw: NonNullable<Req['raw']>, from: number, count: number): Promise<Int16Array[]> {
+  return Promise.all(raw.offsets.slice(0, 2).map(async (o) => {
+    if (count <= 0) return new Int16Array(0);
+    return new Int16Array(await blob.slice(o + from * 2, o + (from + count) * 2).arrayBuffer());
+  }));
+}
+
+/** Bloco compartilhado do tamanho pedido (pelo menos 1 quadro: SharedArrayBuffer vazio não serve). */
+function sharedI16(frames: number): Int16Array {
+  return new Int16Array(new SharedArrayBuffer(Math.max(1, frames) * 2), 0, Math.max(0, frames));
+}
+
+/**
+ * Lê [from, from + count) em pedaços e devolve os canais em blocos compartilhados criados aqui. A
+ * alocação e a primeira escrita de cada página ficam neste worker: na tela, os blocos do click de
+ * uma música de 4 min levavam ~100 ms parados só para nascer (perfil de 15 trocas, 04/12).
+ */
+async function readWholeShared(count: number, channelsOut: number, piece: (from: number, n: number) => Promise<Int16Array[]>, from: number): Promise<Int16Array[] | null> {
+  const out = Array.from({ length: channelsOut }, () => sharedI16(count));
+  for (let at = 0; at < count; at += SHARED_PIECE_FRAMES) {
+    const n = Math.min(SHARED_PIECE_FRAMES, count - at);
+    const got = await piece(from + at, n);
+    if (!got[0] || got[0].length < n) return null;
+    out.forEach((ch, c) => ch.set(got[c] ?? got[0], at));
+  }
+  return out;
+}
 
 interface WavInfo {
   rate: number;
@@ -246,10 +334,50 @@ function outFramesOf(info: WavInfo, targetRate: number): number {
   return info.rate === targetRate ? info.frames : Math.floor((info.frames * targetRate) / info.rate);
 }
 
+/**
+ * Trecho do meio do arquivo (leitura antecipada do disco), na taxa da saída. Na mesma taxa, cada
+ * amostra lida é exatamente a da leitura inteira; em outra, lê só as amostras de origem que o filtro
+ * precisa para este trecho, e o resultado é idêntico ao do arquivo convertido inteiro.
+ */
+async function wavRange(blob: Blob, info: WavInfo, targetRate: number, from: number, count: number): Promise<Int16Array[]> {
+  const blockBytes = (info.bits / 8) * info.channels;
+  if (info.rate === targetRate) {
+    const bytes = await blob.slice(info.dataStart + from * blockBytes, info.dataStart + (from + count) * blockBytes).arrayBuffer();
+    return convert(bytes, info, Math.floor(bytes.byteLength / blockBytes));
+  }
+  const ratio = info.rate / targetRate;
+  const s0 = Math.max(0, Math.floor(from * ratio) - HALF_TAPS + 1);
+  const s1 = Math.min(info.frames, Math.floor((from + count) * ratio) + HALF_TAPS + 2);
+  const bytes = await blob.slice(info.dataStart + s0 * blockBytes, info.dataStart + s1 * blockBytes).arrayBuffer();
+  const got = Math.floor(bytes.byteLength / blockBytes);
+  const channels: Int16Array[] = [];
+  for (let c = 0; c < Math.min(2, info.channels); c++) {
+    channels.push(resampleRange(toFloat(bytes, info, got, c), s0, info.frames, info.rate, targetRate, from, count));
+  }
+  return channels;
+}
+
 self.onmessage = async (ev: MessageEvent<Req>) => {
-  const { id, blob, targetRate, maxFrames, probeOnly, startFrame, peaksPer, key } = ev.data;
+  const { id, blob, targetRate, maxFrames, probeOnly, startFrame, peaksPer, key, raw, into, shared } = ev.data;
   const reply = (res: Res, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(res, transfer);
   try {
+    // Cópia pronta: sem cabeçalho para ler, já na taxa da saída.
+    if (raw) {
+      const total = Math.max(0, raw.frames | 0);
+      const from = Math.max(0, Math.min(total, startFrame ?? 0));
+      // trecho pedido (startFrame): maxFrames é o tamanho exato e 0 dá 0, como no WAV. Antes 0 lia
+      // o resto do arquivo inteiro, até a parte cortada do fim do clipe. Sem startFrame, 0 é "tudo".
+      const want = typeof startFrame === 'number' ? Math.max(0, maxFrames || 0) : maxFrames > 0 ? maxFrames : total;
+      const count = Math.max(0, Math.min(want, total - from));
+      const head = { id, ok: true as const, sampleRate: targetRate, sourceRate: targetRate, totalFrames: total };
+      if (shared) {
+        const channels = await readWholeShared(count, Math.min(2, raw.offsets.length), (f, n) => rawChannels(blob, raw, f, n), from);
+        return channels ? reply({ ...head, channels }) : reply({ id, ok: false, failed: true });
+      }
+      const channels = await rawChannels(blob, raw, from, count);
+      if (into) return reply({ ...head, channels: [], frames: writeInto(into, channels) });
+      return reply({ ...head, channels }, channels.map((c) => c.buffer));
+    }
     const info = await headerFor(blob, key);
     if (!info || info.frames <= 0 || info.rate < 8000 || info.rate > 384000) return reply({ id, ok: false });
     const total = outFramesOf(info, targetRate);
@@ -270,29 +398,18 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
       }
       return reply({ id, ok: true, sampleRate: info.rate, sourceRate: info.rate, totalFrames: info.frames, channels: [], peaks }, [peaks.buffer]);
     }
-    // Trecho do meio do arquivo (leitura antecipada do disco): só na mesma taxa da saída,
-    // onde cada amostra lida é exatamente a da leitura inteira.
+    // Trecho do meio do arquivo (leitura antecipada do disco), na taxa da saída.
     if (typeof startFrame === 'number') {
       const from = Math.max(0, Math.min(total, startFrame));
       const count = Math.max(0, Math.min(maxFrames, total - from));
-      let channels: Int16Array[];
-      if (info.rate === targetRate) {
-        const bytes = await blob.slice(info.dataStart + from * blockBytes, info.dataStart + (from + count) * blockBytes).arrayBuffer();
-        channels = convert(bytes, info, Math.floor(bytes.byteLength / blockBytes));
-      } else {
-        // Taxa diferente: lê só as amostras de origem que o filtro precisa para este trecho.
-        // O resultado é idêntico ao do arquivo convertido inteiro (mesmas fases e mesmo filtro).
-        const ratio = info.rate / targetRate;
-        const s0 = Math.max(0, Math.floor(from * ratio) - HALF_TAPS + 1);
-        const s1 = Math.min(info.frames, Math.floor((from + count) * ratio) + HALF_TAPS + 2);
-        const bytes = await blob.slice(info.dataStart + s0 * blockBytes, info.dataStart + s1 * blockBytes).arrayBuffer();
-        const got = Math.floor(bytes.byteLength / blockBytes);
-        channels = [];
-        for (let c = 0; c < Math.min(2, info.channels); c++) {
-          channels.push(resampleRange(toFloat(bytes, info, got, c), s0, info.frames, info.rate, targetRate, from, count));
-        }
+      const head = { id, ok: true as const, sampleRate: targetRate, sourceRate: info.rate, totalFrames: total };
+      if (shared) {
+        const channels = await readWholeShared(count, Math.min(2, info.channels), (f, n) => wavRange(blob, info, targetRate, f, n), from);
+        return channels ? reply({ ...head, channels }) : reply({ id, ok: false, failed: true });
       }
-      return reply({ id, ok: true, sampleRate: targetRate, sourceRate: info.rate, totalFrames: total, channels }, channels.map((c) => c.buffer));
+      const channels = await wavRange(blob, info, targetRate, from, count);
+      if (into) return reply({ ...head, channels: [], frames: writeInto(into, channels) });
+      return reply({ ...head, channels }, channels.map((c) => c.buffer));
     }
     const frames = maxFrames > 0 ? Math.min(maxFrames, total) : total;
     let channels: Int16Array[];

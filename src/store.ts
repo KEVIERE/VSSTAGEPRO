@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { groupVolumes, linkedTrackIds, linkedVolumes, nextTrackSelection, type SelectionScope, type TrackPickMode } from '@/lib/trackSelection';
 import { NEUTRAL_TRACK_COLOR } from '@/lib/trackColors';
 import { temporal } from 'zundo';
+import { withPanelScope } from '@/lib/panelScope';
 import { keepsPersonRoute } from '@/lib/routeReview';
 import { computeNextSongId } from '@/lib/playFlow';
 import type {
@@ -1072,7 +1073,9 @@ function reconcileState(s: { tracks: Track[]; clips: AudioClip[]; userGroups?: U
         return { tracks: withTimecodeFirst(allTracks), clips: guardedClips };
 }
 
-export const useStore = create<Store>()(
+// withPanelScope: dentro de uma parte da tela escondida (Modo Show), os seletores devolvem o
+// último valor e não redesenham nada (src/lib/panelScope.ts). Fora dela, é o hook de sempre.
+export const useStore = withPanelScope(create<Store>()(
   temporal(
     (set, get) => ({
       ...INITIAL_STATE,
@@ -2730,7 +2733,7 @@ export const useStore = create<Store>()(
       limit: HISTORY_LIMIT,
     }
   )
-);
+));
 
 // O roteamento por nome e a IA (nameRouter, aiRouter, conferência) leem os multigrupos do projeto
 // aberto por aqui. Só memória: abrir, criar, editar, apagar e Desfazer mudam a lista.

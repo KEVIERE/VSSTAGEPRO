@@ -22,6 +22,20 @@ export default function ProjectBackupsDialog({ open, onClose }: { open: boolean;
     });
   }, [open, projectName]);
 
+  // Esc: desiste da restauração pedida, ou fecha a janela. Com ela aberta (aria-modal) os atalhos
+  // do programa não rodam por trás.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.repeat) return;
+      e.preventDefault();
+      if (confirmId) setConfirmId(null);
+      else onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, confirmId, onClose]);
+
   if (!open) return null;
 
   const handleRestore = async (backup: ProjectBackup) => {
@@ -35,6 +49,9 @@ export default function ProjectBackupsDialog({ open, onClose }: { open: boolean;
   return (
     <div className="fixed inset-0 z-[220] flex items-center justify-center bg-black/60" onClick={onClose}>
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Histórico de Backups"
         className="w-[520px] max-w-[92vw] max-h-[80vh] flex flex-col bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >

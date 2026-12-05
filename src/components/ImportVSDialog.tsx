@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { FolderOpen, FolderTree, MousePointer2, Tags, X, ChevronLeft, Sparkles } from 'lucide-react';
 import { groupAsSingleSong, groupByParentFolder, groupReaperProject, importSongGroups, pickedPaths } from '@/lib/importManager';
 import type { SongGroup } from '@/lib/importManager';
 import SongGroupsConfirm from '@/components/SongGroupsConfirm';
+import PanelPortal from '@/components/PanelPortal';
 
 type Step = { kind: 'choose' } | { kind: 'drag' } | { kind: 'reading' } | { kind: 'confirm'; groups: SongGroup[]; reaper?: boolean; notice?: string };
 
@@ -66,9 +66,10 @@ export default function ImportVSDialog({ open, onClose, onOpenAiSeparator }: { o
       <input ref={singleRef} type="file" className="hidden" onChange={(e) => void onSingle(e)} {...folderInputProps} />
       <input ref={parentRef} type="file" className="hidden" onChange={(e) => void onParent(e)} {...folderInputProps} />
       {/* direto no body: dentro da playlist a janela herdava a opacidade dela e ficava apagada */}
-      {open && createPortal(
+      {open && (
+        <PanelPortal>
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-          <div className="console-face w-[26rem] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg border border-black shadow-2xl font-stage text-white">
+          <div role="dialog" aria-modal="true" aria-label="Importar VS" className="console-face w-[26rem] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-lg border border-black shadow-2xl font-stage text-white">
             <div className="flex items-center justify-between px-3 h-11 border-b border-black">
               <div className="console-legend flex items-center gap-2 uppercase text-logic-lcd-amber">
                 {step.kind !== 'choose' && (
@@ -151,8 +152,8 @@ export default function ImportVSDialog({ open, onClose, onOpenAiSeparator }: { o
               </div>
             )}
           </div>
-        </div>,
-        document.body,
+        </div>
+        </PanelPortal>
       )}
     </>
   );

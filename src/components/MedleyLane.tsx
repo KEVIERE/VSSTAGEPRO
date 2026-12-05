@@ -1,6 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Trash2, Scissors, Pencil } from 'lucide-react';
-import { createPortal } from 'react-dom';
 import { useStore } from '@/store';
 import type { MedleyPart, Song } from '@/types';
 import { cutBounds, medleySlices, partsWithCut, sortedParts, type MedleySlice } from '@/lib/medley';
@@ -9,6 +8,8 @@ import { snapTime, songGrid } from '@/lib/grid';
 import { seekToPosition } from '@/lib/transportControl';
 import { zoomPx, zoomPxMin } from '@/lib/zoomGeometry';
 import { LaneActionMenu } from '@/components/LanePopover';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 const DRAG_THRESHOLD_PX = 3;
 
@@ -161,6 +162,8 @@ function MedleyEditor({ song, slice, onClose }: { song: Song; slice: MedleySlice
   const close = () => { commitName(); onClose(); };
   const closeRef = useRef(close);
   closeRef.current = close;
+  // Modo Show aberto com o editor aberto: fecha guardando o nome, como o clique fora
+  useCloseWhenHidden(() => closeRef.current());
 
   useLayoutEffect(() => {
     const anchor = document.querySelector(`[data-medley-id="${slice.id}"]`);
@@ -202,7 +205,8 @@ function MedleyEditor({ song, slice, onClose }: { song: Song; slice: MedleySlice
   if (!coords) return null;
 
   // no <body>, fora da faixa que rola para o lado (senão a janela abre no lugar errado)
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={panelRef}
       className="fixed z-[100] w-64 rounded-md border border-logic-border-light bg-logic-bg-panel shadow-2xl p-3 flex flex-col gap-3 animate-[fadeIn_120ms_ease-out] cursor-default"
@@ -227,7 +231,7 @@ function MedleyEditor({ song, slice, onClose }: { song: Song; slice: MedleySlice
         className="w-full px-2 py-1.5 text-xs rounded bg-logic-bg-deep border border-logic-border-light text-logic-text focus:outline-none focus:border-logic-accent transition-colors"
         placeholder="Nome da música"
       />
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }

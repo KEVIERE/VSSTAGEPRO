@@ -3,14 +3,9 @@ import { effectiveBpm } from '@/lib/musicianApi';
 import { playedDuration } from '@/lib/medley';
 import type { PlaylistEntry, Song } from '@/types';
 
-export function formatTime(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
-  const total = Math.max(0, Math.round(seconds));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0 ? `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}` : `${m}:${s.toString().padStart(2, '0')}`;
-}
+// Mora em src/lib/formatTime.ts (sem React) para o PDF do show usar a mesma regra; daqui
+// continua saindo para quem já importava da playlist.
+export { formatTime } from '@/lib/formatTime';
 
 export function toneLabel(tuner: number): string {
   return tuner === 0 ? 'Original' : `${tuner > 0 ? '+' : ''}${tuner}`;

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
-import { createPortal } from 'react-dom';
 import { Check, Loader2, Wand2, X } from 'lucide-react';
 import { cancelAutoRegions, dismissAutoRegions, getAutoRegionsStatus, subscribeAutoRegions } from '@/lib/autoRegions';
+import PanelPortal from '@/components/PanelPortal';
 
 /**
  * Painel no canto enquanto a IA marca as regiões da música (Região → Gerar regiões automaticamente):
@@ -13,7 +13,8 @@ export default function AutoRegionsStatus() {
   if (st.state === 'idle') return null;
   const working = st.state === 'working';
   const lit = st.state === 'error' ? 'is-on-amber' : 'is-on-green';
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       role="status"
       aria-live="polite"
@@ -48,7 +49,7 @@ export default function AutoRegionsStatus() {
           </div>
         </>
       )}
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }

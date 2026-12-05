@@ -5,9 +5,9 @@
 // Os cortes do clipe (início/fim) são aplicados igual a getClipPlayAudio.
 import { deviceSampleRate } from '@/lib/audioDecoder';
 import { clipPlayLength, getClipSource } from '@/lib/audioLibrary';
-import type { RangeReader } from '@/lib/audioStreamer';
+import type { RangeReader, SharedTarget } from '@/lib/audioStreamer';
 import { entryGeneration, fullCopyName, openEntryRange, readyDir } from '@/lib/readyStore';
-import { readWavRange, wavLayoutAtRate } from '@/lib/wavReader';
+import { readRangeInto, readRangeShared, readRawRange, readWavRange, wavLayoutAtRate, workersRead } from '@/lib/wavReader';
 import type { AudioClip } from '@/types';
 
 interface BaseReader {
@@ -15,6 +15,10 @@ interface BaseReader {
   channelCount: number;
   frames: number;
   read: (s: number, n: number) => Promise<Int16Array[]>;
+  /** Escreve [s, s + n) direto no bloco compartilhado, num worker (ver RangeReader.readInto). */
+  readInto?: (s: number, n: number, into: SharedTarget) => Promise<number | null>;
+  /** [s, s + n) num bloco compartilhado novo, criado num worker (ver RangeReader.readShared). */
+  readShared?: (s: number, n: number) => Promise<Int16Array[] | null>;
 }
 
 // Leitor do arquivo inteiro (sem os cortes) já aberto, por arquivo de origem e nome da cópia pronta
@@ -37,14 +41,16 @@ function rememberBase(source: Blob, name: string, generation: number, base: Base
   let byName = openBases.get(source);
   if (!byName) openBases.set(source, (byName = new Map()));
   const entry: { generation: number; base: BaseReader } = { generation, base };
+  // leitura que falha (cópia trocada por fora, disco fora) tira o leitor da memória: a próxima
+  // abertura consulta o disco de novo, como antes
+  const forget = (err: unknown) => {
+    if (openBases.get(source)?.get(name) === entry) openBases.get(source)?.delete(name);
+    throw err;
+  };
   entry.base = {
     ...base,
-    // leitura que falha (cópia trocada por fora, disco fora) tira o leitor da memória: a próxima
-    // abertura consulta o disco de novo, como antes
-    read: (s, n) => base.read(s, n).catch((err) => {
-      if (openBases.get(source)?.get(name) === entry) openBases.get(source)?.delete(name);
-      throw err;
-    }),
+    read: (s, n) => base.read(s, n).catch(forget),
+    ...(base.readInto ? { readInto: (s: number, n: number, into: SharedTarget) => base.readInto!(s, n, into).catch(forget) } : {}),
   };
   byName.set(name, entry);
   return entry.base;
@@ -55,7 +61,7 @@ function rememberBase(source: Blob, name: string, generation: number, base: Base
 const stuckCopies = new Set<string>();
 const COPY_READ_TIMEOUT_MS = 4000;
 
-function copyRead(name: string, reading: Promise<Int16Array[]>): Promise<Int16Array[]> {
+function copyRead<T>(name: string, reading: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       stuckCopies.add(name);
@@ -86,23 +92,51 @@ export function playWindow(fileFrames: number, sampleRate: number, clip: { durat
 function windowed(opened: BaseReader, clip: AudioClip): RangeReader {
   let base = opened;
   const win = playWindow(base.frames, base.sampleRate, clip);
+  const span = (start: number, frames: number) => {
+    const s = Math.max(0, Math.min(win.length, start));
+    return { s, n: Math.max(0, Math.min(frames, win.length - s)) };
+  };
+  // Reabre o arquivo e troca o leitor desta faixa (só uma vez, mesmo com várias leituras falhando
+  // juntas). Cópia pronta que não respondeu cai no WAV original, se ele abrir em trechos. Sem outro
+  // leitor que sirva, devolve o erro de quem chamou.
+  const reopen = async (used: BaseReader, err: unknown) => {
+    if (base !== used) return;
+    const again = await openBase(clip);
+    if (!again || again === used || again.frames !== used.frames || again.sampleRate !== used.sampleRate
+      || again.channelCount !== used.channelCount) throw err;
+    if (base === used) base = again;
+  };
   return {
     sampleRate: base.sampleRate,
     channelCount: base.channelCount,
     length: win.length,
     read: (start, frames) => {
-      const s = Math.max(0, Math.min(win.length, start));
-      const n = Math.max(0, Math.min(frames, win.length - s));
+      const { s, n } = span(start, frames);
       const used = base;
       return used.read(win.start + s, n).catch(async (err) => {
-        if (base === used) {
-          const again = await openBase(clip);
-          if (!again || again === used || again.frames !== used.frames || again.sampleRate !== used.sampleRate
-            || again.channelCount !== used.channelCount) throw err;
-          if (base === used) base = again;
-        }
+        await reopen(used, err);
         return base.read(win.start + s, n);
       });
+    },
+    // O bloco do reprodutor é o do clipe (cortes já aplicados): o trecho entra em `into.at`, que
+    // quem chamou já passa no quadro do clipe. Falha aqui vira null e o mesmo trecho vai pelo read
+    // acima. Antes de devolver, reabre como o read: a cópia que não respondeu em 4 s já fica
+    // trocada pelo WAV, e o read não espera outros 4 s na mesma cópia (a faixa ficava ~8 s muda).
+    readInto: (start, frames, into) => {
+      const { s, n } = span(start, frames);
+      const used = base;
+      if (!used.readInto) {
+        into.settled?.();
+        return Promise.resolve(null);
+      }
+      return used.readInto(win.start + s, n, into).catch(async (err) => {
+        await reopen(used, err).catch(() => undefined);
+        return null;
+      });
+    },
+    readShared: (start, frames) => {
+      const { s, n } = span(start, frames);
+      return base.readShared ? base.readShared(win.start + s, n) : Promise.resolve(null);
     },
   };
 }
@@ -132,9 +166,21 @@ async function openBase(clip: AudioClip): Promise<BaseReader | null> {
   // MP3/M4A só abre em trechos pela cópia: continua nela, com o arquivo aberto de novo
   const copy = first ?? (dir && stuck && !layoutProbe ? await openEntryRange(dir, name) : null);
   if (copy && copy.sampleRate === rate && copy.frames === copy.fullFrames) {
+    // Trechos da cópia lidos num worker de trechos: a fatia do arquivo (pedido síncrono ao navegador,
+    // ~0,3 ms cada no i9) e o bloco temporário saem da tela. Sem worker (testes), lê aqui como antes.
+    const raw = { offsets: copy.offsets, frames: copy.frames };
+    const viaWorker = workersRead();
     return rememberBase(source, name, generation, {
       sampleRate: rate, channelCount: copy.channelCount, frames: copy.frames,
-      read: (s, n) => copyRead(name, copy.read(s, n)),
+      read: (s, n) => n <= 0
+        ? Promise.resolve(Array.from({ length: copy.channelCount }, () => new Int16Array(0)))
+        : copyRead(name, viaWorker
+          ? readRawRange(copy.file, raw, rate, s, n).then((r) => r ?? copy.read(s, n))
+          : copy.read(s, n)),
+      // copyRead desiste aos 4 s (a faixa cai no WAV), mas o bloco segue preso até o worker acabar
+      // de verdade: readRangeInto chama into.settled só nessa hora
+      readInto: (s, n, into) => copyRead(name, readRangeInto(copy.file, rate, s, n, into, raw)),
+      readShared: (s, n) => readRangeShared(copy.file, rate, s, n, raw),
     });
   }
   const layout = layoutProbe;
@@ -149,6 +195,8 @@ async function openBase(clip: AudioClip): Promise<BaseReader | null> {
       if (!r) throw new Error('leitura do WAV falhou');
       return r;
     },
+    readInto: (s, n, into) => readRangeInto(source, rate, s, n, into),
+    readShared: (s, n) => readRangeShared(source, rate, s, n),
   });
 }
 

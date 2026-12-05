@@ -40,9 +40,22 @@ export function useModeSwitch(broadcast: LiveBroadcast, local: LocalBroadcast, o
     } else local.setMode('online');
   };
 
+  // pergunta aberta: o Esc é dela (cancela) e nenhum atalho do programa roda por trás (aria-modal)
+  const asking = confirm !== null;
+  useEffect(() => {
+    if (!asking) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      setConfirm(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [asking]);
+
   const dialog = confirm && (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 animate-[fadeIn_150ms_ease-out]">
-      <div className="w-96 bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-lg">
+      <div role="dialog" aria-modal="true" aria-label={confirm.title} className="w-96 bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded-lg">
         <div className="px-4 pt-4 pb-3">
           <div className="text-sm font-semibold text-logic-text mb-1.5">{confirm.title}</div>
           <p className="text-xs text-logic-text-dim leading-relaxed">{confirm.text}</p>

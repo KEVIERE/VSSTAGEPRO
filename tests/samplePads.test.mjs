@@ -179,7 +179,7 @@ test('o salvar e o abrir do projeto levam os pads (pacote, pasta e salvar rápid
 
 test('motor dos pads: bloco curto, saída escolhida, efeitos e medidor', () => {
   const player = read('lib', 'padPlayer.ts');
-  assert.match(player, /new AudioContext\(\{ latencyHint: padLatencyHint\(\) \}\)/);
+  assert.match(player, /new AudioContext\(\{ latencyHint: hint \}\)/);
   assert.match(player, /const sink = audioEngine\.getOutputSinkId\(\);/);
   assert.match(player, /const merger = o\.ctx\.createChannelMerger\(n\);/, 'liga a soma na saída escolhida da placa');
   assert.match(player, /return faderToGain\(master\) \* \(viaMaster \? faderToGain\(useStore\.getState\(\)\.masterVolume\) : 1\);/, 'o fader master só vale no Master');
@@ -201,7 +201,10 @@ test('tela: knob do pad, fader geral, visores, pitch, efeitos, saída e pads ace
   assert.match(panel, /<PitchFader/);
   for (const fx of ['REVERB', 'DELAY', 'REVERSO', 'LOOP']) assert.match(panel, new RegExp(`label="${fx}"`));
   assert.match(panel, /onClick=\{fadeAllPads\}/);
-  assert.match(panel, /return visible \? <SamplePadPanel \/> : <MixerPanel fit \/>;/);
+  // pads no lugar do mixer: o mixer fica montado, escondido embaixo deles (App.tsx, ShowWorkspace)
+  const app = read('App.tsx');
+  assert.match(app, /\{showPads && <SamplePadPanel \/>\}/);
+  assert.match(app, /<MixerPanel fit=\{playlistMaximized\} concealed=\{showPads\} \/>/);
   // P abre e fecha os pads (tecla padrão do tratador único de atalhos, com Shift também)
   assert.match(panel, /registerCommand\('show\.padsPanel', \(\) => \{ togglePadsPanel\(\); \}\)/);
   assert.match(read('lib', 'shortcuts', 'registry.ts'), /id: 'show\.padsPanel'[^\n]*defaults: \['P'\], loose: 'shift'/);
@@ -249,7 +252,8 @@ test('pads sempre prontos no Modo Show: saída acordada e efeitos na hora', () =
   // preparo depois da primeira pintura (modo-show-sem-travar.test.mjs); ao sair, desliga
   assert.match(panel, /if \(armed\) keepPadsReady\(false\)/);
   assert.match(panel, /<FxKnobs \/>/);
-  assert.match(panel, /<MixerPanel fit \/>/, 'o mixer do Modo Show se ajusta ao espaço');
+  const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /<MixerPanel fit=\{playlistMaximized\}/, 'o mixer do Modo Show se ajusta ao espaço');
 });
 
 test('cortar o silêncio do começo e do fim: o som sai bem na cabeça', async () => {

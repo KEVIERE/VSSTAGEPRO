@@ -1,28 +1,33 @@
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { useStore } from '@/store';
 import { audioEngine } from '@/lib/audioEngine';
+import { frameClock, useFrame } from '@/lib/frameClock';
 
 /** Largura da área que pega o cursor com o mouse: estreita, para não tapar as bordas dos clipes. */
 const GRAB_PX = 7;
 
 export default function Playhead({ songId, onGrab }: { songId: string; onGrab?: (e: ReactPointerEvent<HTMLElement>) => void }) {
   const ref = useRef<HTMLDivElement>(null);
+  const shown = useRef('');
 
-  useEffect(() => {
-    let raf = 0;
-    const tick = () => {
-      const st = useStore.getState();
-      const live = st.transport.isPlaying && st.transport.currentSongId === songId && audioEngine.isRunning() && !audioEngine.isUserSeeking();
-      const t = live ? audioEngine.getHeardTime() : st.transport.currentTime;
-      // Posição em segundos vezes o zoom da variável CSS do conteúdo (--vs-zoom): no zoom o cursor
-      // já sai no lugar certo no mesmo quadro (também no zoom ao vivo, que muda só a variável),
-      // sem esperar este rAF nem reiniciar o laço.
-      if (ref.current) ref.current.style.transform = `translateX(calc(var(--vs-zoom) * ${Math.max(0, t)}px))`;
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [songId]);
+  // Relógio de quadro único (src/lib/frameClock.ts): anda a cada quadro com a música tocando e,
+  // parado, acorda só quando o transporte muda (Stop, cursor arrastado ou levado pelo atalho).
+  // Antes o cursor tinha um requestAnimationFrame próprio que rodava todo quadro, até parado. Com a
+  // timeline escondida pelo Modo Show ele nem assina; ao voltar, o primeiro quadro já o põe no lugar.
+  useFrame(() => {
+    const st = useStore.getState();
+    const live = st.transport.isPlaying && st.transport.currentSongId === songId && audioEngine.isRunning() && !audioEngine.isUserSeeking();
+    const t = live ? audioEngine.getHeardTime() : st.transport.currentTime;
+    // Posição em segundos vezes o zoom da variável CSS do conteúdo (--vs-zoom): no zoom o cursor
+    // já sai no lugar certo no mesmo quadro (também no zoom ao vivo, que muda só a variável),
+    // sem esperar o próximo quadro nem reiniciar o laço.
+    const next = `translateX(calc(var(--vs-zoom) * ${Math.max(0, t)}px))`;
+    if (!ref.current || next === shown.current) return;
+    shown.current = next;
+    ref.current.style.transform = next;
+  });
+  // outra música na timeline: o cursor vai para o lugar dela já no primeiro quadro
+  useEffect(() => { shown.current = ''; frameClock().wake(); }, [songId]);
 
   const under = (e: { clientX: number; clientY: number }) =>
     document.elementsFromPoint(e.clientX, e.clientY).find((el) => !ref.current?.contains(el)) ?? null;

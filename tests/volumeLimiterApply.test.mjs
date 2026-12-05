@@ -30,7 +30,7 @@ const STUBS = {
     'export const clearAudioLibrary = () => { sources.clear(); cleared.forEach((f) => f()); };',
   ].join('\n'),
   '@/lib/readyStore': 'export const setSourceTagResolver = () => {}; export const tagSource = () => {};',
-  '@/lib/backgroundGate': 'export const acquireBackgroundTurn = async () => ({ release() {}, shouldStop: () => false, stale: () => false });',
+  '@/lib/backgroundGate': 'export const acquireBackgroundTurn = async () => ({ release() {}, shouldStop: () => false, stale: () => false, expired: () => false }); export const backgroundWaitReason = () => null;',
   '@/lib/yieldToUi': 'export const yieldToUi = () => Promise.resolve();',
   '@/lib/trackLevelAnalyzer': 'export const makeReader = (...a) => globalThis.__makeReader(...a);',
 };

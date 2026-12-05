@@ -8,7 +8,7 @@ import { keptAssetIndex, packageTrailer, readPackageTail, TRAILER_SIZE, VSC_MAGI
 import { desktopFile, desktopFilePath, desktopProjects, locateDesktopPath, sameFileVersion } from '@/lib/desktopProjectFiles';
 import { extraManifestFields, projectExtras, type ProjectExtraAsset } from '@/lib/projectHooks';
 import { isBlobUrl } from '@/lib/clipBlobUrls';
-import { pruneTrackLevels } from '@/lib/trackLevelCache';
+import { adoptSourceIds, cacheableSource, knownSourceId, pruneTrackLevels } from '@/lib/trackLevelCache';
 
 type ProgressFn = (msg: string) => void;
 
@@ -68,7 +68,8 @@ export type SavedManifest = {
   userGroups?: ProjectState['userGroups'];
   /** Pads do Modo Show (os sons vão como áudios do pacote, "pad:N"). */
   samplePads?: import('@/lib/samplePads').SavedPads;
-  assets?: Array<{ clipId: string; path: string; offset: number; size: number }>;
+  /** Índice dos áudios no .vss; `sid` (opcional) é a identidade do conteúdo gravado byte a byte. */
+  assets?: PackageAsset[];
 };
 
 export type SaveTarget =
@@ -93,8 +94,34 @@ const VSC_EXT = '.vsc';
 const packageSlices = new WeakMap<Blob, { file: File; begin: number; size: number }>();
 
 // O que foi gravado por último, para o ⌘S sem mudança nenhuma não gravar nada. `version` diz qual
-// arquivo e em que estado ele ficou (se mudar no disco, grava de novo).
-let lastSaved: { version: string; json: string } | null = null;
+// arquivo e em que estado ele ficou (se mudar no disco, grava de novo); `index`, o índice dos
+// áudios que foi no texto (veja sameAsSaved).
+let lastSaved: { version: string; json: string; index?: PackageAsset[] } | null = null;
+
+/**
+ * O ⌘S sem mudança ("Nada mudou"): o mesmo arquivo, no mesmo estado, e o mesmo texto do último
+ * salvar. A identidade de um áudio (`sid`) lida depois do último salvar (a janela do Controle de
+ * volume confere os arquivos) não conta como mudança: ela é opcional e vai junto no próximo salvar
+ * de verdade. Só nesse caso o texto é montado de novo, com o índice de antes, para comparar.
+ */
+function sameAsSaved(version: string, json: string, index: ReadonlyArray<PackageAsset>, rebuild: (index: PackageAsset[]) => string): boolean {
+  const saved = lastSaved;
+  if (!saved || saved.version !== version) return false;
+  if (saved.json === json) return true;
+  const was = saved.index;
+  if (!was || was.length !== index.length) return false;
+  let newSid = false;
+  for (let i = 0; i < index.length; i++) {
+    const a = index[i];
+    const b = was[i];
+    if (a.clipId !== b.clipId || a.path !== b.path || a.offset !== b.offset || a.size !== b.size) return false;
+    if (a.sid === b.sid) continue;
+    // identidade trocada ou sumida não é só leitura nova: grava
+    if (b.sid !== undefined) return false;
+    newSid = true;
+  }
+  return newSid && rebuild(was) === saved.json;
+}
 
 function sanitize(name: string): string {
   return (name || '').replace(/[/\\:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'Sem Nome';
@@ -424,6 +451,23 @@ async function assetData(a: AssetPlan, extra?: ProjectExtraAsset): Promise<Blob 
   return data;
 }
 
+/**
+ * A identidade do conteúdo para o índice do .vss (`sid`): só quando o que vai para o arquivo é o
+ * próprio arquivo do clipe, byte a byte, e a identidade dele já foi lida. Áudio refeito a partir
+ * da memória (assetData) é outro arquivo e não leva. Ao abrir ou depois de salvar, o pedaço novo
+ * herda a identidade e a medida do Controle de volume continua valendo sem conferir de novo.
+ */
+function verbatimSid(clipId: string, data: Blob | null | undefined): { sid?: string } {
+  if (!data || data.size === 0 || data !== getClipSource(clipId)) return {};
+  const id = knownSourceId(data);
+  return cacheableSource(id) ? { sid: id } : {};
+}
+
+/** Os pedaços recém-lidos de um .vss herdam a identidade que o índice traz (só a que confere). */
+function adoptIndexIds(index: ReadonlyArray<PackageAsset>, sources: ReadonlyMap<string, Blob>): void {
+  adoptSourceIds(index.map((a) => [sources.get(a.clipId), a.sid] as const));
+}
+
 /** Áudios de fora das músicas (os sons dos pads), no formato dos áudios das faixas. */
 function extraAssets(): Array<{ plan: AssetPlan; extra: ProjectExtraAsset }> {
   return projectExtras().flatMap((x) => x.assets()).map((extra) => ({
@@ -659,7 +703,7 @@ async function writePackage(
     if (!data || size === 0) {
       missingCount++;
     }
-    index.push({ clipId: a.clip.id, path: a.relPath, offset, size });
+    index.push({ clipId: a.clip.id, path: a.relPath, offset, size, ...verbatimSid(a.clip.id, data) });
     if (data) await write(data);
     offset += size;
   }, signal);
@@ -708,6 +752,8 @@ async function slicesFromIndex(file: File, written: WrittenIndex): Promise<Map<s
     packageSlices.set(slice, { file, begin, size: a.size });
     sources.set(a.clipId, slice);
   }
+  // os mesmos bytes que acabaram de ser gravados: a identidade já lida passa para o pedaço novo
+  adoptIndexIds(written.index, sources);
   return sources;
 }
 
@@ -802,7 +848,7 @@ function keptAssets(state: ProjectState, fromThisFile: (file: File) => boolean):
     const from = src ? packageSlices.get(src) : undefined;
     // o pedaço precisa ser deste mesmo arquivo, do jeito que ele está no disco agora
     if (!from || !fromThisFile(from.file)) return null;
-    kept.push({ clipId: a.clip.id, path: a.relPath, begin: from.begin, size: from.size });
+    kept.push({ clipId: a.clip.id, path: a.relPath, begin: from.begin, size: from.size, ...verbatimSid(a.clip.id, src) });
   }
   for (const { plan, extra } of extraAssets()) {
     const src = extra.current();
@@ -827,8 +873,9 @@ function splitAssets(state: ProjectState, fromThisFile: (file: File) => boolean)
   const place = (plan: AssetPlan, src: Blob | null | undefined, extra?: ProjectExtraAsset) => {
     plans.push(plan);
     const from = src ? packageSlices.get(src) : undefined;
-    if (from && fromThisFile(from.file)) kept.push({ clipId: plan.clip.id, path: plan.relPath, begin: from.begin, size: from.size });
-    else fresh.push({ plan, extra });
+    if (from && fromThisFile(from.file)) {
+      kept.push({ clipId: plan.clip.id, path: plan.relPath, begin: from.begin, size: from.size, ...(extra ? {} : verbatimSid(plan.clip.id, src)) });
+    } else fresh.push({ plan, extra });
   };
   for (const a of planAssets(state).flatMap((p) => p.assets)) place(a, getClipSource(a.clip.id));
   for (const { plan, extra } of extraAssets()) place(plan, extra.current(), extra);
@@ -861,7 +908,7 @@ async function writeTailToHandle(state: ProjectState, handle: FileSystemFileHand
   const index = plan && keptAssetIndex(plan.kept, tail);
   if (!plan || !index) return false;
   const json = tailManifestJson(state, stripProjectExt(handle.name), plan.assets, index);
-  if (lastSaved?.version === handleVersion(file) && lastSaved.json === json) return 'unchanged';
+  if (sameAsSaved(handleVersion(file), json, index, (was) => tailManifestJson(state, stripProjectExt(handle.name), plan.assets, was))) return 'unchanged';
 
   checkCancelled(signal);
   onProgress(TAIL_PROGRESS);
@@ -878,7 +925,7 @@ async function writeTailToHandle(state: ProjectState, handle: FileSystemFileHand
     await ws.abort().catch(() => undefined);
     throw err;
   }
-  lastSaved = { version: handleVersion(await handle.getFile()), json };
+  lastSaved = { version: handleVersion(await handle.getFile()), json, index };
   return { size, manifestStart: tail.manifestStart, index };
 }
 
@@ -901,7 +948,7 @@ async function writeTailToPath(state: ProjectState, target: { path: string; name
   const index = plan && keptAssetIndex(plan.kept, tail);
   if (!plan || !index) return false;
   const json = tailManifestJson(state, stripProjectExt(target.name), plan.assets, index);
-  if (lastSaved?.version === pathVersion(target.path, info) && lastSaved.json === json) return 'unchanged';
+  if (sameAsSaved(pathVersion(target.path, info), json, index, (was) => tailManifestJson(state, stripProjectExt(target.name), plan.assets, was))) return 'unchanged';
 
   checkCancelled(signal);
   onProgress(TAIL_PROGRESS);
@@ -912,7 +959,7 @@ async function writeTailToPath(state: ProjectState, target: { path: string; name
     manifest: exactBuffer(bytes),
   });
   if (!res.ok) return false;
-  lastSaved = { version: pathVersion(target.path, res), json };
+  lastSaved = { version: pathVersion(target.path, res), json, index };
   return { size: res.size, manifestStart: res.manifestStart, index };
 }
 
@@ -970,7 +1017,7 @@ async function writeAppendToPath(
       // clipe copiado de um áudio novo: grava o áudio uma vez só
       const again = written.get(data);
       if (again) {
-        index.push({ clipId: plan.clip.id, path: plan.relPath, ...again });
+        index.push({ clipId: plan.clip.id, path: plan.relPath, ...again, ...(extra ? {} : verbatimSid(plan.clip.id, data)) });
         continue;
       }
       // áudio que está em outro .vss do disco: o app copia de lá direto
@@ -998,7 +1045,7 @@ async function writeAppendToPath(
       }
       const entry = { offset: pos - VSC_MAGIC.length, size: data.size };
       written.set(data, entry);
-      index.push({ clipId: plan.clip.id, path: plan.relPath, ...entry });
+      index.push({ clipId: plan.clip.id, path: plan.relPath, ...entry, ...(extra ? {} : verbatimSid(plan.clip.id, data)) });
       pos += data.size;
     }
     progress.flush();
@@ -1007,7 +1054,7 @@ async function writeAppendToPath(
     const json = tailManifestJson(state, stripProjectExt(target.name), split.plans, index);
     const bytes = new TextEncoder().encode(json);
     const res = await api.projectAppendClose(open.id, exactBuffer(bytes));
-    lastSaved = { version: pathVersion(target.path, res), json };
+    lastSaved = { version: pathVersion(target.path, res), json, index };
     return { missingCount, written: { size: res.size, manifestStart: res.manifestStart, index } };
   } catch (err) {
     progress.cancel();
@@ -1039,6 +1086,14 @@ async function moveSourcesToPath(state: ProjectState, opened: File, filePath: st
     }
     return slice;
   };
+  // mesmo arquivo, mesmo começo e tamanho: a identidade já lida vai junto (antes de trocar a fonte)
+  const sameBytes: Array<readonly [Blob, string | null]> = [];
+  for (const c of state.clips) {
+    const src = getClipSource(c.id) ?? null;
+    const slice = move(src);
+    if (slice && src) sameBytes.push([slice, knownSourceId(src)]);
+  }
+  adoptSourceIds(sameBytes);
   for (const c of state.clips) {
     const slice = move(getClipSource(c.id));
     if (slice) registerClipSource(c.id, c.songId, slice);
@@ -1089,7 +1144,7 @@ async function writePackageToPath(state: ProjectState, filePath: string, project
     }, signal);
     checkCancelled(signal);
     const closed = await api.projectWriteClose(id);
-    lastSaved = { version: pathVersion(filePath, closed), json: res.json };
+    lastSaved = { version: pathVersion(filePath, closed), json: res.json, index: res.written.index };
     return { missingCount: res.missingCount, written: res.written };
   } catch (err) {
     await api.projectWriteAbort(id).catch(() => undefined);
@@ -1184,7 +1239,7 @@ export async function quickSave(state: ProjectState, target: SaveTarget, onProgr
       return { missingCount: 0, slowHint };
     }
     const { missingCount, json, written } = await writePackageToHandle(state, target.handle, onProgress, signal);
-    lastSaved = { version: handleVersion(await target.handle.getFile()), json };
+    lastSaved = { version: handleVersion(await target.handle.getFile()), json, index: written.index };
     await rebindPackageSources(state, target.handle, written);
     return { missingCount, slowHint };
   }
@@ -1294,6 +1349,8 @@ export async function readPackage(file: File, onProgress: ProgressFn, compact = 
     packageSlices.set(slice, { file, begin, size: a.size });
     sources.set(a.clipId, slice);
   }
+  // projeto salvo com a identidade de cada áudio: o Controle de volume não confere os arquivos de novo
+  if (manifest.assets) adoptIndexIds(manifest.assets, sources);
   onProgress(`Projeto aberto (${sources.size} áudios).`);
   return { manifest, sources };
 }

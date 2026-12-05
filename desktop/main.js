@@ -14,6 +14,7 @@ const { initAntiTamper, getHardwareIdAsync } = require('./antiTamper');
 const licenseCache = require('./licenseCache');
 const { deviceInfo } = require('./deviceInfo');
 const { GoogleAuthFlow } = require('./googleAuth');
+const { createLyricsWavFiles } = require('./lyricsWavFiles');
 
 // Módulos de IA, voz e letra: carregam na primeira vez que a tela pede, não antes da abertura
 // aparecer (antes eram lidos e compilados todos antes da splash). Cada um recebe a preparação
@@ -422,7 +423,7 @@ function fromDirector(event) {
 }
 
 /** Pedidos que ocupam o computador com IA. */
-const HEAVY = new Set(['separateStemsLocal', 'separateDrumPieces', 'structureAnalyze', 'lyricsTranscribe', 'maestroClonePrepare', 'maestroSpeak', 'maestroCountPackEnsure', 'maestroPinPhrase']);
+const HEAVY = new Set(['separateStemsLocal', 'separateDrumPieces', 'structureAnalyze', 'lyricsTranscribe', 'lyricsTranscribeFile', 'maestroClonePrepare', 'maestroSpeak', 'maestroCountPackEnsure', 'maestroPinPhrase']);
 let heavyJobs = 0;
 function handle(name, fn) {
   ipcMain.handle(`local:${name}`, async (event, ...args) => {
@@ -505,7 +506,7 @@ handle('openAction', async (action) => {
 });
 
 handle('exportPickFolder', (title) => exportFiles.pickFolder(win, title));
-handle('exportPickFile', (name) => exportFiles.pickFile(win, name));
+handle('exportPickFile', (name, kind) => exportFiles.pickFile(win, name, kind));
 handle('exportWrite', (id, rel, data) => exportFiles.writeFile(id, rel, data));
 handle('exportFreeSpace', (id) => exportFiles.freeSpace(id));
 handle('exportReveal', (id, rel) => exportFiles.reveal(id, rel));
@@ -513,6 +514,16 @@ handle('exportStreamOpen', (id, rel) => exportFiles.streamOpen(id, rel));
 handle('exportStreamAppend', (streamId, chunk) => exportFiles.streamAppend(streamId, chunk));
 handle('exportStreamClose', (streamId) => exportFiles.streamClose(streamId));
 handle('exportStreamAbort', (streamId) => exportFiles.streamAbort(streamId));
+// PDF do show: a tela manda o HTML pronto (src/lib/showPdf.ts) e recebe o PDF, as folhas do PDF
+// de verdade e a distribuição que a prévia monta igual (ver showPdf.js); o arquivo é gravado pelo
+// exportPickFile + exportWrite de sempre
+handle('showPdfRender', async (html) => {
+  const r = await require('./showPdf').renderShowPdf(html);
+  return {
+    data: r.data, pages: r.pages, sheets: r.sheets, scale: r.scale, cols: r.cols, head: r.head,
+    plan: r.plan, splitBlocks: r.splitBlocks, overflow: r.overflow,
+  };
+});
 // Projeto .vss pelo caminho do arquivo (salvar só a letra troca só o fim do arquivo)
 handle('projectPickOpen', () => projectFiles.pickOpen(win));
 handle('projectPickSave', (name) => projectFiles.pickSave(win, name));
@@ -590,7 +601,14 @@ handle('maestroVoicePlaying', (playing) => {
 // Leitor de letra (repertório do produtor): roda no Mac, sem internet e sem custo.
 handle('lyricsReaderStatus', () => lyricsReader().status());
 handle('lyricsReaderPrepare', () => lyricsReader().prepare());
-handle('lyricsTranscribe', (wav, opts) => lyricsReader().transcribe(wav, { separate: !!opts?.separate }));
+// os bytes do WAV numa mensagem só (tela antiga); um caminho vindo da tela não é aceito aqui
+handle('lyricsTranscribe', (wav, opts) => (typeof wav === 'string' ? { why: 'bad_input' } : lyricsReader().transcribe(wav, { separate: !!opts?.separate })));
+// O WAV em partes de 1 a 2 MB (ver lyricsWavFiles.js): a mensagem única de dezenas de MB segurava
+// a tela. O arquivo temporário fica aqui; a tela só conhece o código dele.
+const lyricsWav = createLyricsWavFiles();
+handle('lyricsWavBegin', () => lyricsWav.begin());
+handle('lyricsWavPart', (id, data) => lyricsWav.part(String(id), data));
+handle('lyricsTranscribeFile', (id, opts) => lyricsWav.withFile(String(id), (file) => lyricsReader().transcribe(file, { separate: !!opts?.separate })));
 handle('lyricsTranscribeCancel', () => lyricsReader().cancel());
 // Leitor de estrutura (regiões automáticas): a IA ouve a música no computador, sem internet e sem custo.
 handle('structureReaderStatus', () => structureReader().status());
@@ -960,6 +978,13 @@ if (hasSingleInstance) app.whenReady().then(() => {
   setImmediate(() => initAntiTamper());
   licenseCache.startClockWatch();
 
+  // ícone do VS Stage no Dock do programa de teste e id da barra de tarefas do Windows (antes
+  // da primeira janela; ver appIcon.js). Uma falha do ícone nunca impede a janela de abrir.
+  try {
+    require('./appIcon').applyAppIcon(app, require('electron').nativeImage);
+  } catch (e) {
+    problemLog.record('erro_principal', `O ícone do programa não carregou: ${e?.message || e}`, { onde: 'icone' });
+  }
   createSplash();
   createWindow();
   setTimeout(() => finishSplash(true), SPLASH_MAX_MS);
@@ -971,6 +996,11 @@ if (hasSingleInstance) app.whenReady().then(() => {
   // (deixavam o .dmg de ≈400 MB em /tmp para sempre) são apagados sem segurar o principal.
   getHardwareIdAsync().catch(() => {});
   selfUpdate.cleanLeftovers().catch(() => {});
+  // Mac instalado: na primeira abertura de cada versão o programa registra o próprio .app, para o
+  // Dock e o Finder lerem o icon.icns novo logo depois da atualização (ver appIcon.js). Só visual.
+  setTimeout(() => {
+    try { require('./appIcon').refreshInstalledIcon(app).catch(() => {}); } catch { /* só visual */ }
+  }, 10_000).unref?.();
 
   // Voz brasileira do Maestro IA: baixa o modelo uma vez, em silêncio, 1 min depois de abrir
   // (só em Mac com chip Apple; em Intel a fala usa a voz do Mac).
@@ -1008,7 +1038,12 @@ app.on('child-process-gone', (_event, d) => {
   if (/audio/i.test(d.serviceName || d.name || '') && Date.now() - audioRestartAt < 5000) return;
   problemLog.record('queda_processo', `Caiu: ${d.name || d.type}${d.serviceName ? ` (${d.serviceName})` : ''}, motivo ${d.reason}.`, { tipo: d.type, motivo: d.reason, codigo: d.exitCode, servico: d.serviceName || null });
 });
-app.on('render-process-gone', (_event, _wc, d) => {
+app.on('render-process-gone', (_event, wc, d) => {
+  // a janela escondida do PDF do show é outra página: a queda dela não é a da tela do programa
+  if (require('./showPdf').isShowPdfContents(wc)) {
+    problemLog.record('queda_processo', `A página do PDF do show caiu, motivo ${d.reason}.`, { tipo: 'pdf_show', motivo: d.reason, codigo: d.exitCode });
+    return;
+  }
   problemLog.record('queda_processo', `A tela do programa caiu, motivo ${d.reason}.`, { tipo: 'tela', motivo: d.reason, codigo: d.exitCode });
 });
 process.on('uncaughtException', (err) => {
@@ -1048,4 +1083,6 @@ app.on('before-quit', (event) => {
     clearTimeout(share.timer);
     if (share.dir) { try { fs.rmSync(share.dir, { recursive: true, force: true }); } catch { /* fica no /tmp */ } }
   }
+  // WAV da letra que chegou pela metade (o programa fechou no meio do envio)
+  lyricsWav.dropAllSync();
 });

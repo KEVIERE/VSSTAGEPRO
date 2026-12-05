@@ -372,10 +372,21 @@ test('avisos do limitador, rodapé, resultado e andamento do Aplicar com o nome 
   assert.equal(T.applyingLine(violoes, a({})), 'Aplicando nos Violões: 2 de 5 músicas · Asa Branca · gravando a versão limitada · faltam cerca de 2 min');
   assert.equal(T.applyingLine(violoes, a({ phase: 'reading', etaSec: null })), 'Aplicando nos Violões: 2 de 5 músicas · Asa Branca · lendo o original');
   assert.equal(T.applyingLine(violoes, a({ phase: 'checking', etaSec: 20 })), 'Aplicando nos Violões: 2 de 5 músicas · Asa Branca · conferindo o pico · falta menos de 1 min');
+  // espera longa: o mesmo texto da análise (o motivo certo), no lugar da fase
   assert.equal(
     T.applyingLine(guia, a({ done: 0, total: 3, song: null, phase: 'waiting', waiting: 'busy', etaSec: null })),
-    'Aplicando na Guia: 1 de 3 músicas · esperando a vez: o programa está ocupado',
+    'Aplicando na Guia: 1 de 3 músicas · esperando a vez (outro trabalho do programa na frente)',
   );
+  assert.equal(
+    T.applyingLine(guia, a({ done: 0, total: 3, song: null, phase: 'waiting', waiting: 'show', etaSec: null })),
+    'Aplicando na Guia: 1 de 3 músicas · esperando a vez (a música vem primeiro)',
+  );
+  assert.equal(T.applyingLine(guia, a({ done: 0, total: 3, song: null, phase: 'waiting', etaSec: null })), 'Aplicando na Guia: 1 de 3 músicas · esperando a vez');
+  assert.equal(T.withWaitTag('Analisando os Violões: 5 de 25 músicas', 'busy'), `Analisando os Violões: 5 de 25 músicas · ${T.WAIT_TURN_TAG}`);
+  assert.equal(T.withWaitTag('x', 'show'), `x · ${T.WAIT_SHOW_TAG}`);
+  assert.equal(T.withWaitTag('x', null), 'x');
+  assert.equal(T.withWaitTag('x', 'play'), 'x', 'tocando tem a linha própria (Pausado)');
+  assert.equal(T.BUSY_LINE, undefined, 'o "programa está ocupado" saiu');
   assert.equal(T.applyingLine(violoes, a({ done: 5, song: null, phase: null, etaSec: null })), 'Aplicando nos Violões: 5 de 5 músicas');
   assert.equal(T.APPLYING_LINE, 'Aplicando: espere terminar ou cancele.');
 });
@@ -411,11 +422,12 @@ test('nenhum texto com travessão', () => {
     all.push(T.heavyLimitLine(t, ['A'], true), T.heavyLimitLine(t, ['A', 'B'], false), T.appliedLimitLine(t, 3, 2, 1, '⌘Z'));
     all.push(T.nothingAppliedLine(t), T.originalTitle(t, null, -0.01), T.originalTitle(t, { name: 'A', folder: 'B' }, -0.03));
     all.push(T.applyingLine(t, { done: 0, total: 2, song: 'A', phase: 'waiting', waiting: 'busy', etaSec: 90 }));
+    all.push(T.applyingLine(t, { done: 0, total: 2, song: 'A', phase: 'waiting', waiting: 'show', etaSec: 90 }));
   }
   all.push(T.FORCE_KEY, T.UNFORCE_KEY, T.FORCE_TITLE, T.UNFORCE_TITLE, T.PEAK_NO_REFERENCE_LINE, T.APPLYING_LINE);
   all.push(T.limitNote(0.02), T.limitedNowNote(7), T.forcedNote(-0.01, true), T.overAfterNote(-0.02), T.cappedNote(0, 0.01, true));
   all.push(T.notAdjustedLine(2, 'x'), T.NOW_TITLE, T.WILL_TITLE, T.GAIN_TITLE, T.LIMIT_NOW_TITLE, T.WILL_LIMIT_TITLE, T.NO_ORIGINAL_TITLE);
-  all.push(T.PAUSED_LINE, T.BUSY_LINE, T.CHOOSE_TARGET_LINE, T.STOP_TO_APPLY_LINE, T.LOCKED_LINE, T.WAITING_ROW, T.MEASURING_ROW, T.STALE_ROW);
+  all.push(T.PAUSED_LINE, T.WAIT_TURN_TAG, T.WAIT_SHOW_TAG, T.CHOOSE_TARGET_LINE, T.STOP_TO_APPLY_LINE, T.LOCKED_LINE, T.WAITING_ROW, T.MEASURING_ROW, T.STALE_ROW);
   all.push(T.IDENTIFYING_ROW, T.REMEASURING_TAG, T.UNDO_HINT, T.UNDO_GONE_HINT, T.LEVEL_MATCH_STOP_LINE, T.limitTag('peak'), T.limitTag('boost'));
   all.push(T.restoredChildLine('A', 'B', 2, '⌘Z'), T.restoreChildHint('A', 'B'), T.outPeakTitle('A', 'B', false), T.targetRangeLine(-70, -1, 'peak'));
   for (const s of all) {

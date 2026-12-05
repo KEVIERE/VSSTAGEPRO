@@ -18,6 +18,7 @@ import { barBeatLabel, songGrid } from '@/lib/grid';
 import { formatRegionTime } from '@/lib/regions';
 import type { MaestroVoiceStatus } from '@/lib/localNetwork';
 import { useFitOnScreen } from '@/lib/useFitOnScreen';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 export type CountInTarget = { kind: 'new'; start: number } | { kind: 'edit'; group: string };
 
@@ -86,6 +87,9 @@ export default function CountInDialog({ song, target, onClose, onSpeech }: Count
   const fit = useFitOnScreen(panelRef);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  // Modo Show aberto com a janela aberta: fecha (o desmontar para a consulta de 2 s abaixo).
+  // Escondida, ela seguia tomando o Esc do Modo Show e voltava aberta depois.
+  useCloseWhenHidden(() => closeRef.current());
 
   // acompanha o download da voz enquanto a janela está aberta
   useEffect(() => {

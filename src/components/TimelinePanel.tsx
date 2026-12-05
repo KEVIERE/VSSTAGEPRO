@@ -7,8 +7,8 @@ import { runConsolidateMaestroIa } from '@/lib/maestroConsolidate';
 import SaveCancelButton from '@/components/SaveCancelButton';
 import AiRouteSuggestion from '@/components/AiRouteSuggestion';
 import { memo, useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
-import { createPortal, flushSync } from 'react-dom';
-import { anchoredScroll, clampZoom, pastEndReach, previewLow, previewTarget, reachWidthFor, thumbGeometry, timelineWidthFor, visibleWindow, zoomOutWindow } from '@/lib/zoomPreview';
+import { flushSync } from 'react-dom';
+import { anchoredScroll, clampZoom, pastEndReach, previewLow, previewTarget, reachWidthFor, scrollAfterShow, thumbGeometry, timelineWidthFor, visibleWindow, zoomOutWindow, type ShownScroll } from '@/lib/zoomPreview';
 import { cancelImport } from '@/lib/importManager';
 import { audioEngine } from '@/lib/audioEngine';
 import { audioRecorder, saveRecordingToMaestro, type MaestroInput } from '@/lib/audioRecorder';
@@ -58,6 +58,8 @@ import { OfTrackLabel, ofTrackColor } from '@/components/OficinaPieces';
 import { AnEdgeMeter, AnVolumeKnob } from '@/components/AnalogPieces';
 import { shortcutLabel, useCommand, useShortcutLabel } from '@/lib/shortcuts/runtime';
 import MetronomeIcon from '@/components/MetronomeIcon';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden, usePanelActive } from '@/lib/panelScope';
 
 /**
  * A coluna dos nomes das faixas e a régua de cima seguem a rolagem da timeline pelo próprio
@@ -717,6 +719,9 @@ const TrackRow = memo(function TrackRow({ track: trackProp, depth = 0, expanded 
 /** Menu do espaço vazio da coluna das faixas: só "Novo multigrupo...". */
 function NewUserGroupMenu({ x, y, onClose }: { x: number; y: number; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Modo Show aberto com o menu aberto: fecha (escondido, seguiria tomando o Esc do Modo Show e
+  // voltaria aberto ao sair dele)
+  useCloseWhenHidden(onClose);
   useEffect(() => {
     const down = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) onClose(); };
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); onClose(); } };
@@ -983,6 +988,8 @@ function FadeHandle({
 
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // menu da curva aberto e Modo Show aberto: fecha (só escuta com o menu aberto)
+  useCloseWhenHidden(() => setMenuPos(null), menuPos !== null);
   // Largura em segundos no estilo (var(--vs-zoom)): o zoom não re-renderiza o fade. Do zoom só
   // interessa se a largura passa de 1 px (máscara) e de 2 px (linha), como antes.
   const fadeSec = Math.max(0, Math.min(playLength, seconds));
@@ -1153,7 +1160,8 @@ function FadeHandle({
           {/* Menu de Contexto ao clicar com botão direito na linha do Fade. No <body>: dentro do
               clipe, o filtro do clipe selecionado ou mudo virava a referência do position: fixed e o
               overflow do clipe cortava o menu (abria fora do lugar). */}
-          {menuPos && createPortal(
+          {menuPos && (
+            <PanelPortal>
             <div
               ref={menuRef}
               className="fixed z-[400] py-1.5 bg-[#13141a] border border-white/20 rounded-xl shadow-2xl text-xs text-white min-w-[210px] animate-[fadeIn_100ms_ease-out]"
@@ -1192,8 +1200,8 @@ function FadeHandle({
                   {curve === opt.id && <Check size={14} className="text-logic-lcd-green shrink-0 ml-2" />}
                 </button>
               ))}
-            </div>,
-            document.body,
+            </div>
+            </PanelPortal>
           )}
         </>
       )}
@@ -1644,6 +1652,8 @@ const TimelineHorizontalScrollbar = memo(function TimelineHorizontalScrollbar({
     if (!el) return;
     const update = () => {
       if (paused?.()) return;
+      // timeline escondida pelo Modo Show (sem tamanho): fica o desenho de antes até ela voltar
+      if (el.clientWidth === 0) return;
       geoRef.current = { scrollLeft: el.scrollLeft, clientWidth: el.clientWidth, scrollWidth: el.scrollWidth };
       paint();
     };
@@ -1656,6 +1666,8 @@ const TimelineHorizontalScrollbar = memo(function TimelineHorizontalScrollbar({
       window.removeEventListener('resize', update);
     };
   }, [scrollRef, headerWidth, timelineWidth, paused, paint]);
+  // saída do Modo Show: a janela pode ter mudado de tamanho no show; o controle confere antes de pintar
+  const updateNow = useCallback(() => updateRef.current(), []);
 
   // A área visível da timeline (exclusiva das faixas) e a proporção do controle, na hora do gesto
   const barGeometry = () => {
@@ -1798,6 +1810,7 @@ const TimelineHorizontalScrollbar = memo(function TimelineHorizontalScrollbar({
           </div>
         ))}
       </div>
+      <WhenShownAgain onShown={updateNow} />
     </div>
   );
 });
@@ -2000,6 +2013,20 @@ function DragGuides() {
  * rolável), chama `onCommit`. Fica no fim do painel: roda depois dos desenhos daquela mudança, como
  * o efeito do painel fazia quando ele redesenhava inteiro a cada rolagem.
  */
+/**
+ * Chama `onShown` no layout (antes da pintura) quando esta parte da tela volta a aparecer depois
+ * de ficar escondida pelo Modo Show. Só este pedaço redesenha na troca, não o painel inteiro.
+ */
+function WhenShownAgain({ onShown }: { onShown: () => void }) {
+  const active = usePanelActive();
+  const was = useRef(active);
+  useLayoutEffect(() => {
+    if (active && !was.current) onShown();
+    was.current = active;
+  }, [active, onShown]);
+  return null;
+}
+
 function AfterVisibleCommit({ onCommit }: { onCommit: () => void }) {
   const visible = useTimelineVisible();
   useLayoutEffect(() => { onCommit(); }, [visible, onCommit]);
@@ -2751,17 +2778,36 @@ function TimelinePanel() {
   const headerZoomRef = useRef<HTMLDivElement>(null);
   const contentZoomRef = useRef<HTMLDivElement>(null);
 
+  // Última rolagem com a timeline à vista, e de qual música. No Modo Show a timeline fica montada e
+  // escondida (display: none, sem tamanho) e o navegador pode zerar a rolagem; na volta ela é
+  // reposta daqui (scrollAfterShow: trocou de música no show, a horizontal volta ao começo).
+  const lastScroll = useRef<ShownScroll>({ left: 0, top: 0, songId: null });
+  const songIdRef = useRef<string | null>(song?.id ?? null);
+  songIdRef.current = song?.id ?? null;
   // Quantizado para só re-renderizar quando a janela visível muda de bloco. No zoom ao vivo fica
   // parada no zoom de verdade (o quadro grava a dele só nas variáveis CSS, sem render).
   const updateVisible = useCallback(() => {
     const el = scrollRef.current;
     if (!el || liveRef.current) return;
+    // Escondida (Modo Show): sem tamanho, a janela encolheria e as linhas desmontariam os clipes à
+    // toa. A janela de antes fica guardada e vale de novo na volta.
+    if (el.clientWidth === 0) return;
+    lastScroll.current = { left: el.scrollLeft, top: el.scrollTop, songId: songIdRef.current };
     setTimelineVisible(visibleWindow(el.scrollLeft, el.clientWidth, VIEW_MARGIN_PX));
     // e a faixa vertical (com uma tela de folga): as trilhas longe da tela ficam sem clipes montados
     setTimelineRows(rowsWindow(el.scrollTop, el.clientHeight));
   }, []);
-  // Painel fechado (Modo Show, outra tela): a faixa vertical volta a "não medida"; ao abrir de novo
-  // a rolagem começa do topo e a primeira medida chega logo depois de montar.
+  // Trocou de música com a timeline à vista (sem rolar, sem evento de rolagem): a rolagem guardada
+  // passa a ser desta música. Na volta do Modo Show o WhenShownAgain (filho, o efeito dele roda
+  // antes deste) já comparou com a música de antes de esconder.
+  const shownSongId = song?.id ?? null;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientWidth === 0) return;
+    lastScroll.current = { left: el.scrollLeft, top: el.scrollTop, songId: shownSongId };
+  }, [shownSongId]);
+  // Painel desmontado (o programa fechando a tela do diretor): a faixa vertical volta a "não medida".
+  // O Modo Show não desmonta mais a timeline: rolagem, pastas recolhidas e janela ficam como estavam.
   useEffect(() => () => setTimelineRows(null), []);
 
   /**
@@ -2779,7 +2825,8 @@ function TimelinePanel() {
   const applyFollowRange = useCallback(() => {
     const el = scrollRef.current;
     const root = timelinePanelRef.current;
-    if (!el || !root) return;
+    // escondida pelo Modo Show: sem tamanho, o caminho iria a 0 e voltaria (a volta confere de novo)
+    if (!el || !root || el.clientWidth === 0) return;
     const x = Math.max(0, el.scrollWidth - el.clientWidth);
     const y = Math.max(0, el.scrollHeight - el.clientHeight);
     // O caminho da régua vai na própria régua: no zoom ao vivo ele muda a cada quadro, e no painel
@@ -2809,6 +2856,22 @@ function TimelinePanel() {
       trackHeadersRef.current.scrollTop = el.scrollTop;
     }
   }, [applyFollowRange]);
+
+  /**
+   * A timeline voltou a aparecer (saída do Modo Show). Roda no layout, antes da pintura e antes
+   * dos efeitos do painel: põe a rolagem de antes (se o navegador zerou) e confere a janela e o
+   * caminho da coluna dos nomes com o tamanho de agora (a janela pode ter mudado no show). A música
+   * já é a de agora (o mesmo desenho que mostra a timeline leu a store de novo).
+   */
+  const restoreAfterShow = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientWidth === 0) return;
+    const { left, top } = scrollAfterShow(lastScroll.current, songIdRef.current);
+    if (el.scrollLeft !== left) el.scrollLeft = left;
+    if (el.scrollTop !== top) el.scrollTop = top;
+    syncHeaders();
+    updateVisible();
+  }, [syncHeaders, updateVisible]);
 
   // Rolar com dois dedos (pad) na coluna dos nomes: a rolagem é sempre a da timeline. Este é o
   // único ouvinte da rolagem da timeline (antes havia também o onScroll do React, que fazia o mesmo
@@ -3434,6 +3497,9 @@ function TimelinePanel() {
 
   return (
     <div ref={timelinePanelRef} className={`flex flex-col h-full bg-logic-bg flex-1 min-w-0 relative ${FOLLOW_SCROLL_CSS ? 'timeline-follow-scope' : ''}`}>
+      {/* Saída do Modo Show: rolagem, janela e caminho da coluna dos nomes de volta, antes de pintar.
+          Primeiro filho: roda antes do controle da barra de rolagem, que lê a rolagem já reposta. */}
+      <WhenShownAgain onShown={restoreAfterShow} />
       <div className="flex bg-logic-bg-deep border-b border-logic-border-dark">
         <div className="flex flex-col border-r border-logic-border-dark shrink-0" style={{ width: `${HEADER_W}px` }}>
           {/* Ações rápidas: teclas de mesa (Dividir, Medley, Regiões) */}
@@ -3846,6 +3912,8 @@ function ManualTempoPopover({ point, onClose, onApply, onRemove }: {
 }) {
   const [value, setValue] = useState(String(Math.round((point.existingBpm ?? 120) * 10) / 10));
   const ref = useRef<HTMLDivElement>(null);
+  // Modo Show aberto com a janelinha aberta: fecha (escondida, voltaria aberta ao sair dele)
+  useCloseWhenHidden(onClose);
 
   useEffect(() => {
     const handleDown = (e: MouseEvent) => {

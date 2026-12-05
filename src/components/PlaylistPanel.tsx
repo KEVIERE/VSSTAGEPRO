@@ -9,10 +9,10 @@ import { getPadsState, subscribePads, togglePadsPanel } from '@/lib/samplePads';
 import { formatTime, toneLabel, bpmLabel } from '@/components/ShowRundown';
 import { SongAdjuster } from '@/components/AdjustmentsTower';
 import ImportVSDialog from '@/components/ImportVSDialog';
-import { SectionPads } from '@/components/SectionPads';
+import { SectionKeys, SectionPads } from '@/components/SectionPads';
 import { MedleySlices } from '@/components/MedleySlices';
 import { isMedley, playedDuration } from '@/lib/medley';
-import { useCollapsedRows } from '@/lib/useCollapsedRows';
+import { allRowsClosed, useCollapsedRows } from '@/lib/useCollapsedRows';
 import { groupDroppedEntries, importSongGroups, takeDroppedEntries } from '@/lib/importManager';
 import { getLiveProgressPct } from '@/lib/playProgress';
 import { useLiveFill } from '@/lib/frameClock';
@@ -261,7 +261,11 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
   const isPlaying = useStore((s) => s.transport.isPlaying);
   const transport = { currentSongId: currentSongIdSel, nextSongId: nextSongIdSel, playFlow, isPlaying };
   const songs = useStore((s) => s.songs);
-  const { collapsed: collapsedRows, toggle: toggleRow, setAll: setAllRows } = useCollapsedRows(isPlaying ? currentSongIdSel : null);
+  // O App passa o modo que a tela mostra (ele segue a store em segundo plano): a playlist troca de
+  // largura no mesmo quadro que o resto da tela. Sem o App, lê a store.
+  const playlistMaximized = useStore((s) => maximized ?? s.playlistMaximized);
+  // Modo Show abre com todas as músicas recolhidas; só o clique do usuário abre (nem a que entra no ar)
+  const { expanded: expandedRows, toggle: toggleRow, setAll: setAllRows } = useCollapsedRows(playlistMaximized);
   const playlistVisible = useStore((s) => s.playlistVisible);
   const showBpmTower = useStore((s) => s.showBpmTower);
   const showTunerTower = useStore((s) => s.showTunerTower);
@@ -502,9 +506,6 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
   const currentSongId = transport.currentSongId;
   const nextSongId = transport.nextSongId;
 
-  // O App passa o modo que a tela mostra (ele segue a store em segundo plano): a playlist troca de
-  // largura no mesmo quadro que o resto da tela. Sem o App, lê a store.
-  const playlistMaximized = useStore((s) => maximized ?? s.playlistMaximized);
   const togglePlaylistMaximized = useStore((s) => s.togglePlaylistMaximized);
   // Na troca de modo a largura vai de px para 100% de uma vez: animar refaria o layout da playlist
   // inteira a cada quadro por 200 ms. A animação fica só para quando a largura estreita muda.
@@ -521,7 +522,11 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
   const towerCount = (showBpmTower ? 1 : 0) + (showTunerTower ? 1 : 0);
   const narrowWidth = 360 + towerCount * NARROW_TOWER_W;
   const expandableIds = playlist.filter((p) => hasDetails(songById.get(p.songId))).map((p) => p.songId);
-  const allCollapsed = expandableIds.length > 0 && expandableIds.every((id) => collapsedRows.has(id));
+  const allCollapsed = allRowsClosed(expandedRows, expandableIds);
+  // L e N das partes da música no ar valem com a linha dela recolhida (os pads só aparecem aberta)
+  // e mesmo com a busca escondendo a linha
+  const liveSong = wide && currentIndex >= 0 && currentSongId ? songById.get(currentSongId) : undefined;
+  const liveKeysSong = liveSong && (liveSong.regions?.length ?? 0) > 0 ? liveSong : undefined;
   // teclas pequenas do cabeçalho: acendem quando a função está ligada
   const hdrKey = (lit = '') => `console-key w-6 h-6 flex items-center justify-center shrink-0 disabled:opacity-30 ${lit}`;
 
@@ -553,7 +558,7 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
         isPlayed={currentIndex >= 0 && index < currentIndex}
         countdown={isNext && transport.isPlaying}
         missing={incompleteSongIds.includes(entry.songId)}
-        collapsed={collapsedRows.has(entry.songId)}
+        collapsed={!expandedRows.has(entry.songId)}
         wide={wide}
         wideCols={wideCols}
         showBpmTower={showBpmTower}
@@ -577,6 +582,7 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
       className={`relative flex flex-col h-full bg-logic-bg-panel border-r border-logic-border-dark ${modeJustChanged ? '' : 'transition-[width] duration-200'} ${playlistMaximized ? 'w-full' : 'flex-shrink-0'}`}
       style={playlistMaximized ? undefined : { width: narrowWidth }}
     >
+      {liveKeysSong && <SectionKeys song={liveKeysSong} />}
       {fileDragOver && (
         <div className="pointer-events-none absolute inset-2 z-40 flex flex-col items-center justify-center gap-2 rounded border-2 border-dashed border-logic-accent bg-logic-bg-deep/90 text-logic-text">
           <FolderDown size={28} className="text-logic-accent animate-bounce" />
@@ -612,7 +618,7 @@ function PlaylistPanel({ onOpenAiSeparator, maximized }: { onOpenAiSeparator?: (
           {playlistMaximized && expandableIds.length > 0 && (
             <button
               className={hdrKey()}
-              onClick={() => setAllRows(expandableIds, !allCollapsed)}
+              onClick={() => setAllRows(expandableIds, allCollapsed)}
               title={allCollapsed ? 'Expandir todas as músicas' : 'Recolher todas as músicas'}
             >
               {allCollapsed ? <ChevronsUpDown size={14} /> : <ChevronsDownUp size={14} />}

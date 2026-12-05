@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Mic, X } from 'lucide-react';
 import { LedMeterH } from '@/components/MeterMask';
 import { audioRecorder, listInputAudioDevices, type InputAudioDevice, type MaestroInput } from '@/lib/audioRecorder';
 import { pickDevice, saveMaestroInput, usableChannel } from '@/lib/maestroInput';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 /**
  * Menu do botão do microfone da faixa Maestro: escolhe a placa de áudio e o canal dela (entrada
@@ -55,6 +56,9 @@ export default function MaestroInputMenu({ anchor, input, recording, onChange, o
     return () => { alive = false; };
   }, [devices, input]);
   useEffect(() => () => { if (!audioRecorder.recording) audioRecorder.stopMonitoring(); }, []);
+  // Modo Show aberto com o menu aberto: fecha, e o desmontar acima desliga o monitoramento da
+  // entrada (escondido, o microfone seguia aberto e o medidor lendo, sem ninguém ver)
+  useCloseWhenHidden(onClose);
 
   // posição: embaixo do botão; sobe se não couber
   useLayoutEffect(() => {
@@ -87,7 +91,8 @@ export default function MaestroInputMenu({ anchor, input, recording, onChange, o
   };
   const channel = usableChannel(input.channel, channels);
 
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={menuRef}
       role="dialog"
@@ -172,7 +177,7 @@ export default function MaestroInputMenu({ anchor, input, recording, onChange, o
           <p className="px-2 py-1.5 rounded bg-logic-lcd-amber/15 border border-logic-lcd-amber/40 text-logic-lcd-amber leading-snug">{error}</p>
         )}
       </div>
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }

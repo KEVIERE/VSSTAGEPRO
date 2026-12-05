@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyn
 import { createPortal } from 'react-dom';
 import { LayoutGrid, Loader2, Plus, Repeat, X } from 'lucide-react';
 import { LedMeter } from '@/components/MeterMask';
-import MixerPanel, { Fader } from '@/components/MixerPanel';
+import { Fader } from '@/components/MixerPanel';
 import SegmentDisplay from '@/components/SegmentDisplay';
 import { GfKnob } from '@/components/GrafitePieces';
 import { EsKnob } from '@/components/EstudioPieces';
@@ -33,13 +33,15 @@ const dbText = (volume: number) => {
 };
 
 /**
- * Parte de baixo do Modo Show: os pads (tecla P ou o botão de pads da playlist) ficam no lugar
- * do mixer (tecla M). Apertar M com os pads abertos volta para o mixer.
- * Fica montado o tempo todo no Modo Show por causa das teclas: P abre e fecha os pads e, com
- * eles abertos, 1 a 9 tocam os pads do banco, Shift + 1 a 9 liga ou desliga o ROLL de cada pad e
- * R liga ou desliga o ROLL do pad escolhido.
+ * Teclas e saída dos pads no Modo Show (sem desenho). Os pads (tecla P ou o botão de pads da
+ * playlist) ficam no lugar do mixer (tecla M); apertar M com os pads abertos volta para o mixer.
+ * O painel dos pads e o mixer ficam no App (ShowWorkspace): o mixer é o mesmo da timeline, só
+ * escondido embaixo dos pads, e não é mais desmontado e montado de novo na troca.
+ * Montado só no Modo Show por causa das teclas: P abre e fecha os pads e, com eles abertos, 1 a 9
+ * tocam os pads do banco, Shift + 1 a 9 liga ou desliga o ROLL de cada pad e R liga ou desliga o
+ * ROLL do pad escolhido.
  */
-export function PadsOrMixer() {
+export function ShowPadsKeys() {
   const visible = useSyncExternalStore(subscribePads, () => getPadsState().visible);
 
   // os sons do banco começam a carregar já ao montar (só leitura e decodificação, sem abrir saída
@@ -120,7 +122,7 @@ export function PadsOrMixer() {
     if (!s.mixerVisible) s.toggleMixer();
   }), []);
 
-  return visible ? <SamplePadPanel /> : <MixerPanel fit />;
+  return null;
 }
 
 /**
@@ -128,7 +130,7 @@ export function PadsOrMixer() {
  * escolhido, knob de volume do pad, fader geral, pitch, efeitos, saída, bancos A a J e os 9 pads
  * acesos na cor de cada um. Apertar um pad toca e escolhe ele (o knob vai para o volume dele).
  */
-function SamplePadPanel() {
+export function SamplePadPanel() {
   const st = useSyncExternalStore(subscribePads, getPadsState);
   const fileRef = useRef<HTMLInputElement>(null);
   const pickFor = useRef<number | null>(null);

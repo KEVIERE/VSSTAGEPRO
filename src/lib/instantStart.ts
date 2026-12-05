@@ -316,6 +316,22 @@ async function buildClip(dir: FileSystemDirectoryHandle, song: Song, p: ClipPlan
   await writeEntry(dir, p.sName, head.sampleRate, r.left === r.right ? [r.left] : [r.left, r.right], head.fullFrames, valid);
 }
 
+/** Fatia de trabalho seguido antes de devolver a vez à tela e ao som (ms). */
+const CHECK_SLICE_MS = 6;
+
+/**
+ * Pausa que devolve a vez para a tela (uma tarefa nova, não só uma promessa) quando o trabalho
+ * seguido já passou de CHECK_SLICE_MS. Antes disso não espera nada.
+ */
+export function sliceYielder(sliceMs = CHECK_SLICE_MS, now: () => number = () => performance.now()): () => Promise<void> {
+  let since = now();
+  return async () => {
+    if (now() - since < sliceMs) return;
+    await new Promise<void>((r) => setTimeout(r, 0));
+    since = now();
+  };
+}
+
 function planKey(p: ClipPlan): string {
   return `${p.hName}|${p.sName ?? ''}|${p.fName ?? ''}`;
 }
@@ -347,7 +363,12 @@ async function buildPass() {
   const todo: Array<{ song: Song; plans: ClipPlan[] }> = [];
   let total = 0;
   let failedSongs = 0;
+  const breathe = sliceYielder();
   for (const song of songs) {
+    // As consultas abaixo respondem da memória (promessas já resolvidas): sem esta pausa, a
+    // conferência das 28 músicas do show rodava inteira numa tarefa só (55 ms parada na tela,
+    // logo depois de escolher a música na playlist, trace de 05/12).
+    await breathe();
     if (restart) return;
     const plans = await planSong(song, rate);
     if (plans.length === 0) continue;

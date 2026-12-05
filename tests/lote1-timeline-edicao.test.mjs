@@ -282,9 +282,10 @@ test('seleção: alças de fade e botão de ganho não assinam a seleção intei
   const knob = panelSrc.slice(panelSrc.indexOf('function ClipGainKnob('), panelSrc.indexOf('function ClipMuteSolo('));
   for (const src of [fade, knob]) assert.doesNotMatch(src, /useStore\(\(s\) => s\.selectedClipIds\)/);
   assert.match(panelSrc, /function clipTargets\(clipId: string\): string\[\] \{\n\s*const sel = useStore\.getState\(\)\.selectedClipIds;\n\s*return sel\.includes\(clipId\) && sel\.length > 1 \? sel : \[clipId\];/, 'a mesma regra de antes');
-  // o menu da curva do fade vai para o <body> (o filtro e o overflow do clipe não mexem nele)
-  assert.match(fade, /\{menuPos && createPortal\(/);
-  assert.match(fade, /document\.body,\n\s*\)\}/);
+  // o menu da curva do fade vai para o <body> (o filtro e o overflow do clipe não mexem nele),
+  // pelo PanelPortal: some junto com a timeline no Modo Show
+  assert.match(fade, /\{menuPos && \(\n\s*<PanelPortal>/);
+  assert.match(fade, /<\/PanelPortal>\n\s*\)\}/);
 });
 
 test('rolagem: um ouvinte só, painel sem assinar a janela visível, barra de baixo sem setState', () => {

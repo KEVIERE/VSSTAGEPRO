@@ -142,18 +142,6 @@ export function resolveRegionMove(song: Song, regionId: string, proposedStart: n
   return best ? { [regionId]: best } : null;
 }
 
-// Tolerância evita que um Stop logo após o início de uma região volte para ela mesma:
-// apertar Stop parado no início de uma região volta para a anterior, como numa DAW.
-const STOP_BACK_TOLERANCE = 0.25;
-
-export function previousRegionStart(regions: SongRegion[] | undefined, position: number): number {
-  let target = 0;
-  for (const r of regions ?? []) {
-    if (r.start < position - STOP_BACK_TOLERANCE && r.start > target) target = r.start;
-  }
-  return target;
-}
-
 export function regionAt(regions: SongRegion[] | undefined, position: number): SongRegion | null {
   return (regions ?? []).find((r) => position >= r.start && position < r.end) ?? null;
 }

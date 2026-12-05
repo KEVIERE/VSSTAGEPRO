@@ -11,6 +11,7 @@
     "background": "node scripts/makeDmgBackground.mjs",
     "ensure-build-info": "node -e \"const fs=require('fs');if(!fs.existsSync('build-info.json'))fs.writeFileSync('build-info.json',JSON.stringify({build:0}))\"",
     "file-icon": "node scripts/makeFileIcon.mjs",
+    "app-icon": "node scripts/makeAppIcon.mjs",
     "dist": "npm run web && npm run file-icon && node scripts/bumpVersion.cjs && npm run background && npm run ensure-build-info && node scripts/patchDmgBuilder.cjs && CSC_IDENTITY_AUTO_DISCOVERY=false VS_ADHOC=1 electron-builder --mac --publish never",
     "dist:signed": "npm run web && npm run file-icon && node scripts/bumpVersion.cjs && npm run background && npm run ensure-build-info && node scripts/patchDmgBuilder.cjs && electron-builder --mac --publish never"
   },
@@ -106,7 +107,7 @@
     ],
     "mac": {
       "category": "public.app-category.music",
-      "icon": "build/icon.png",
+      "icon": "build/icon.icns",
       "target": [
         {
           "target": "dmg",
@@ -160,7 +161,7 @@
     "dmg": {
       "title": "VS Stage ${version} ${arch}",
       "artifactName": "VS-Stage-${version}-${arch}.${ext}",
-      "icon": "build/icon.png",
+      "icon": "build/icon.icns",
       "background": "build/dmg-background.png",
       "iconSize": 128,
       "window": {

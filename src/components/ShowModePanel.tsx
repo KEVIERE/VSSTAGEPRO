@@ -1,5 +1,5 @@
 import { shortcutLabel } from '@/lib/shortcuts/runtime';
-import { memo, useEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react';
+import { memo, useEffect, useLayoutEffect, useState, useRef, useMemo, useSyncExternalStore } from 'react';
 import {
   Play, Square, Gauge, AudioWaveform, Headphones,
   X, Repeat, Layers, ListOrdered, Search, Music2, Speaker,
@@ -10,7 +10,8 @@ import { clockText, useSongRemaining } from '@/lib/useSongRemaining';
 import { useStore } from '@/store';
 import { startPlayback, stopPlayback } from '@/lib/transportControl';
 import { formatTime, showTotalSeconds } from '@/components/ShowRundown';
-import { currentAndNextSlice, medleySlices, paramsAt, sliceDuration } from '@/lib/medley';
+import { currentAndNextSlice, entryPoint, hasSliceParams, medleySlices, paramsAt, showPointOf, sliceDuration } from '@/lib/medley';
+import { useCloseWhenHidden, usePanelActive } from '@/lib/panelScope';
 import { effectiveBpm } from '@/lib/musicianApi';
 import { bpmAt } from '@/lib/grid';
 import { songKeyLabel } from '@/lib/musicKey';
@@ -36,14 +37,31 @@ const clockNow = () => {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 };
 
-// Guarda o texto "hh:mm": o painel inteiro só redesenha quando o minuto vira, não a cada segundo.
-function useClock() {
+// Guarda o texto "hh:mm": o relógio só redesenha quando o minuto vira, não a cada segundo.
+// Só anda com o painel à vista: fora do Modo Show ele fica montado escondido (troca instantânea).
+// A leitura ao aparecer vai no layout: a hora de agora já no desenho que mostra o painel (no
+// useEffect ela entrava depois da pintura, e o primeiro quadro mostrava a hora de quando sumiu).
+function useClock(active: boolean) {
   const [text, setText] = useState(clockNow);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!active) return;
+    setText(clockNow());
     const id = window.setInterval(() => setText(clockNow()), 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [active]);
   return text;
+}
+
+// Hora certa no topo do painel. Componente próprio: só ele redesenha quando o painel aparece ou
+// some (antes o painel inteiro redesenhava na troca, só para ligar e desligar o relógio).
+function ShowClock() {
+  const visible = usePanelActive();
+  const clock = useClock(visible);
+  return (
+    <span className="console-display ml-2 flex items-center h-7 px-2 shrink-0" title="Hora certa">
+      <SegmentDisplay text={clock} label={`Hora: ${clock}`} className="h-4 text-logic-lcd-amber" />
+    </span>
+  );
 }
 
 // Nome curto da placa em uso: sem o "Default - " e sem o código USB do fim (ex.: "(1235:821d)").
@@ -73,13 +91,26 @@ function AudioDeviceButton() {
   );
 }
 
-// Relógio que anda só enquanto `active` (o cronômetro do show redesenha 4× por segundo).
-function useNow(active: boolean) {
+// Relógio que anda só enquanto `active` (contagem ligada e painel à vista). Confere 4 vezes por
+// segundo, mas só devolve um "agora" novo quando o texto `label(agora)` muda: o cronômetro do
+// show redesenha uma vez por segundo (antes eram 4, com o mesmo texto 3 delas). A leitura ao
+// ligar vai no layout: ao aparecer, o "falta" de agora já no primeiro desenho.
+function useNow(active: boolean, label: (now: number) => string) {
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
+  const labelRef = useRef(label);
+  labelRef.current = label;
+  useLayoutEffect(() => {
     if (!active) return;
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 250);
+    let shown: string | null = null;
+    const tick = () => {
+      const t = Date.now();
+      const text = labelRef.current(t);
+      if (text === shown) return;
+      shown = text;
+      setNow(t);
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
   }, [active]);
   return now;
@@ -138,7 +169,8 @@ function ShowTotalsSummary({ playlist, songs }: { playlist: PlaylistEntry[]; son
   const clock = useSyncExternalStore(subscribeShowClock, getShowClock);
   const duration = durationFor(clock, showKey, total);
   const running = !!clock.run;
-  const now = useNow(running);
+  const visible = usePanelActive();
+  const now = useNow(running && visible, (t) => (clock.run ? clockLabel(remainingSec(clock.run, t)) : ''));
   const left = clock.run ? remainingSec(clock.run, now) : duration;
   const over = running && left < 0;
   const [editing, setEditing] = useState(false);
@@ -148,6 +180,13 @@ function ShowTotalsSummary({ playlist, songs }: { playlist: PlaylistEntry[]; son
     const id = window.setTimeout(() => setConfirmReset(false), 3000);
     return () => window.clearTimeout(id);
   }, [confirmReset]);
+  // Saiu do Modo Show com o campo da duração aberto ou o "CONFIRMA?" aceso: os dois fecham. O
+  // painel fica montado escondido, e eles voltariam do mesmo jeito na próxima abertura.
+  useEffect(() => {
+    if (visible) return;
+    setEditing(false);
+    setConfirmReset(false);
+  }, [visible]);
 
   const leftText = clockLabel(left);
   const onKey = () => {
@@ -273,48 +312,57 @@ function LiveProgressBar({
 type StoreState = ReturnType<typeof useStore.getState>;
 // Parte do medley no ar e a próxima, como texto "atual|próxima": o painel redesenha só quando a
 // parte muda. Antes o painel lia o relógio do áudio ao desenhar e só trocava o nome da parte quando
-// outra coisa o redesenhava. Tocando vale o cursor do store (o motor o atualiza); parado, o início.
+// outra coisa o redesenhava. Tocando ou pausada vale o cursor do store (o motor o atualiza); sem
+// cursor, onde o Play entra (showPointOf). O tom e o BPM do cartão (useSongMeta 'live') saem do
+// mesmo ponto: pausada na parte 3, nome, próxima parte e tom são todos da parte 3.
 const selShowSlices = (s: StoreState) => {
   const t = s.transport;
   const song = !t.isStopped || t.isPlaying ? s.songs.find((sg) => sg.id === t.currentSongId) : undefined;
-  const sl = currentAndNextSlice(song, t.isPlaying ? t.currentTime : 0);
+  const sl = currentAndNextSlice(song, showPointOf(song, t));
   return `${sl.current?.id ?? ''}|${sl.next?.id ?? ''}`;
 };
 
 /**
  * Tom e BPM valendo numa música. `at`: 'live' = no ponto em que ela está tocando (num medley,
- * o da parte no ar); número = num ponto fixo (início da próxima música ou parte). Relê a cada
- * 0,4 s e quando a música muda (ajuste de BPM/tom, partes novas na timeline).
+ * o da parte no ar); número = num ponto fixo (início da próxima música ou parte). Relê quando a
+ * música muda (ajuste de BPM/tom, partes novas na timeline) e, no 'live', a cada 0,4 s, mas só
+ * onde o valor muda com o tempo (medley com BPM ou tom por parte, mapa de andamento) e com o
+ * painel à vista. Nas outras músicas nada muda enquanto toca.
  */
-function useSongMeta(song: Song | undefined, at: 'live' | number): { key: string; bpm: string } {
+function useSongMeta(song: Song | undefined, at: 'live' | number, active: boolean): { key: string; bpm: string } {
   const detected = useStore((s) => (song ? s.songKeys?.[song.id]?.key : undefined));
-  const [params, setParams] = useState<{ bpmAdjust: number; tuner: number; bpm: number } | null>(null);
+  // `of`: de qual música e de qual ponto o valor veio. Ao trocar de música, o primeiro desenho
+  // mostrava por um quadro o BPM e o tom da anterior (o valor só era relido depois da pintura).
+  const of = song ? `${song.id}|${at}` : '';
+  const [params, setParams] = useState<{ of: string; bpmAdjust: number; tuner: number; bpm: number } | null>(null);
+  const varies = !!song && (hasSliceParams(song) || (song.tempoSegments?.length ?? 0) > 1);
   useEffect(() => {
     if (!song) { setParams(null); return; }
     const read = () => {
       let t = typeof at === 'number' ? at : 0;
       if (at === 'live') {
         const st = useStore.getState();
-        t = st.transport.isPlaying && audioEngine.isRunning() ? audioEngine.getCurrentTime() : st.transport.currentTime;
+        // parada ou pausada: o mesmo ponto do nome da parte (selShowSlices)
+        t = st.transport.isPlaying && audioEngine.isRunning() ? audioEngine.getCurrentTime() : showPointOf(song, st.transport);
       }
       const p = paramsAt(song, t);
       // BPM do trecho de andamento da régua onde o ponto cai (medley), não só o do começo
       const bpm = bpmAt(song, t);
-      setParams((prev) => (prev && prev.bpmAdjust === p.bpmAdjust && prev.tuner === p.tuner && prev.bpm === bpm ? prev : { bpmAdjust: p.bpmAdjust, tuner: p.tuner, bpm }));
+      setParams((prev) => (prev && prev.of === of && prev.bpmAdjust === p.bpmAdjust && prev.tuner === p.tuner && prev.bpm === bpm ? prev : { of, bpmAdjust: p.bpmAdjust, tuner: p.tuner, bpm }));
     };
     read();
-    if (at !== 'live') return;
+    if (at !== 'live' || !varies || !active) return;
     const id = window.setInterval(read, 400);
     return () => window.clearInterval(id);
-  }, [song, at]);
+  }, [song, at, of, varies, active]);
   if (!song) return { key: '', bpm: '' };
-  const p = params ?? { bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner ?? 0, bpm: song.bpm };
+  const p = params && params.of === of ? params : { bpmAdjust: song.bpmAdjust ?? 0, tuner: song.tuner ?? 0, bpm: song.bpm };
   const bpm = effectiveBpm(p.bpm || song.bpm, song.bpmDetected, p.bpmAdjust);
   return { key: songKeyLabel({ musicKey: song.musicKey || detected, tuner: p.tuner }), bpm: bpm ? String(bpm) : '' };
 }
 
 function SongCard({
-  label, name, tone, time, reverse = false, medley, mode, meta,
+  label, name, tone, time, reverse = false, medley, mode, song, at,
 }: {
   label: string;
   name: string | null;
@@ -323,9 +371,14 @@ function SongCard({
   reverse?: boolean;
   medley?: string;
   mode: 'current' | 'next';
-  /** tom e BPM que valem nessa música (ou parte) */
-  meta: { key: string; bpm: string };
+  /** a música do tom e do BPM, e o ponto dela que vale ('live': onde está tocando) */
+  song: Song | undefined;
+  at: 'live' | number;
 }) {
+  // O tom e o BPM (com a releitura de 0,4 s, só à vista) moram aqui: aparecer e sumir redesenha
+  // só os dois cartões, e não o painel inteiro.
+  const visible = usePanelActive();
+  const meta = useSongMeta(song, at, visible);
   const text = tone === 'green' ? 'text-logic-lcd-green' : 'text-logic-lcd-amber';
   // Visor de vidro: o nome da música aceso na cor do estado (verde tocando, âmbar próxima)
   return (
@@ -366,8 +419,13 @@ function ShowModePanel({ showName }: { showName: string }) {
   const soloActive = useStore((s) => s.tracks.some((t) => t.solo) || s.clips.some((c) => c.solo));
   const clearAllSolos = useStore((s) => s.clearAllSolos);
   const { toggleBpmTower, toggleTunerTower, setPlayFlow, togglePlaylistMaximized, setPlaybackError, selectSong, setNextSong } = useStore.getState();
-  const clock = useClock();
+  // O painel fica montado escondido fora do Modo Show (abrir é só mostrar) e não redesenha na
+  // troca: os relógios (ShowClock, cronômetro) e o tom/BPM dos cartões ligam e desligam sozinhos.
+  // A store e as barras param sozinhas (src/lib/panelScope.ts).
   const [searchQuery, setSearchQuery] = useState('');
+  // Saiu do Modo Show com uma busca escrita: limpa (a lista de resultados voltaria aberta na
+  // próxima abertura). Só escuta com algo escrito, e não redesenha o painel ao esconder.
+  useCloseWhenHidden(() => setSearchQuery(''), searchQuery !== '');
 
   const active = !isStopped || isPlaying;
   const current = active ? songs.find((s) => s.id === currentSongId) : undefined;
@@ -389,9 +447,10 @@ function ShowModePanel({ showName }: { showName: string }) {
       ? formatTime(next.duration ?? 0)
       : undefined;
   const title = showName;
-  const currentMeta = useSongMeta(current, 'live');
-  // próxima: o tom/BPM com que ela começa (num medley, o da próxima parte)
-  const nextMeta = useSongMeta(current && slices.next ? current : next, current && slices.next ? slices.next.start : 0);
+  // próxima: o tom/BPM com que ela começa (num medley, o da próxima parte). A próxima música que
+  // é medley entra na primeira parte marcada (entryPoint), igual à lista da janela Criar Show.
+  const nextMetaSong = current && slices.next ? current : next;
+  const nextMetaAt = current && slices.next ? slices.next.start : entryPoint(next);
 
   // Busca instantânea: acha rápido qualquer música do show sem precisar sair do Modo Show
   const searchResults = useMemo(() => {
@@ -406,16 +465,16 @@ function ShowModePanel({ showName }: { showName: string }) {
   const bigKey = 'console-key is-big flex items-center justify-center gap-2 shrink-0 text-[15px]';
   const ledKey = (on: boolean) => `${bigKey} h-11 text-[13px] ${on ? '!text-logic-text' : ''}`;
 
+  // Sem o esmaecer de entrada (fadeIn de 200 ms): o painel nascia transparente a cada abertura e a
+  // tela levava 200 ms para aparecer inteira. Agora ele aparece no mesmo quadro do clique.
   return (
-    <aside className="console-face console-screws relative flex flex-col w-[380px] xl:w-[440px] shrink-0 h-full border-l-2 border-black overflow-hidden animate-[fadeIn_200ms_ease-out]">
+    <aside className="console-face console-screws relative flex flex-col w-[380px] xl:w-[440px] shrink-0 h-full border-l-2 border-black overflow-hidden">
       <DiskLagNotice className="absolute right-3 top-[54px] z-30" />
       <div className="console-rail flex items-center gap-2 px-4 h-12 shrink-0">
         <span className={`console-lamp shrink-0 ${isPlaying ? 'is-on' : ''}`} title={isPlaying ? 'No ar: o show está tocando' : 'Parado'} />
         <span className="font-stage text-[15px] font-semibold tracking-wide text-logic-text shrink-0">Modo show</span>
         <AudioDeviceButton />
-        <span className="console-display ml-2 flex items-center h-7 px-2 shrink-0" title="Hora certa">
-          <SegmentDisplay text={clock} label={`Hora: ${clock}`} className="h-4 text-logic-lcd-amber" />
-        </span>
+        <ShowClock />
 <ShowModeSwitch className="ml-auto" />
       </div>
 
@@ -539,7 +598,8 @@ function ShowModePanel({ showName }: { showName: string }) {
               tone="green"
               time={current ? formatTime(current.duration) : undefined}
               mode="current"
-              meta={currentMeta}
+              song={current}
+              at="live"
             />
             <SongCard
               label="Próxima"
@@ -549,7 +609,8 @@ function ShowModePanel({ showName }: { showName: string }) {
               reverse
               time={nextTime}
               mode="next"
-              meta={nextMeta}
+              song={nextMetaSong}
+              at={nextMetaAt}
             />
           </div>
         </div>

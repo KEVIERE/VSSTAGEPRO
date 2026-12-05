@@ -9,6 +9,7 @@ import { togglePlayPause, stopPlayback, startPlayback, seekToPosition } from '@/
 import { saveCurrentProject } from '@/lib/projectQuickSave';
 import { copyClips, duplicateClips, pasteClips } from '@/lib/clipClipboard';
 import { confirmLeaveProject } from '@/lib/unsavedChanges';
+import { openShowPdf } from '@/lib/showPdfExport';
 import { registerCommand, openKeyCommands } from './runtime.ts';
 
 export function registerAppCommands(opts: {
@@ -81,6 +82,7 @@ export function registerAppCommands(opts: {
   on('file.new', () => { void confirmLeaveProject().then((ok) => { if (ok) st().newProject(); }); });
   on('file.aiCreateVS', () => { opts.openAiSeparator(); });
   on('file.export', () => { st().setBounceDialogOpen(true); });
+  on('file.exportShowPdf', () => { openShowPdf(null); });
   on('settings.audioDevice', () => { st().setAudioDeviceDialogOpen(true); });
   on('tools.teleprompter', () => { opts.openPrompter(); });
 

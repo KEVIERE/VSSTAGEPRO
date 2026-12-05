@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { Wand2 } from 'lucide-react';
 import { REGION_PRESETS } from '@/lib/regions';
+import PanelPortal from '@/components/PanelPortal';
+import { useCloseWhenHidden } from '@/lib/panelScope';
 
 /**
  * Janelinha presa logo abaixo de um elemento da timeline (região, música do medley, botão).
@@ -14,6 +15,9 @@ function Popover({ anchor, width, label, onClose, children }: {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  // Modo Show aberto com a janelinha aberta: fecha. Escondida, ela seguiria tomando o Esc e o
+  // clique do Modo Show (ouvintes na janela) e voltaria aberta ao sair dele.
+  useCloseWhenHidden(() => closeRef.current());
 
   useLayoutEffect(() => {
     const el = document.querySelector(anchor);
@@ -44,7 +48,8 @@ function Popover({ anchor, width, label, onClose, children }: {
 
   if (!coords) return null;
   // vai direto no <body>: a faixa da timeline que rola para o lado (transform) desalinhava a janela
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={panelRef}
       className="fixed z-[100] console-face rounded-lg border border-black shadow-2xl p-2 flex flex-col gap-2 animate-[fadeIn_120ms_ease-out] cursor-default"
@@ -56,8 +61,8 @@ function Popover({ anchor, width, label, onClose, children }: {
       aria-label={label}
     >
       {children}
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }
 

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, Copy, ListMusic, Pencil, Plus, Trash2, FilePlus2 } from 'lucide-react';
+import { Check, ChevronDown, Copy, ListMusic, Pencil, Plus, Trash2, FilePlus2, FileText } from 'lucide-react';
 import { useStore } from '@/store';
 import { DEFAULT_SHOW_NAME } from '@/lib/shows';
 import ShowEditorDialog from '@/components/ShowEditorDialog';
 import { saveProjectAsPackage, saveProjectAsFolder, isFolderSaveSupported } from '@/lib/projectSaver';
 import { syncedShows } from '@/lib/shows';
+import { openShowPdf, SHOW_PDF_DEFAULT } from '@/lib/showPdfExport';
 
 export default function ShowsMenu({ open, onToggle, onClose }: { open: boolean; onToggle: () => void; onClose: () => void }) {
   const shows = useStore((s) => s.shows);
@@ -81,6 +82,7 @@ export default function ShowsMenu({ open, onToggle, onClose }: { open: boolean; 
             count={countOf(null, defaultCount)}
             active={!activeShowId}
             onPick={() => { activateShow(null); onClose(); }}
+            actions={<RowAction label="Exportar PDF" onClick={() => { openShowPdf(SHOW_PDF_DEFAULT); onClose(); }}><FileText size={11} /></RowAction>}
           />
           {shows.length > 0 && <div className="h-px bg-logic-border-dark my-1" />}
           {shows.map((sh) => (
@@ -99,6 +101,7 @@ export default function ShowsMenu({ open, onToggle, onClose }: { open: boolean; 
                 </button>
               ) : (
                 <>
+                  <RowAction label="Exportar PDF" onClick={() => { openShowPdf(sh.id); onClose(); }}><FileText size={11} /></RowAction>
                   <RowAction label="Editar e renomear" onClick={() => { setEditor({ showId: sh.id }); onClose(); }}><Pencil size={11} /></RowAction>
                   <RowAction label="Criar projeto deste show" onClick={() => { setCopyId(sh.id); setCopyMessage(''); onClose(); }}><FilePlus2 size={11} /></RowAction>
                   <RowAction label="Duplicar" onClick={() => duplicateShow(sh.id)}><Copy size={11} /></RowAction>
@@ -153,7 +156,8 @@ function ShowRow({ name, hint, count, active, onPick, actions }: {
         <span className={`block truncate ${active ? 'text-logic-text font-medium' : 'text-logic-text'}`}>{name}</span>
         {hint && <span className="block truncate text-2xs text-logic-text-muted">{hint}</span>}
       </span>
-      {actions && <span className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity" onClick={(e) => e.stopPropagation()}>{actions}</span>}
+      {/* as ações só ocupam lugar com o mouse (ou o foco) na linha: fora disso o nome usa a largura toda */}
+      {actions && <span className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>{actions}</span>}
       <span className="shrink-0 text-2xs tabular-nums text-logic-text-muted">{count} {count === 1 ? 'música' : 'músicas'}</span>
     </div>
   );

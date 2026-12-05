@@ -4,6 +4,7 @@
 // amarelo), o botão verde no estilo FX, o medidor que avermelha quando o som passa de -6 dB, e
 // embaixo o nome na cor do canal e o número numa faixa colorida. Só aparecem com a Oficina.
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { usePanelScope, whileVisible } from '@/lib/panelScope';
 import { AudioLines, Drum, Guitar, KeyboardMusic, Megaphone, MicVocal, Music, Piano, Timer, type LucideIcon } from 'lucide-react';
 import { bindMeter, holdDeadline, holdStep, levelDb, meterBarWriter, meterTextPaint, vivid, type MeterHold } from '@/components/EstudioPieces';
 
@@ -146,13 +147,17 @@ export function OfMeter({ id, height, off, clipping, onClick }: {
   const ref = useRef<HTMLDivElement>(null);
   const hold = useRef<MeterHold>({ v: 0, at: 0 });
   const isOff = !!off;
+  // escondido (timeline no Modo Show, mixer embaixo dos pads): sai do meterBus e volta lendo o nível de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const fill = el.querySelectorAll<HTMLElement>('.of-meter-fill');
     const peak = el.querySelectorAll<HTMLElement>('.of-meter-peak');
-    return bindMeter(id, ofMeterPaint(el, fill, peak, isOff, hold.current));
-  }, [id, isOff]);
+    return whileVisible(scope, () => {
+      return bindMeter(id, ofMeterPaint(el, fill, peak, isOff, hold.current));
+    });
+  }, [id, isOff, scope]);
   return (
     <div ref={ref} className="of-meter " style={{ height }} onClick={onClick} title={clipping ? 'Clique para apagar o indicador de clip' : undefined}>
       <i className={`of-meter-clip ${clipping ? 'is-on' : ''}`} />
@@ -176,11 +181,15 @@ function ofPeakView(peak: number): { text: string; className: string } {
 export function OfPeak({ meterId, title }: { meterId: string; title?: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   const hold = useRef<MeterHold>({ v: -Infinity, at: 0 });
+  // escondido (timeline no Modo Show, mixer embaixo dos pads): sai do meterBus e volta lendo o nível de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    return bindMeter(meterId, meterTextPaint(el, hold.current, ofPeakView));
-  }, [meterId]);
+    return whileVisible(scope, () => {
+      return bindMeter(meterId, meterTextPaint(el, hold.current, ofPeakView));
+    });
+  }, [meterId, scope]);
   // o React não guarda um nó de texto aqui: o efeito escreve antes de pintar
   return <span ref={ref} className="of-peak " title={title} />;
 }

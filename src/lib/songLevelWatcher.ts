@@ -60,7 +60,10 @@ async function run() {
             // struct: só o ganho mudando depois, esta medida segura o IGUALAR até a próxima
             if (!turn.stale()) useStore.getState().setSongLoudness(id, { ...m, sig, struct: loudnessStructure(id, st.clips, st.tracks), render: RENDER_VERSION });
           } catch (err) {
-            if (turn.stale() || (isAbort(err) && turn.shouldStop())) {
+            // passou do tempo máximo da vez: o portão soltou e cada nova tentativa pararia no
+            // mesmo ponto. Isso vira falha (não fica refazendo para sempre). Quem diz é o portão
+            const timedOut = turn.expired();
+            if (turn.stale() || (isAbort(err) && turn.shouldStop() && !timedOut)) {
               // o Play veio no meio (ou o projeto trocou): não é falha, mede de novo depois
               stopped = true;
             } else {

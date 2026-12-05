@@ -4,7 +4,7 @@
 // prioridade as faixas avançam juntas (nenhuma fica para trás enquanto outra termina).
 // Sem dependências do navegador além de postMessage: os testes rodam direto no Node.
 
-import { openSharedStore, sharedStoreOf, sharedTransportOn, type SharedClipStore } from './sharedClipStore.ts';
+import { openSharedStore, sharedStoreOf, sharedTransportOn, SLOT_SHIFT, type SharedClipStore } from './sharedClipStore.ts';
 import { fromStartCache } from './startCache.ts';
 
 export interface StreamPort {
@@ -407,6 +407,31 @@ function invert(total: number, missing: Array<[number, number]>): Array<[number,
 
 // ---------- leitura antecipada direto do disco ----------
 
+/**
+ * Onde um worker escreve o trecho lido: os canais do bloco compartilhado do reprodutor (right null
+ * no mono) e o quadro do bloco onde o trecho começa.
+ */
+export interface SharedTarget {
+  left: Int16Array;
+  right: Int16Array | null;
+  at: number;
+  /**
+   * Marcas de pedaço pronto do bloco (1 por pedaço de 2^slotShift quadros) e o total de quadros:
+   * o worker marca sozinho os pedaços que cobriu inteiros, logo depois de escrever. O reprodutor
+   * recebe o trecho mesmo com a tela parada (uma travada da tela não vira falta de som).
+   */
+  ready?: Int32Array;
+  slotShift?: number;
+  total?: number;
+  /**
+   * Chamado uma vez quando ninguém mais pode escrever no bloco por este pedido: o worker respondeu,
+   * foi encerrado, ou o pedido nem saiu. Não é a resposta de readInto: ela pode desistir antes (a
+   * cópia pronta sem resposta em 4 s vira null) com o worker ainda escrevendo. Fica na tela (não
+   * vai na mensagem ao worker).
+   */
+  settled?: () => void;
+}
+
 /** Fonte que lê trechos do arquivo na taxa da saída, sem abrir o arquivo inteiro. */
 export interface RangeReader {
   sampleRate: number;
@@ -414,6 +439,15 @@ export interface RangeReader {
   length: number;
   channelCount: number;
   read(start: number, frames: number): Promise<Int16Array[]>;
+  /**
+   * Lê o trecho e escreve direto no bloco compartilhado, tudo fora da tela (worker): nenhuma cópia,
+   * nenhum bloco temporário e nenhuma leitura do arquivo na thread principal. Devolve os quadros
+   * escritos; null quando este caminho não serve agora (quem chamou usa read). Sempre chama
+   * `into.settled` uma vez (ver SharedTarget), inclusive quando devolve null sem pedir nada.
+   */
+  readInto?(start: number, frames: number, into: SharedTarget): Promise<number | null>;
+  /** O trecho num bloco compartilhado novo, criado e preenchido fora da tela. null: use read. */
+  readShared?(start: number, frames: number): Promise<Int16Array[] | null>;
 }
 
 export interface DiskHandle extends StreamHandle {
@@ -736,12 +770,54 @@ export class DiskStreamer {
     }
   }
 
-  private async readOne(job: DiskJob, [s, e]: [number, number]) {
-    let channels: Int16Array[];
+  /**
+   * Com bloco compartilhado e leitor que escreve direto nele (worker): o trecho vai do disco ao
+   * bloco sem passar pela tela. Antes cada trecho de 64k quadros fazia na thread principal duas
+   * fatias do arquivo (cada uma um pedido síncrono ao navegador), um bloco temporário por canal e a
+   * cópia para o bloco: no perfil de 15 trocas, 2,2 s de leitura e 1,7 s de coleta de lixo na tela.
+   * Devolve os quadros escritos, ou null quando este caminho não serve (segue por read).
+   */
+  private async readIntoStore(job: DiskJob, store: SharedClipStore, s: number, e: number): Promise<number | null> {
+    const reader = job.reader;
+    if (!reader.readInto) return null;
+    // O bloco não volta aos guardados enquanto o worker puder escrever nele. Solto só pelo aviso
+    // do fim do pedido (settled), nunca pela resposta de readInto: a cópia pronta lenta desiste aos
+    // 4 s com o worker ainda lendo, e a escrita atrasada caía no bloco de uma faixa da música nova.
+    // Bloco já solto (a pista saiu): nada vai ao worker.
+    if (!store.hold()) return null;
+    let held = true;
+    const settled = () => {
+      if (!held) return;
+      held = false;
+      store.unhold();
+    };
+    let writing: Promise<number | null>;
     try {
-      channels = await withTimeout(job.reader.read(s, e - s), this.readTimeoutMs);
+      writing = reader.readInto(s, e - s, {
+        left: store.left, right: store.stereo ? store.right : null, at: s,
+        ready: store.ready, slotShift: SLOT_SHIFT, total: store.total, settled,
+      });
+    } catch (err) {
+      settled();
+      throw err;
+    }
+    return withTimeout(writing, this.readTimeoutMs);
+  }
+
+  private async readOne(job: DiskJob, [s, e]: [number, number]) {
+    // a pista saiu sem cancelar a leitura: o bloco dela pode já ser de outra, nada mais é lido
+    if (job.store?.isReleased()) {
+      this.finish(job, false);
+      return;
+    }
+    let channels: Int16Array[] | null = null;
+    let wrote = 0;
+    try {
+      const n = job.store ? await this.readIntoStore(job, job.store, s, e) : null;
+      if (n !== null) wrote = n;
+      else channels = await withTimeout(job.reader.read(s, e - s), this.readTimeoutMs);
       // trecho do meio que volta vazio é arquivo cortado, não fim da faixa
-      if (!channels[0]?.length && s < job.reader.length - SLOT_FRAMES) throw new Error('trecho vazio');
+      if ((channels ? !channels[0]?.length : wrote <= 0) && s < job.reader.length - SLOT_FRAMES) throw new Error('trecho vazio');
     } catch (err) {
       if (job.done) return;
       // sem resposta já gastou o tempo de espera: só mais uma tentativa
@@ -759,6 +835,16 @@ export class DiskStreamer {
       // o disco não respondeu: quem chamou cai para o áudio aberto na memória
       job.failed = true;
       this.finish(job, false);
+      return;
+    }
+    if (!channels) {
+      // já escrito no bloco pelo worker: só marca (o bloco solto no meio ignora a marca)
+      if (job.done || wrote <= 0 || !job.store) return;
+      job.badInRow = 0;
+      job.retries.delete(s);
+      job.store.markWritten(s, s + wrote);
+      job.have.push([s, s + wrote]);
+      if (job.firstPending) { job.firstPending = false; job.firstResolve(true); }
       return;
     }
     if (job.done || !channels[0] || channels[0].length === 0) return;

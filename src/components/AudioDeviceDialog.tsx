@@ -112,7 +112,8 @@ export default function AudioDeviceDialog({ open, onClose }: Props) {
 
   return (
     <div className="fixed inset-0 z-[220] flex items-center justify-center bg-black/60">
-      <div className="w-[520px] max-w-[92vw] bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded">
+      {/* aria-modal: Espaço e os números não tocam nada por trás da janela */}
+      <div role="dialog" aria-modal="true" aria-label="Dispositivo de Áudio" className="w-[520px] max-w-[92vw] bg-logic-bg-panel border border-logic-border-light shadow-logic-raised rounded">
         <div className="flex items-center justify-between px-4 py-3 border-b border-logic-border-dark">
           <div className="flex items-center gap-2 text-logic-text">
             <Volume2 size={16} className="text-logic-accent" />

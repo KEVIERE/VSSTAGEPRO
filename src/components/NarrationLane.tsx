@@ -1,6 +1,5 @@
 import { registerCommand } from '@/lib/shortcuts/runtime';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
 import { AlertTriangle, Loader2, Mic, Sparkles } from 'lucide-react';
 import { useStore } from '@/store';
 import type { MaestroNarration, Song } from '@/types';
@@ -21,6 +20,8 @@ import { ClipWaveform } from '@/components/ClipWaveform';
 import { zoomPx, zoomPxMin } from '@/lib/zoomGeometry';
 import { ClipMenuItems } from '@/components/ContextMenu';
 import { moveDragView, useTimelineVisible, useViewValue, type TimelineVisible } from '@/lib/timelineView';
+import PanelPortal from '@/components/PanelPortal';
+import { panelHiddenNow, useCloseWhenHidden, usePanelScope } from '@/lib/panelScope';
 
 /** Altura da régua do Maestro por IA (a coluna de nomes das faixas usa a mesma). */
 export const NARRATION_LANE_HEIGHT = 30;
@@ -91,6 +92,7 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
   // Fala selecionada com um clique: Delete (ou Backspace) apaga ela e o áudio dela.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const removeNarration = useStore((s) => s.removeNarration);
+  const scope = usePanelScope();
   const laneRef = useRef<HTMLDivElement>(null);
   const narrations = sortedNarrations(song.narrations);
   const grid = songGrid(song);
@@ -108,6 +110,8 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
     // áudio dela; o Desfazer traz de volta. Roda antes dos outros atalhos (fase de captura) para
     // não apagar também os áudios selecionados.
     const offKey = registerCommand('maestro.deleteCue', () => {
+      // timeline escondida pelo Modo Show: a fala selecionada não pode sumir sem ninguém ver
+      if (panelHiddenNow(scope)) return false;
       const st = useStore.getState();
       if (st.timelineLocked) return false;
       const n = song.narrations?.find((x) => x.id === selectedId);
@@ -122,7 +126,7 @@ export function NarrationLane({ song, zoomH, height = NARRATION_LANE_HEIGHT, vis
       window.removeEventListener('pointerdown', onDown, true);
       offKey();
     };
-  }, [selectedId, song.id, song.narrations, removeNarration]);
+  }, [selectedId, song.id, song.narrations, removeNarration, scope]);
 
   // outra música aberta: nada fica selecionado
   useEffect(() => { setSelectedId(null); }, [song.id]);
@@ -455,6 +459,8 @@ function NarrationMenu({ song, narration, x, y, onEdit, onEditCount, onClose }: 
     void masterAudioClip(clip.id, choice);
   };
   const keyCls = 'console-key w-5 h-[18px] text-[11px] leading-none flex items-center justify-center';
+  // Modo Show aberto com o menu aberto: fecha (escondido, voltaria aberto ao sair dele)
+  useCloseWhenHidden(onClose);
 
   useEffect(() => {
     const onDown = (e: PointerEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) onClose(); };
@@ -473,7 +479,8 @@ function NarrationMenu({ song, narration, x, y, onEdit, onEditCount, onClose }: 
   }, [y, audioReady, dawMode, normalizeOpen]);
 
   const item = 'w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left hover:bg-logic-accent hover:text-white transition-colors duration-75 disabled:opacity-40 disabled:pointer-events-none';
-  return createPortal(
+  return (
+    <PanelPortal>
     <div
       ref={ref}
       className="fixed z-[300] min-w-52 py-1 bg-logic-bg-panel border border-logic-border-light shadow-2xl rounded text-xs text-logic-text"
@@ -661,7 +668,7 @@ function NarrationMenu({ song, narration, x, y, onEdit, onEditCount, onClose }: 
           <span>Apagar contagem inteira</span>
         </button>
       )}
-    </div>,
-    document.body,
+    </div>
+    </PanelPortal>
   );
 }

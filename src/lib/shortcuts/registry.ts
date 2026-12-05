@@ -91,6 +91,7 @@ export const COMMANDS: CommandDef[] = [
   C({ id: 'file.backups', name: 'Histórico de Backups...', group: 'Arquivo', defaults: [], noRepeat: true }),
   C({ id: 'file.autoOpenLast', name: 'Abrir o Último Projeto ao Iniciar (liga / desliga)', group: 'Arquivo', defaults: [], noRepeat: true }),
   C({ id: 'file.export', name: 'Exportar áudio', group: 'Arquivo', defaults: [], noRepeat: true }),
+  C({ id: 'file.exportShowPdf', name: 'Exportar PDF do Show...', group: 'Arquivo', defaults: [], noRepeat: true }),
   C({ id: 'settings.audioDevice', name: 'Dispositivo de Áudio...', group: 'Arquivo', defaults: [], noRepeat: true }),
   C({ id: 'tools.teleprompter', name: 'Teleprompter...', group: 'Arquivo', defaults: [], noRepeat: true }),
   C({ id: 'tools.localNetwork', name: 'Rede Local...', group: 'Arquivo', defaults: [], noRepeat: true }),

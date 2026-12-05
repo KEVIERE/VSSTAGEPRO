@@ -17,6 +17,12 @@ export interface PackageAsset {
   path: string;
   offset: number;
   size: number;
+  /**
+   * Identidade do conteúdo ("tamanho:impressão", a do Controle de volume), só quando o áudio foi
+   * gravado byte a byte como estava. Opcional: versão antiga ignora, e sem ele o programa confere o
+   * arquivo como sempre.
+   */
+  sid?: string;
 }
 
 // Se o programa caiu no meio de uma gravação do app do Mac (que acrescenta o manifest novo no fim),
@@ -69,6 +75,8 @@ export interface KeptAsset {
   path: string;
   begin: number;
   size: number;
+  /** Identidade do conteúdo, quando já lida (vai para o índice; veja PackageAsset.sid). */
+  sid?: string;
 }
 
 // Clipe apagado deixa o áudio dele sobrando no arquivo. Até um pouco tudo bem; passou disso, vale
@@ -105,7 +113,7 @@ export function keptAssetIndex(kept: KeptAsset[], tail: PackageTail): PackageAss
   used += curEnd - curStart;
   const waste = dataEnd - dataStart - used;
   if (waste > MAX_WASTE_BYTES && waste > (dataEnd - dataStart) * MAX_WASTE_SHARE) return null;
-  return kept.map((k) => ({ clipId: k.clipId, path: k.path, offset: k.begin - dataStart, size: k.size }));
+  return kept.map((k) => ({ clipId: k.clipId, path: k.path, offset: k.begin - dataStart, size: k.size, ...(k.sid ? { sid: k.sid } : {}) }));
 }
 
 /** O que gravar no arquivo aberto: só aceita escrita numa posição e cortar o tamanho. */

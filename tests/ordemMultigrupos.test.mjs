@@ -148,7 +148,8 @@ test('timeline: faixa de topo arrastável pela mãe, filhas continuam arrastáve
   assert.match(tl, /:scope > \[data-child-row\]/);
   // fader, knob e teclas M e S não pegam a faixa
   assert.match(tl, /if \(el !== e\.currentTarget && !el\.closest\('\[data-reorder-grip\]'\)\) return;/);
-  assert.match(read('../src/components/MixerPanel.tsx'), /routableTrackIds\(s\.tracks\)/);
+  // o mixer segue a mesma ordem (topChannelIds guarda a lista enquanto as faixas não mudam)
+  assert.match(read('../src/components/MixerPanel.tsx'), /routableTrackIds\(tracks\)\.filter\(\(id\) => top\.has\(id\)\)/);
   assert.match(read('../src/lib/remoteHost.ts'), /routableTrackIds\(st\.tracks\)/);
   // filha arrastada no store continua funcionando
   freshProject(['Bateria Kick.wav', 'Bateria Caixa.wav']);

@@ -2,14 +2,15 @@ import { encodeWavPcm24, encodePcm24, wavHeaderPcm24 } from '@/lib/wavEncoder';
 import { clipGainFor, channelGainFor, createSafetyLimiter, faderToGain, isMelodicTrack, MAGIC_SUM_GAIN } from '@/lib/audioEngine';
 import { useStore } from '@/store';
 import { processClipAudioAsync, bpmAdjustToAlpha } from '@/lib/timeStretch';
-import { clipAudioToBuffer, clipPlayLength, getClipPlayAudio, getClipSource, openClipAudio, putClipAudio, releaseClipAudio, withSongAudio, type ClipAudio } from '@/lib/audioLibrary';
+import { clipAudioToBufferSliced, clipPlayLength, getClipPlayAudio, getClipSource, openClipAudio, putClipAudio, releaseClipAudio, withSongAudio, type ClipAudio } from '@/lib/audioLibrary';
+import { abortError, addStereo, createSlicer, setSliced, zeroSliced, type WorkStep } from '@/lib/workSlicer';
 import { DiskFullError, openFileTarget, openFolderTarget, type ExportTarget } from '@/lib/exportTarget';
 import { isTimecodeTrackId } from '@/lib/timecode';
 import { isMedley, isSliceEnabled, medleySlices, sliceParams } from '@/lib/medley';
 import { evaluateFadeCurve } from '@/types';
 import { analyzeKey, analyzeLoudness } from '@/lib/audioAnalysis';
 import { isFixedLevelTrack, songLevelGain } from '@/lib/songLevel';
-import { ANTI_CLIP_CEILING, limitInPlace } from '@/lib/peakLimiter.js';
+import { ANTI_CLIP_CEILING, PeakLimiter } from '@/lib/peakLimiter.js';
 import { antiClipActive } from '@/lib/antiClip';
 import { splitByAntiClip } from '@/lib/antiClipMix';
 import { exportFilePath, exportRevealPath, exportSongs, planExport, sanitize, songFolderNames } from '@/lib/exportPlan';
@@ -20,7 +21,7 @@ export type BounceMode = 'lr' | 'multipista' | 'show-continuo' | 'projeto-rpp';
 
 export { exportSongs, songFolderNames };
 
-function effectivePan(trackId: string, trackPan: number, lrMasterActive: boolean): number {
+export function effectivePan(trackId: string, trackPan: number, lrMasterActive: boolean): number {
   if (isTimecodeTrackId(trackId)) return 0;
   if (!lrMasterActive) return trackPan;
   if (trackId === 'track-guia' || trackId === 'track-click' || trackId === 'track-maestro') return -1;
@@ -45,7 +46,8 @@ function createBufferFallback(length: number, channels: number, sampleRate: numb
   }
 }
 
-function concatAudioBuffers(buffers: AudioBuffer[]): AudioBuffer {
+// Emenda as fatias do medley em pedaços (a cópia inteira de uma vez segurava a tela).
+async function concatAudioBuffers(buffers: AudioBuffer[], step: WorkStep): Promise<AudioBuffer> {
   if (buffers.length === 0) return createBufferFallback(1, 2, 48000);
   if (buffers.length === 1) return buffers[0];
   const sampleRate = buffers[0].sampleRate;
@@ -54,7 +56,7 @@ function concatAudioBuffers(buffers: AudioBuffer[]): AudioBuffer {
   let offset = 0;
   for (const b of buffers) {
     for (let c = 0; c < Math.min(2, b.numberOfChannels); c++) {
-      out.copyToChannel(b.getChannelData(c), c, offset);
+      await setSliced(out.getChannelData(c), b.getChannelData(c), offset, step);
     }
     offset += b.length;
   }
@@ -64,9 +66,54 @@ function concatAudioBuffers(buffers: AudioBuffer[]): AudioBuffer {
 // Quantos clipes entram juntos em cada passada de renderização. Cada passada converte só o áudio
 // dela para o formato nativo e libera tudo ao terminar: o pico de memória deixa de crescer com o
 // número de faixas, que era o que fazia faixas sumirem (mudas) ou a exportação falhar no navegador.
+// Não subir: muda a ordem das somas (e o resultado, no último bit).
 const EXPORT_BATCH = 1;
 
-const yieldToUi = () => new Promise<void>((r) => setTimeout(r, 0));
+// Folga, em quadros, em volta do trecho que o clipe ocupa no render (início fracionado e
+// reamostragem mexem em no máximo um quadro de cada lado). Fora dela a saída é 0 exato.
+const EDGE_FRAMES = 256;
+
+/**
+ * O mesmo laço de limitInPlace (peakLimiter.js), com um ponto de parada por bloco: limitar a
+ * música inteira de uma vez levava de 1 a 4 s na tela. Mesmas contas, na mesma ordem: o resultado
+ * é igual. peakLimiter.js fica como está porque o worklet da reprodução usa o mesmo arquivo.
+ */
+export async function limitInPlaceSliced(
+  channels: Float32Array[],
+  sampleRate: number,
+  options: { ceiling?: number; lookahead?: number; release?: number } | undefined,
+  step: WorkStep,
+): Promise<number> {
+  const total = channels.length ? channels[0].length : 0;
+  if (total === 0) return 1;
+  const lim = new PeakLimiter(sampleRate, Object.assign({}, options, { channels: channels.length }));
+  const delay = lim.delay;
+  const BLOCK = 4096;
+  const tmp = channels.map(() => new Float32Array(BLOCK));
+  const zeros = channels.map(() => new Float32Array(BLOCK));
+  // a entrada vai até o fim e depois mais `delay` amostras de silêncio, para sair o finalzinho
+  for (let start = 0; start < total + delay; start += BLOCK) {
+    const frames = Math.min(BLOCK, total + delay - start);
+    const real = Math.max(0, Math.min(frames, total - start));
+    const ins = channels.map((ch, c) => {
+      if (real === frames) return ch.subarray(start, start + frames);
+      const buf = zeros[c];
+      buf.fill(0);
+      if (real > 0) buf.set(ch.subarray(start, start + real));
+      return buf;
+    });
+    lim.process(ins, tmp, frames);
+    // a saída do bloco corresponde à entrada `delay` amostras antes
+    const outStart = start - delay;
+    const skip = outStart < 0 ? -outStart : 0;
+    const count = Math.min(frames, total - outStart) - skip;
+    if (count > 0) {
+      for (let c = 0; c < channels.length; c++) channels[c].set(tmp[c].subarray(skip, skip + count), outStart + skip);
+    }
+    await step();
+  }
+  return lim.minGain;
+}
 
 /**
  * Áudio aberto de um clipe para exportar. Se a memória já soltou o áudio, reabre do arquivo e
@@ -116,9 +163,12 @@ async function processExportClip(
   cents: number,
   localStart: number,
   localEnd: number,
+  step: WorkStep,
 ): Promise<{ buffer: AudioBuffer; lead: number }> {
   const audio = await exportAudioFor(clip);
   try {
+    // o Play pode ter chegado enquanto o clipe abria do disco: para antes de converter
+    await step();
     const sr = audio.sampleRate;
     const processing = Math.abs(alpha - 1) >= 1e-3 || Math.abs(cents) >= 1;
     const from = Math.max(0, Math.floor((localStart - (processing ? STRETCH_PREROLL_SECONDS : 0)) * sr));
@@ -126,11 +176,12 @@ async function processExportClip(
     const part: ClipAudio = from === 0 && to === audio.length
       ? audio
       : { sampleRate: sr, length: to - from, channels: audio.channels.map((ch) => ch.subarray(from, to)) };
-    const buffer = await processClipAudioAsync(ctx, part, alpha, cents);
+    // conversão e cópias em pedaços, com ponto de parada em cada um
+    const buffer = await processClipAudioAsync(ctx, part, alpha, cents, step);
     return { buffer, lead: Math.max(0, localStart - from / sr) * alpha };
   } finally {
+    // a vez é cedida nos pedaços (conversão, soma, fim do lote): aqui só solta o áudio
     releaseClipAudio(clip.id);
-    await yieldToUi();
   }
 }
 
@@ -139,7 +190,7 @@ async function processExportClip(
  * quando o clipe começou antes da fatia (clipStart negativo): o ponto de partida é calculado
  * no instante 0 e o resto da curva segue no tempo certo.
  */
-function scheduleClipEnvelope(param: AudioParam, clip: AudioClip, baseGain: number, clipStart: number, playDuration: number, alpha: number) {
+export function scheduleClipEnvelope(param: AudioParam, clip: AudioClip, baseGain: number, clipStart: number, playDuration: number, alpha: number) {
   const fadeIn = Math.max(0, (clip.fadeIn ?? 0) * alpha);
   const fadeOut = Math.max(0, (clip.fadeOut ?? 0) * alpha);
   if (fadeIn <= 0 && fadeOut <= 0) {
@@ -216,14 +267,53 @@ async function renderSliceOffline(
   }
 
   // O mix das passadas é somado aqui (a soma de sinais é exatamente o que o Web Audio faz no destino).
-  const accL = new Float32Array(totalFrames);
-  const accR = new Float32Array(totalFrames);
+  // Direto no buffer que sai (ele nasce zerado): sem as duas cópias da música inteira no fim.
+  const mixed = createBufferFallback(totalFrames, 2, sampleRate);
+  const accL = mixed.getChannelData(0);
+  const accR = mixed.getChannelData(1);
+  // Pontos de parada: cada pedaço confere o cancelamento (Play, no trabalho de fundo) e cede a vez
+  // à tela quando o orçamento de tempo acaba (workSlicer.ts).
+  const step = createSlicer(cancelled);
+  // Só cria os buffers dos clipes (AudioBuffer serve em qualquer contexto): o contexto do render
+  // nasce depois, já do tamanho certo. Nunca renderiza.
+  const bufferMaker = new OfflineAudioContext(2, 1, sampleRate);
 
   const renderInto = async (items: typeof wanted, dstL: Float32Array, dstR: Float32Array) => {
     for (let from = 0; from < items.length; from += EXPORT_BATCH) {
-      if (cancelled()) throw new DOMException('Exportação cancelada', 'AbortError');
+      if (cancelled()) throw abortError();
       const batch = items.slice(from, from + EXPORT_BATCH);
-      const ctx = new OfflineAudioContext(2, totalFrames, sampleRate);
+
+      // 1) clipes do lote já convertidos (e no BPM/tom), com onde entram e de onde começam
+      const placed: Array<{ clip: AudioClip; track: Track; clipPlayLen: number; processed: AudioBuffer; when: number; offset: number }> = [];
+      for (const { clip, track } of batch) {
+        const clipPlayLen = clipPlayLength(clip);
+        const melodic = isMelodicTrack(track, tracks);
+        // trecho do clipe (em segundos do clipe) que cai nesta fatia
+        const localStart = Math.max(0, sliceStart - clip.startTime);
+        const localEnd = Math.min(clipPlayLen, sliceEnd - clip.startTime);
+        // clipe que só encosta na borda da fatia não tem o que tocar nela: fica de fora (não é erro)
+        if (localEnd - localStart <= 0.0005) continue;
+        const { buffer: processed, lead } = await processExportClip(bufferMaker, clip, alpha, melodic ? cents : 0, localStart, localEnd, step);
+        if (cancelled()) throw abortError();
+        const when = Math.max(0, (clip.startTime - sliceStart) * alpha);
+        const offset = Math.min(lead, Math.max(0, processed.duration - 1 / sampleRate));
+        placed.push({ clip, track, clipPlayLen, processed, when, offset });
+      }
+      if (placed.length === 0) {
+        await step();
+        continue;
+      }
+
+      // 2) o contexto vai só até onde o lote acaba. O render de [0, fim) sai igual com qualquer
+      // tamanho e, depois do fim do clipe, a saída é 0 exato: menos memória e menos render.
+      let endSec = 0;
+      let firstFrame = totalFrames;
+      for (const p of placed) {
+        endSec = Math.max(endSec, p.when + Math.max(0, p.processed.duration - p.offset));
+        firstFrame = Math.min(firstFrame, Math.max(0, Math.floor(p.when * sampleRate) - EDGE_FRAMES));
+      }
+      const ctxFrames = Math.max(1, Math.min(totalFrames, Math.ceil(endSec * sampleRate) + EDGE_FRAMES));
+      const ctx = new OfflineAudioContext(2, ctxFrames, sampleRate);
 
       const trackChannels = new Map<string, { gain: GainNode; panner: StereoPannerNode }>();
       const ensureChannel = (targetTrack: Track) => {
@@ -245,17 +335,7 @@ async function renderSliceOffline(
       };
 
       let scheduled = 0;
-      for (const { clip, track } of batch) {
-        const clipPlayLen = clipPlayLength(clip);
-        const melodic = isMelodicTrack(track, tracks);
-        // trecho do clipe (em segundos do clipe) que cai nesta fatia
-        const localStart = Math.max(0, sliceStart - clip.startTime);
-        const localEnd = Math.min(clipPlayLen, sliceEnd - clip.startTime);
-        // clipe que só encosta na borda da fatia não tem o que tocar nela: fica de fora (não é erro)
-        if (localEnd - localStart <= 0.0005) continue;
-        const { buffer: processed, lead } = await processExportClip(ctx, clip, alpha, melodic ? cents : 0, localStart, localEnd);
-        if (cancelled()) throw new DOMException('Exportação cancelada', 'AbortError');
-
+      for (const { clip, track, clipPlayLen, processed, when, offset } of placed) {
         const target = track.parentId ? tracks.find((t) => t.id === track.parentId) ?? track : track;
         const channel = ensureChannel(target);
         const source = ctx.createBufferSource();
@@ -288,8 +368,6 @@ async function renderSliceOffline(
           clipGain.connect(channel.gain);
         }
 
-        const when = Math.max(0, (clip.startTime - sliceStart) * alpha);
-        const offset = Math.min(lead, Math.max(0, (source.buffer?.duration ?? 0) - 1 / sampleRate));
         try {
           if (offset > 0) source.start(when, offset);
           else source.start(when);
@@ -298,21 +376,19 @@ async function renderSliceOffline(
           console.error('[bounce] agendamento falhou:', clip.name, err);
           throw new Error(`Não foi possível agendar o clipe "${clip.name}" na exportação.`);
         }
-        await yieldToUi();
       }
 
       if (scheduled > 0) {
         const rendered = await ctx.startRendering();
-        if (cancelled()) throw new DOMException('Exportação cancelada', 'AbortError');
+        if (cancelled()) throw abortError();
         const l = rendered.getChannelData(0);
         const r = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : l;
         const n = Math.min(totalFrames, rendered.length);
-        for (let i = 0; i < n; i++) {
-          dstL[i] += l[i];
-          dstR[i] += r[i];
-        }
+        // fora do trecho do clipe a saída do render é 0: soma só o trecho, em pedaços. Antes a
+        // música inteira era somada de uma vez a cada clipe (de 50 a 580 ms na tela)
+        await addStereo(dstL, dstR, l, r, firstFrame, n, step);
       }
-      await yieldToUi();
+      await step();
     }
   };
 
@@ -329,26 +405,20 @@ async function renderSliceOffline(
     const chR = new Float32Array(totalFrames);
     // o "volume igual" já entrou no canal, antes do limitador, igual à reprodução
     const ceiling = ANTI_CLIP_CEILING;
-    for (const group of groups) {
-      chL.fill(0);
-      chR.fill(0);
-      await renderInto(group, chL, chR);
-      if (cancelled()) throw new DOMException('Exportação cancelada', 'AbortError');
-      limitInPlace([chL, chR], sampleRate, { ceiling });
-      for (let i = 0; i < totalFrames; i++) {
-        accL[i] += chL[i];
-        accR[i] += chR[i];
-      }
-      await yieldToUi();
+    for (let g = 0; g < groups.length; g++) {
+      // o primeiro grupo já pega os canais zerados
+      if (g > 0) await zeroSliced([chL, chR], step);
+      await renderInto(groups[g], chL, chR);
+      if (cancelled()) throw abortError();
+      await limitInPlaceSliced([chL, chR], sampleRate, { ceiling }, step);
+      await addStereo(accL, accR, chL, chR, 0, totalFrames, step);
     }
   }
 
-  const mixed = createBufferFallback(totalFrames, 2, sampleRate);
-  mixed.copyToChannel(accL, 0);
-  mixed.copyToChannel(accR, 1);
   if (!applyMasterLimiter) return mixed;
 
   // Limitador de segurança do master, aplicado sobre a soma final (como na mesa de reprodução).
+  await step();
   const master = new OfflineAudioContext(2, totalFrames, sampleRate);
   const src = master.createBufferSource();
   src.buffer = mixed;
@@ -380,9 +450,16 @@ async function renderSliceOffline(
   // (no LR mágico, um por lado). O "volume igual" já entrou no fader master: o teto é o de sempre.
   if (useStore.getState().masterAntiClip) {
     const sides = [out.getChannelData(0), out.getChannelData(1)];
-    if (magic) sides.forEach((ch) => limitInPlace([ch], sampleRate));
-    else limitInPlace(sides, sampleRate);
-    sides.forEach((ch, c) => out.copyToChannel(ch, c));
+    if (magic) {
+      for (const ch of sides) await limitInPlaceSliced([ch], sampleRate, undefined, step);
+    } else {
+      await limitInPlaceSliced(sides, sampleRate, undefined, step);
+    }
+    // getChannelData já devolve o próprio canal do buffer: só copia de volta se não for o caso
+    for (let c = 0; c < 2; c++) {
+      const own = out.getChannelData(c);
+      if (own !== sides[c]) await setSliced(own, sides[c], 0, step);
+    }
   }
   return out;
 }
@@ -429,7 +506,7 @@ async function renderOffline(
       );
       buffers.push(buf);
     }
-    return concatAudioBuffers(buffers);
+    return concatAudioBuffers(buffers, createSlicer(cancelled));
   }
 
   // Música padrão (sem fatias de medley): renderiza do início ao fim respeitando BPM e Tom da música
@@ -456,14 +533,16 @@ async function renderOffline(
 async function timecodeBuffer(clip: AudioClip): Promise<AudioBuffer> {
   const audio = await exportAudioFor(clip);
   try {
-    return clipAudioToBuffer(audio);
+    // em pedaços: um timecode de 10 min convertido de uma vez segurava a tela
+    return await clipAudioToBufferSliced(audio, createSlicer());
   } finally {
     releaseClipAudio(clip.id);
   }
 }
 
-export async function renderLrMasterForSong(song: Song, state: ProjectState): Promise<AudioBuffer> {
-  return withSongAudio(song.id, () => renderOffline(song, state.tracks, state.clips, state.lrMasterActive, undefined, true));
+/** cancelled (opcional): o envio ao produtor para no próximo pedaço se o Play vier. */
+export async function renderLrMasterForSong(song: Song, state: ProjectState, cancelled: () => boolean = () => false): Promise<AudioBuffer> {
+  return withSongAudio(song.id, () => renderOffline(song, state.tracks, state.clips, state.lrMasterActive, undefined, true, cancelled));
 }
 
 /** A faixa Guia (onde fica a voz) e as faixas dentro dela. */
@@ -493,10 +572,10 @@ export function songHasGuide(song: Song, state: Pick<ProjectState, 'tracks' | 'c
  * muda na mixagem), no mesmo tempo e tom do show: é o que o leitor de letra ouve. O tempo bate
  * com o áudio de referência do produtor, que sai do mesmo render.
  */
-export async function renderGuideForSong(song: Song, state: ProjectState): Promise<AudioBuffer> {
+export async function renderGuideForSong(song: Song, state: ProjectState, cancelled: () => boolean = () => false): Promise<AudioBuffer> {
   const ids = guideTrackIds(state.tracks);
   const unity = state.tracks.map((t) => (ids.has(t.id) ? { ...t, volume: 0.8, pan: 0, antiClip: false } : t));
-  return withSongAudio(song.id, () => renderOffline(song, unity, state.clips, false, (t) => ids.has(t.id), false));
+  return withSongAudio(song.id, () => renderOffline(song, unity, state.clips, false, (t) => ids.has(t.id), false, cancelled));
 }
 
 export interface ExportProgress {
@@ -601,19 +680,22 @@ export async function measureSongLoudness(song: Song, state: ProjectState, cance
   const unity = state.tracks.map((t) => ({ ...t, volume: 0.8, antiClip: false }));
   const isBand = (t: Track) => !isFixedLevelTrack(t.id, unity);
   const buf = await withSongAudio(song.id, () => renderOffline(song, unity, state.clips, false, isBand, false, cancelled, 0.8, 1, true));
-  // o cálculo (~0,7 s por música no M2) vai para o worker: a tela e o streaming do disco seguem livres
-  return analyzeLoudness(buf);
+  // o cálculo (~0,7 s por música no M2) vai para o worker: a tela e o streaming do disco seguem
+  // livres. A cópia que vai para ele também sai em pedaços e para no Play
+  return analyzeLoudness(buf, createSlicer(cancelled));
 }
 
 /**
  * Tom da música pela IA: mix só das faixas melódicas (sem bateria, percussão, click e maestro),
  * faders em 0 dB, sem o tom/BPM ajustados. A mixagem para mono e a análise rodam no worker.
+ * cancelled: o Play para a análise no próximo pedaço (AbortError), em vez de ela ir até o fim da
+ * música com a música tocando. Sem cancelar, o render é exatamente o mesmo.
  */
-export async function detectSongKey(song: Song, state: ProjectState): Promise<{ key: string; confident: boolean } | null> {
+export async function detectSongKey(song: Song, state: ProjectState, cancelled: () => boolean = () => false): Promise<{ key: string; confident: boolean } | null> {
   const unity = state.tracks.map((t) => ({ ...t, volume: 0.8, antiClip: false }));
   const plain: Song = { ...song, bpmAdjust: 0, tuner: 0, medley: undefined };
-  const buf = await withSongAudio(song.id, () => renderOffline(plain, unity, state.clips, false, (t) => isMelodicTrack(t, unity), false));
-  return analyzeKey(buf);
+  const buf = await withSongAudio(song.id, () => renderOffline(plain, unity, state.clips, false, (t) => isMelodicTrack(t, unity), false, cancelled));
+  return analyzeKey(buf, createSlicer(cancelled));
 }
 
 /** Mix master de uma música; se falhar (memória apertada), libera o áudio dela e tenta mais uma vez. */

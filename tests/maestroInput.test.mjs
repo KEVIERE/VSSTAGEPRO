@@ -78,8 +78,9 @@ test('faixa Maestro: REC e microfone em cima do M e S, e o fader aparece como na
 
 test('o menu da entrada fica por cima da tela, sem ser cortado pela coluna das faixas', () => {
   const menu = read('components', 'MaestroInputMenu.tsx');
-  assert.match(menu, /createPortal\(/);
-  assert.match(menu, /document\.body,/);
+  // no <body> pelo PanelPortal (sai da tela junto com a timeline no Modo Show)
+  assert.match(menu, /<PanelPortal>/);
+  assert.match(read('components', 'PanelPortal.tsx'), /createPortal\(children, document\.body\)/);
   assert.match(menu, /aria-label="Canal da placa"/, 'escolhe o canal da placa');
   assert.match(menu, /<LedMeterH id="input-maestro"/, 'mostra o sinal do canal escolhido');
 });

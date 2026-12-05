@@ -94,20 +94,18 @@ test('Remote: consulta pendurada marca "sem sinal" pelos 6 s, sem esperar o praz
   assert.match(link, /if \(busy\) \{[\s\S]{0,200}if \(Date\.now\(\) - lastOk > LOST_MS\) setStatus\(\(s\) => \(s === 'connecting' \? s : 'lost'\)\);\s*return;\s*\}/);
 });
 
-test('pads: voltar ao Modo Show com música tocando não faz a saída parada rodar no meio da música', () => {
-  // armPads e o painel aberto (openPadOutput) esperam a música parar
-  assert.match(player, /if \(o\.ctx\.state !== 'running' && useStore\.getState\(\)\.transport\.isPlaying\) resumeWhenStopped\(o\);/);
-  // vale também para a saída recém-criada (antes só a parada)
-  assert.match(player, /if \(o\.ctx\.state !== 'running' && useStore\.getState\(\)\.transport\.isPlaying\) \{\s*resumeWhenStopped\(o\);\s*return o;\s*\}/);
-  assert.doesNotMatch(player, /!fresh/);
-  // sem saída ainda e com música tocando: armPads e o painel não criam AudioContext, esperam parar
-  assert.match(player, /if \(!hasPadOutput\(\) && useStore\.getState\(\)\.transport\.isPlaying\) \{ resumeWhenStopped\(null\); return; \}\s*const o = padOut\(\);/);
-  assert.match(player, /export function warmPadOutput\(\): void \{\s*if \(!hasPadOutput\(\) && useStore\.getState\(\)\.transport\.isPlaying\) \{ resumeWhenStopped\(null\); return; \}\s*openPadOutput\(\);/);
-  assert.match(player, /if \(!o\) \{ if \(showReady\) armPads\(\); return; \}/);
-  // só volta com o Modo Show aberto, a mesma saída e ainda parada; sair do Modo Show cancela
-  assert.match(player, /if \(showReady && out === o && o\.ctx\.state === 'suspended'\)/);
-  assert.match(player, /if \(!on\) \{\s*cancelResumeWhenStopped\(\);/);
-  // o toque num pad continua voltando na hora (ação do operador)
+test('pads: com música tocando, a saída abre e roda no bloco do motor, nunca no curto', () => {
+  // a saída parada de bloco curto não volta a rodar no meio da música: é fechada (parada, não
+  // mexe na placa) e trocada por uma no bloco do motor, que já roda antes do primeiro toque
+  assert.match(player, /function shrinksCardNow\(o: PadOut\): boolean \{\s*return o\.ctx\.state !== 'running' && useStore\.getState\(\)\.transport\.isPlaying && shortensCard\(o\.hint\);/);
+  assert.match(player, /if \(out && out\.ctx\.state !== 'closed' && shrinksCardNow\(out\)\) dropOutput\(out\);/);
+  assert.match(player, /const hint = padHintNow\(playing\);\s*const made = newPadContext\(audioEngine\.getOutputSinkId\(\), hint\);/);
+  assert.match(player, /out\.sink === audioEngine\.getOutputSinkId\(\) && !shrinksCardNow\(out\) \? out : openPadOutput\(\)/);
+  // a espera pela parada saiu: o painel e o Modo Show deixam a saída rodando já
+  assert.doesNotMatch(player, /resumeWhenStopped|cancelResumeWhenStopped|hasPadOutput/);
+  assert.match(player, /export function warmPadOutput\(\): void \{\s*openPadOutput\(\);\s*\}/);
+  assert.match(player, /const o = padOut\(\);\s*if \(o\.ctx\.state !== 'running'\) void o\.ctx\.resume\(\);\s*if \(o\.keepAlive\) return;/);
+  // o toque num pad continua rodando na hora
   assert.match(player, /const o = padOut\(\);\s*if \(o\.ctx\.state !== 'running'\) void o\.ctx\.resume\(\);\s*const src = o\.ctx\.createBufferSource\(\);/);
 });
 

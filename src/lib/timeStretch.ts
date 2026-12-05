@@ -1,8 +1,9 @@
 // Pool de workers para processar BPM/afinador em paralelo.
 // O áudio vai e volta em 16 bits quando possível: metade da memória do formato nativo.
 // Os workers fecham sozinhos quando ficam parados, devolvendo a memória ao navegador.
-import { clipAudioToBuffer } from '@/lib/audioLibrary';
+import { clipAudioToBuffer, clipAudioToBufferSliced } from '@/lib/audioLibrary';
 import type { ClipAudio } from '@/lib/audioLibrary';
+import { copyInt16, setSliced, type WorkStep } from '@/lib/workSlicer';
 
 type Samples = Int16Array | Float32Array;
 type OutputFormat = 'int16' | 'float';
@@ -109,18 +110,21 @@ export function stretchClipAudio(audio: ClipAudio, tempo: number, pitch: number)
 }
 
 // alpha = fator de duração (0.9 = 10% mais curto); cents = deslocamento de tom (100 = um semitom).
+// step (opcional): as cópias do clipe inteiro vão em pedaços, cedendo a vez à tela e parando no
+// Play (ver workSlicer.ts). O resultado é o mesmo; sem step, tudo segue como antes.
 export async function processClipAudioAsync(
   ctx: BaseAudioContext,
   audio: ClipAudio,
   alpha: number,
-  cents: number
+  cents: number,
+  step?: WorkStep
 ): Promise<AudioBuffer> {
   const needsTempo = Math.abs(alpha - 1) >= 1e-3;
   const needsPitch = Math.abs(cents) >= 1;
-  if (!needsTempo && !needsPitch) return clipAudioToBuffer(audio);
+  if (!needsTempo && !needsPitch) return step ? clipAudioToBufferSliced(audio, step) : clipAudioToBuffer(audio);
 
-  const left = audio.channels[0].slice();
-  const right = audio.channels[1] ? audio.channels[1].slice() : left;
+  const left = step ? await copyInt16(audio.channels[0], step) : audio.channels[0].slice();
+  const right = audio.channels[1] ? (step ? await copyInt16(audio.channels[1], step) : audio.channels[1].slice()) : left;
   const { left: outL, right: outR } = await stretchPool.run({
     left,
     right,
@@ -131,6 +135,11 @@ export async function processClipAudioAsync(
   });
 
   const out = ctx.createBuffer(2, outL.length, audio.sampleRate);
+  if (step) {
+    await setSliced(out.getChannelData(0), outL, 0, step);
+    await setSliced(out.getChannelData(1), outR, 0, step);
+    return out;
+  }
   out.copyToChannel(outL, 0);
   out.copyToChannel(outR, 1);
   return out;

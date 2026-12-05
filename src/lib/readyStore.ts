@@ -238,6 +238,9 @@ export interface ReadyRangeFile {
   frames: number;
   fullFrames: number;
   read(start: number, count: number): Promise<Int16Array[]>;
+  /** O arquivo aberto e o byte do quadro 0 de cada canal: um worker lê os trechos fora da tela. */
+  file: Blob;
+  offsets: number[];
 }
 
 /** Abre uma cópia pronta só pelo cabeçalho; os trechos são lidos do disco quando pedidos. */
@@ -253,6 +256,8 @@ export async function openEntryRange(dir: FileSystemDirectoryHandle, name: strin
       channelCount: count,
       frames,
       fullFrames,
+      file,
+      offsets: Array.from({ length: count }, (_, c) => HEADER_INTS * 4 + c * frames * 2),
       read(start: number, n: number) {
         const from = Math.max(0, Math.min(frames, start));
         const to = Math.max(from, Math.min(frames, from + n));

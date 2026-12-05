@@ -4,6 +4,7 @@ import { useStore } from '@/store';
 import type { Song } from '@/types';
 import { isLocalClient, type RepertoireStatusRaw } from '@/lib/localNetwork';
 import { localProducerPost } from '@/lib/localClientApi';
+import { createSlicer, type WorkStep } from '@/lib/workSlicer';
 
 const BUCKET = 'prompter-audio';
 const FN = 'prompter-audio';
@@ -33,9 +34,15 @@ export async function callPrompterFn<T>(body: Record<string, unknown>): Promise<
 }
 
 const REF_KBPS = 48;
-const MP3_CHUNK = 1152 * 64;
+// Amostras por chamada ao codificador (um quadro MP3). O MP3 sai igual com qualquer tamanho
+// (conferido byte a byte: o LAME guarda as amostras por dentro); com 1152 * 64 cada chamada
+// segurava a tela de 300 ms a 1 s (medido num i9). O orçamento do pedaço só é conferido depois
+// de cada chamada, então ela entra inteira por cima dos 4 ms: com 1152 fica em uns 0,9 ms
+// (máximo 1,7) no i9, metade do que dava com 1152 * 2.
+const MP3_CHUNK = 1152;
 
-export async function encodeMonoMp3(samples: Float32Array, sampleRate: number): Promise<Blob> {
+/** step (opcional): ponto de parada entre os blocos; cede a vez à tela e para no Play. */
+export async function encodeMonoMp3(samples: Float32Array, sampleRate: number, step: WorkStep = createSlicer()): Promise<Blob> {
   const { Mp3Encoder } = await import('@breezystack/lamejs');
   const enc = new Mp3Encoder(1, sampleRate, REF_KBPS);
   const parts: Uint8Array[] = [];
@@ -48,8 +55,9 @@ export async function encodeMonoMp3(samples: Float32Array, sampleRate: number): 
     }
     const out = enc.encodeBuffer(n === MP3_CHUNK ? pcm : pcm.subarray(0, n));
     if (out.length) parts.push(new Uint8Array(out));
-    // Libera a tela entre os blocos para o programa não travar enquanto codifica.
-    await new Promise((r) => setTimeout(r, 0));
+    // Libera a tela entre os blocos para o programa não travar enquanto codifica (por tempo:
+    // com blocos pequenos, um setTimeout por bloco esperaria 4 ms a cada um).
+    await step();
   }
   const tail = enc.flush();
   if (tail.length) parts.push(new Uint8Array(tail));
@@ -57,8 +65,9 @@ export async function encodeMonoMp3(samples: Float32Array, sampleRate: number): 
 }
 
 // Versão leve (MP3 mono, 22 kHz, 48 kbps) da mixagem LR, com o BPM e o tom do show, só para referência do produtor.
-export async function renderReference(song: Song, rendered?: AudioBuffer): Promise<Blob> {
-  const full = rendered ?? await renderLrMasterForSong(song, useStore.getState());
+// cancelled (opcional): o Play para o render e a codificação no próximo pedaço (AbortError).
+export async function renderReference(song: Song, rendered?: AudioBuffer, cancelled: () => boolean = () => false): Promise<Blob> {
+  const full = rendered ?? await renderLrMasterForSong(song, useStore.getState(), cancelled);
   const length = Math.max(1, Math.ceil(full.duration * REF_RATE));
   const ctx = new OfflineAudioContext(1, length, REF_RATE);
   const src = ctx.createBufferSource();
@@ -66,11 +75,14 @@ export async function renderReference(song: Song, rendered?: AudioBuffer): Promi
   src.connect(ctx.destination);
   src.start();
   const mono = await ctx.startRendering();
-  return encodeMonoMp3(mono.getChannelData(0), REF_RATE);
+  return encodeMonoMp3(mono.getChannelData(0), REF_RATE, createSlicer(cancelled));
 }
 
-/** WAV 16 bits da mixagem inteira: é o que o leitor de letra do Mac recebe (qualidade cheia para separar a voz). */
-export function encodeWav16(buf: AudioBuffer): ArrayBuffer {
+// Quadros por pedaço do WAV 16 bits (cada quadro estéreo são 2 setInt16: uns 1,3 ms num i9).
+const WAV16_SLICE = 1 << 14;
+
+/** Cabeçalho do WAV 16 bits e quem escreve um trecho de quadros (o mesmo para os dois jeitos). */
+function wav16(buf: AudioBuffer): { out: ArrayBuffer; frames: number; write: (from: number, to: number) => void } {
   const ch = Math.min(2, buf.numberOfChannels);
   const n = buf.length;
   const out = new ArrayBuffer(44 + n * ch * 2);
@@ -81,15 +93,37 @@ export function encodeWav16(buf: AudioBuffer): ArrayBuffer {
   v.setUint32(28, buf.sampleRate * ch * 2, true); v.setUint16(32, ch * 2, true); v.setUint16(34, 16, true);
   str(36, 'data'); v.setUint32(40, n * ch * 2, true);
   const data = Array.from({ length: ch }, (_, c) => buf.getChannelData(c));
-  let o = 44;
-  for (let i = 0; i < n; i++) {
-    for (let c = 0; c < ch; c++) {
-      const x = Math.max(-1, Math.min(1, data[c][i]));
-      v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true);
-      o += 2;
+  const write = (from: number, to: number) => {
+    let o = 44 + from * ch * 2;
+    for (let i = from; i < to; i++) {
+      for (let c = 0; c < ch; c++) {
+        const x = Math.max(-1, Math.min(1, data[c][i]));
+        v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+        o += 2;
+      }
     }
+  };
+  return { out, frames: n, write };
+}
+
+/** WAV 16 bits da mixagem inteira: é o que o leitor de letra do Mac recebe (qualidade cheia para separar a voz). */
+export function encodeWav16(buf: AudioBuffer): ArrayBuffer {
+  const w = wav16(buf);
+  w.write(0, w.frames);
+  return w.out;
+}
+
+/**
+ * O mesmo WAV de encodeWav16, byte a byte, em pedaços: a música inteira de uma vez segurava a
+ * tela por quase 1 s (4 min estéreo, num i9). step cede a vez e para no Play.
+ */
+export async function encodeWav16Sliced(buf: AudioBuffer, step: WorkStep): Promise<ArrayBuffer> {
+  const w = wav16(buf);
+  for (let a = 0; a < w.frames; a += WAV16_SLICE) {
+    w.write(a, Math.min(w.frames, a + WAV16_SLICE));
+    await step();
   }
-  return out;
+  return w.out;
 }
 
 export async function uploadReferenceBlob(showId: string, directorKey: string, songId: string, blob: Blob): Promise<void> {

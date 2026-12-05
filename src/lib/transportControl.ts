@@ -1,7 +1,6 @@
 import { useStore } from '@/store';
 import { audioEngine } from '@/lib/audioEngine';
 import { computeNextSongId, cursorFor } from '@/lib/playFlow';
-import { previousRegionStart } from '@/lib/regions';
 import { entryPoint } from '@/lib/medley';
 import { audioRecorder, saveRecordingToMaestro } from '@/lib/audioRecorder';
 
@@ -85,16 +84,17 @@ export function togglePlayPause() {
   else startPlayback();
 }
 
+/**
+ * Stop é stop: para e volta ao início da música, com ou sem regiões marcadas. Antes ele voltava ao
+ * começo da região em que estava (como numa DAW), e o dono queria o início total. No medley, o
+ * Play a partir do 0 já entra na primeira parte marcada (entryPoint).
+ */
 export function stopPlayback() {
   finalizeActiveRecording();
   const st = useStore.getState();
-  const songId = st.transport.currentSongId ?? st.selectedSongId;
-  const position = st.transport.isPlaying && audioEngine.isRunning() ? audioEngine.getCurrentTime() : st.transport.currentTime;
-  const song = st.songs.find((sg) => sg.id === songId);
-  const returnTo = previousRegionStart(song?.regions, position);
   audioEngine.stopAll();
   st.setQueuedRegion(null);
-  st.stop(returnTo);
+  st.stop(0);
 }
 
 /** Mantém a próxima engatilhada em dia quando a playlist muda, sem desfazer uma próxima escolhida à mão. */

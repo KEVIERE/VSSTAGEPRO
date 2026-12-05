@@ -15,7 +15,7 @@
 // envoltória, conferência com o medidor do programa (C, com nova tentativa se o pico passar) e a
 // gravação de cada clipe inteiro (B).
 import { useStore } from '@/store';
-import { acquireBackgroundTurn, type BackgroundLease } from '@/lib/backgroundGate';
+import { acquireBackgroundTurn, backgroundWaitReason, type BackgroundLease } from '@/lib/backgroundGate';
 import { getClipSource } from '@/lib/audioLibrary';
 import { deviceSampleRate } from '@/lib/audioDecoder';
 import { wavHeaderPcm24 } from '@/lib/wavEncoder';
@@ -24,6 +24,7 @@ import { makeReader } from '@/lib/trackLevelAnalyzer';
 import { buildPlan, unitContext, type PcmChannel, type SongPlan, type UnitContext } from '@/lib/trackLevelCore';
 import { entryFromResult, identifySource, knownSourceId, levelNow, measuredGains, structureSig, type SourceIdOf } from '@/lib/trackLevelCache';
 import { abortError, isAbort, MeasureFailure, runSongMeasure, transferList, type MeterPort, type MixResult } from '@/lib/trackLevelRun';
+import { BUSY_NOTICE_MS, waitNotice, type WaitNotice } from '@/lib/trackLevelQueue';
 import { LIMIT_EPS_DB, makeRow, maxGainUnderCeiling, outPeakBound, toDb } from '@/lib/trackLevel';
 import {
   AT_TARGET_DB, blockSizeFor, encodeEnvelope, ENV_MARGIN_DB, envelopeKeyOf, envelopeMaxDb, inputSigOf, LIMIT_CAP_DB,
@@ -61,8 +62,8 @@ export interface VolumeTargetProgress {
   phase: VolumeTargetPhase | null;
   /** Andamento de tudo (0 a 1). */
   fraction: number;
-  /** Esperando a vez: música tocando ou o programa ocupado. */
-  waiting: 'play' | 'busy' | null;
+  /** Esperando a vez: outro trabalho na frente ('busy') ou a música abrindo ('show'). */
+  waiting: WaitNotice;
 }
 
 export type VolumeTargetStatus = 'unchanged' | 'gain' | 'limited' | 'skipped' | 'failed';
@@ -497,9 +498,35 @@ interface SongCtx {
   progress: (phase: VolumeTargetPhase, fraction: number) => void;
 }
 
+/** Rastreio dos picos desligado: a medida da mistura de agora não usa os picos por bloco. */
+const NO_TRACKING_FLOOR = Number.POSITIVE_INFINITY;
+
+/**
+ * A mistura de agora da unidade na música, a mesma medida da análise da janela (o mesmo medidor,
+ * o áudio como toca agora). Só a passada de medida: sem envoltória a mais (o arquivo lido já é o
+ * que toca) e sem o rastreio fino dos picos.
+ */
+async function measureMix(o: SongCtx, plan: SongPlan, rate: number, mono: boolean): Promise<MixResult> {
+  const setup: SessionSetup = {
+    plan, format: mono ? 'mono' : 'stereo', block: blockSizeFor(plan.totalFrames, rate), floor: NO_TRACKING_FLOOR,
+    others: plan.clips.map(() => []),
+  };
+  const port = workerPort(setup) ?? localPort(setup);
+  const reader = makeReader(o.songId, rate);
+  try {
+    return await runSongMeasure({
+      plan, read: reader.read, shouldStop: o.shouldStop,
+      meter: counted(scanMeter(port), plan.windows, (f) => o.progress('reading', 0.4 * f)),
+    });
+  } finally {
+    reader.release();
+    port.close();
+  }
+}
+
 async function processSong(o: SongCtx): Promise<Prepared> {
   await identifyClips(o.unitId, o.songId);
-  const st = useStore.getState();
+  let st = useStore.getState();
   const rate = deviceSampleRate();
   const ctx = unitContext(st.tracks, o.unitId, st.lrMasterActive);
   const plan = buildPlan(ctx, o.songId, st.clips, rate);
@@ -510,8 +537,20 @@ async function processSong(o: SongCtx): Promise<Prepared> {
     songId: o.songId, fp, sources, changes: [], before: undefined, after: null, ...rest, result: { ...emptyResult(o.songId), ...r },
   });
   if (!plan.clips.some((c) => c.bus === 0)) return make({ status: 'skipped' });
-  const line = unitInputLine(st, ctx, o.songId, rate, idNow);
   const mono = o.target.format === 'mono';
+  let line = unitInputLine(st, ctx, o.songId, rate, idNow);
+  if (!line.limited && !line.level && line.sig !== null) {
+    // Aplicar às cegas numa música sem a medida que vale (a rodinha de um clipe, um clipe novo):
+    // mede a mistura de agora, como a janela mediria, e segue pela prévia. Sem isto o limitador
+    // partia da base e gravava o mesmo fator em todos os clipes, e o equilíbrio entre eles saía
+    // diferente do Aplicar feito depois de medir
+    const r = await measureMix(o, plan, rate, mono);
+    // mudou durante a medida: a música volta para a fila e a próxima tentativa parte do estado novo
+    if (!stillSame(make({}), o.unitId)) throw abortError();
+    useStore.getState().setTrackLoudness(o.unitId, o.songId, entryFromResult(r, plan, line.sig, line.gains, line.restGains));
+    st = useStore.getState();
+    line = unitInputLine(st, ctx, o.songId, rate, idNow);
+  }
   const row = makeRow({
     songId: o.songId, level: line.level, format: o.target.format, mode: o.target.mode, included: true,
     boostRoomDb: Infinity, songSec: song?.duration ?? 0,
@@ -841,10 +880,16 @@ function failureText(err: unknown): string {
 
 type StopReason = 'play' | 'canceled' | 'changed';
 
-/** Espera a vez no portão de fundo; música começando a tocar ou cancelar desistem da espera. */
-function waitTurn(onWait: (w: 'play' | 'busy') => void, stopReason: () => StopReason | null): Promise<BackgroundLease | StopReason> {
+/**
+ * Espera a vez no portão, na frente do trabalho invisível (o Aplicar é o que a janela espera);
+ * música começando a tocar ou cancelar desistem da espera. O aviso segue a mesma regra da análise
+ * (waitNotice): só espera real e longa, com o motivo certo, e depois de avisar fica até a vez chegar.
+ */
+function waitTurn(onWait: (w: WaitNotice) => void, stopReason: () => StopReason | null): Promise<BackgroundLease | StopReason> {
   return new Promise((resolve) => {
     let done = false;
+    const started = Date.now();
+    let shown: WaitNotice = null;
     const timer = setInterval(() => {
       if (done) return;
       const why = stopReason();
@@ -854,9 +899,18 @@ function waitTurn(onWait: (w: 'play' | 'busy') => void, stopReason: () => StopRe
         resolve(why);
         return;
       }
-      onWait(useStore.getState().transport.isPlaying ? 'play' : 'busy');
+      const next = waitNotice({
+        playing: useStore.getState().transport.isPlaying,
+        elapsedMs: Date.now() - started,
+        busyMs: BUSY_NOTICE_MS,
+        reason: backgroundWaitReason(),
+        shown,
+      });
+      if (next === shown) return;
+      shown = next;
+      onWait(next);
     }, 200);
-    acquireBackgroundTurn().then((lease) => {
+    acquireBackgroundTurn({ priority: 'foreground' }).then((lease) => {
       if (done) { lease.release(); return; }
       done = true;
       clearInterval(timer);
@@ -892,7 +946,7 @@ async function runTarget(req: VolumeTargetRequest): Promise<VolumeTargetReport> 
   const results: VolumeTargetSongResult[] = [];
   const prepared: Prepared[] = [];
   let done = 0;
-  const progress = (songId: string | null, phase: VolumeTargetPhase | null, songFraction: number, waitingFor: 'play' | 'busy' | null = null) => {
+  const progress = (songId: string | null, phase: VolumeTargetPhase | null, songFraction: number, waitingFor: WaitNotice = null) => {
     req.onProgress?.({
       unitId: req.unitId, done, total, songId, phase,
       fraction: total > 0 ? Math.min(1, (done + songFraction) / total) : 1, waiting: waitingFor,

@@ -6,7 +6,47 @@ import { nextRepeat, regionAt, repeatLabel, sortedRegions } from '@/lib/regions'
 import { audioEngine } from '@/lib/audioEngine';
 import { useLiveFill } from '@/lib/frameClock';
 import { registerCommand } from '@/lib/shortcuts/runtime';
+import { panelHiddenNow, usePanelScope } from '@/lib/panelScope';
 
+/**
+ * Atalhos das partes da música no ar, sem desenho. Ficam fora dos pads porque a linha da música
+ * no ar pode estar recolhida (o Modo Show abre com todas recolhidas): os pads somem, mas L e N
+ * continuam valendo no show. A playlist monta este componente para a música no ar que tem partes,
+ * com a linha aberta ou recolhida.
+ */
+export function SectionKeys({ song }: { song: Song }) {
+  const sectionKeys = useStore((s) => s.sectionKeys);
+  // A playlist fica montada ao sair do Modo Show (com a lateral fechada ela some ainda larga, com
+  // estes atalhos): escondida, as teclas não são tomadas, como quando ela era desmontada.
+  const scope = usePanelScope();
+
+  // L (loop da parte) e N (pular parte), ou as teclas que o usuário escolheu: valem só com o
+  // botão de atalhos das partes ligado. As teclas 1 a 9 são dos pads do Modo Show; P abre os pads.
+  useEffect(() => {
+    if (!sectionKeys) return;
+    const songOf = () => useStore.getState().songs.find((x) => x.id === song.id);
+    const offLoop = registerCommand('show.regionLoop', (e) => {
+      if (e.repeat || panelHiddenNow(scope)) return false;
+      const st = useStore.getState();
+      const sg = songOf();
+      if (!sg) return false;
+      const cur = regionAt(sortedRegions(sg.regions), st.transport.currentTime);
+      if (!cur) return false;
+      st.updateSongRegion(sg.id, cur.id, { loop: !cur.loop });
+    });
+    const offSkip = registerCommand('show.regionSkip', (e) => {
+      if (e.repeat || panelHiddenNow(scope)) return false;
+      const sg = songOf();
+      if (!sg) return false;
+      skipSection(sg);
+    });
+    return () => { offLoop(); offSkip(); };
+  }, [sectionKeys, song.id, scope]);
+
+  return null;
+}
+
+/** Pads das partes da música no ar (linha aberta no Modo Show). L e N ficam no SectionKeys. */
 export function SectionPads({ song }: { song: Song }) {
   const regions = useMemo(() => sortedRegions(song.regions), [song.regions]);
   // Só o id da parte no ar e o da seguinte: antes os pads assinavam o cursor e redesenhavam todos
@@ -16,29 +56,6 @@ export function SectionPads({ song }: { song: Song }) {
   const queuedId = useStore((s) => (s.queuedRegion?.songId === song.id ? s.queuedRegion.regionId : null));
   const sectionKeys = useStore((s) => s.sectionKeys);
   const toggleSectionKeys = useStore((s) => s.toggleSectionKeys);
-
-  // L (loop da parte) e N (pular parte), ou as teclas que o usuário escolheu: valem só com o
-  // botão de atalhos das partes ligado. As teclas 1 a 9 são dos pads do Modo Show; P abre os pads.
-  useEffect(() => {
-    if (!sectionKeys) return;
-    const songOf = () => useStore.getState().songs.find((x) => x.id === song.id);
-    const offLoop = registerCommand('show.regionLoop', (e) => {
-      if (e.repeat) return false;
-      const st = useStore.getState();
-      const sg = songOf();
-      if (!sg) return false;
-      const cur = regionAt(sortedRegions(sg.regions), st.transport.currentTime);
-      if (!cur) return false;
-      st.updateSongRegion(sg.id, cur.id, { loop: !cur.loop });
-    });
-    const offSkip = registerCommand('show.regionSkip', (e) => {
-      if (e.repeat) return false;
-      const sg = songOf();
-      if (!sg) return false;
-      skipSection(sg);
-    });
-    return () => { offLoop(); offSkip(); };
-  }, [sectionKeys, song.id]);
 
   if (regions.length === 0) return null;
   const nextRegion = nextRegionId ? regions.find((r) => r.id === nextRegionId) ?? null : null;

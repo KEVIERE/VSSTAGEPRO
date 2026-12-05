@@ -8,7 +8,7 @@
 // escrito. A última posição de ready vira 1 quando o clipe inteiro chegou.
 
 /** Igual a SLOT_FRAMES em clipPlayerProcessor.js e audioStreamer.ts. */
-const SLOT_SHIFT = 14;
+export const SLOT_SHIFT = 14;
 const SLOT_FRAMES = 1 << SLOT_SHIFT;
 
 export interface SharedPort {
@@ -126,6 +126,13 @@ export class SharedClipStore {
   private complete = false;
   /** O bloco voltou para os guardados: escrita atrasada (leitura do disco em voo) é ignorada. */
   private released = false;
+  /**
+   * Escritas feitas fora da tela (worker de leitura do disco) ainda em andamento. Enquanto houver
+   * alguma, o bloco solto não volta para os guardados: senão a escrita atrasada cairia no áudio
+   * da pista que pegou o bloco em seguida.
+   */
+  private holds = 0;
+  private giveBackLater = false;
 
   constructor(total: number, stereo: boolean, blocks?: { left: SharedArrayBuffer; right: SharedArrayBuffer | null }) {
     this.total = Math.max(0, total | 0);
@@ -142,8 +149,62 @@ export class SharedClipStore {
   release() {
     if (this.released) return;
     this.released = true;
+    // escrita de fora em andamento: o bloco volta quando ela terminar (unhold)
+    if (this.holds > 0) {
+      this.giveBackLater = true;
+      return;
+    }
+    this.giveBack();
+  }
+
+  private giveBack() {
     guardarBloco(this.left.buffer as SharedArrayBuffer);
     if (this.stereo && this.right !== this.left) guardarBloco(this.right.buffer as SharedArrayBuffer);
+  }
+
+  /**
+   * Uma escrita de fora da tela vai começar (o worker escreve direto em left/right). false: o bloco
+   * já foi solto (pode até já servir a outra pista); quem chamou não manda nada ao worker.
+   */
+  hold(): boolean {
+    if (this.released) return false;
+    this.holds++;
+    return true;
+  }
+
+  /** A pista saiu de uso: o bloco não recebe mais nada (pode já ser de outra pista). */
+  isReleased(): boolean {
+    return this.released;
+  }
+
+  /** A escrita de fora terminou (ou falhou): o bloco solto no meio dela volta agora. */
+  unhold() {
+    if (this.holds > 0) this.holds--;
+    if (this.holds === 0 && this.giveBackLater) {
+      this.giveBackLater = false;
+      this.giveBack();
+    }
+  }
+
+  /** Escritas de fora ainda em andamento (para os testes e o diagnóstico). */
+  pendingWrites(): number {
+    return this.holds;
+  }
+
+  /**
+   * O trecho [s, e) já foi escrito por fora (worker): só marca, sem copiar nada na tela. Os pedaços
+   * que ficaram inteiros viram 1 para o reprodutor, como em write().
+   */
+  markWritten(s: number, e: number) {
+    if (this.released) return;
+    const a = Math.max(0, s | 0);
+    const b = Math.min(this.total, e | 0);
+    if (b <= a) return;
+    // par da escrita atômica que o worker faz no fim: o que ele escreveu fica visível antes dos 1
+    Atomics.load(this.left, a);
+    if (this.stereo && this.right !== this.left) Atomics.load(this.right, a);
+    this.addRange(a, b);
+    this.markReady(a, b);
   }
 
   /** Mensagem 'stream' que entrega o bloco ao reprodutor (compartilhado, não copiado). */
@@ -164,6 +225,11 @@ export class SharedClipStore {
       this.right.set(a === 0 && e - s === rr.length ? rr : rr.subarray(a, a + e - s), s);
     }
     this.addRange(s, e);
+    this.markReady(s, e);
+  }
+
+  /** Marca os pedaços de [s, e) que ficaram inteiros (sempre depois dos dados escritos). */
+  private markReady(s: number, e: number) {
     // só depois dos dados escritos: o reprodutor lê o pedaço quando vê o 1
     const c0 = s >> SLOT_SHIFT;
     const c1 = (e - 1) >> SLOT_SHIFT;

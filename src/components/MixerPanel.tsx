@@ -14,6 +14,7 @@ import TimecodeMixerChannel from '@/components/TimecodeMixerChannel';
 import MasterVuPanel from '@/components/VuMeter';
 import BrandPlate from '@/components/BrandPlate';
 import { meterLevel, subscribeMeters } from '@/lib/meterBus';
+import { usePanelScope, whileVisible } from '@/lib/panelScope';
 import { gainToFader } from '@/lib/faderScale';
 import { useSkin } from '@/lib/useSkin';
 import { beginHistoryGesture, endHistoryGesture, historyGestureStep } from '@/lib/historyGesture';
@@ -165,6 +166,8 @@ function readoutView(shown: number): { text: string; className: string } {
 // direto no elemento, só quando o número ou a cor mudam.
 function LevelReadout({ id, title }: { id: string; title: string }) {
   const ref = useRef<HTMLSpanElement>(null);
+  // mixer escondido embaixo dos pads (Modo Show): o mostrador para de ouvir e volta lendo o de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -187,10 +190,12 @@ function LevelReadout({ id, title }: { id: string; title: string }) {
         if (hold.db > -60) expire = window.setTimeout(apply, READOUT_HOLD_MS - (now - hold.at) + 20);
       }
     };
-    apply();
-    const off = subscribeMeters(apply);
-    return () => { off(); window.clearTimeout(expire); };
-  }, [id]);
+    return whileVisible(scope, () => {
+      apply();
+      const off = subscribeMeters(apply);
+      return () => { off(); window.clearTimeout(expire); expireFor = -1; };
+    });
+  }, [id, scope]);
   // o texto é do efeito (escrito antes de pintar); o React não guarda um nó de texto aqui
   return <span ref={ref} className={`${READOUT_BASE} `} title={title} />;
 }
@@ -852,6 +857,24 @@ const MIXER_SCROLL_H = 12;
 let lastFitBox: { scale: number; w: number } | null = null;
 
 /**
+ * Ids dos canais de topo (subgrupos e tracks soltas; as filhas tocam pelo canal do pai), guardados
+ * pela lista de faixas. O seletor roda a cada mudança da store (10 vezes por segundo tocando):
+ * antes refazia a ordem e um `some` por canal (68 x 68 voltas) a cada vez. Agora só refaz quando
+ * as faixas mudam, e devolve o mesmo array quando a lista de canais é a mesma.
+ */
+let channelsMemo: { tracks: Track[]; ids: string[] } | null = null;
+export function topChannelIds(tracks: Track[]): string[] {
+  if (channelsMemo && channelsMemo.tracks === tracks) return channelsMemo.ids;
+  const top = new Set<string>();
+  for (const t of tracks) if (!t.parentId) top.add(t.id);
+  const ids = routableTrackIds(tracks).filter((id) => top.has(id));
+  const prev = channelsMemo?.ids;
+  const same = !!prev && prev.length === ids.length && prev.every((id, i) => id === ids[i]);
+  channelsMemo = { tracks, ids: same && prev ? prev : ids };
+  return channelsMemo.ids;
+}
+
+/**
  * Mixer. `fit` (Modo Show): os canais se ajustam à largura da tela, sem rolar e sem sobrar
  * espaço; com poucos canais o mixer cresce (até 60% da altura), com muitos ele encolhe.
  */
@@ -859,7 +882,7 @@ let lastFitBox: { scale: number; w: number } | null = null;
 // com o App inteiro, a cada conferência da Rede Local e do Show Online).
 export default memo(MixerPanel);
 
-function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
+function MixerPanel({ fit = false, concealed = false }: { fit?: boolean; concealed?: boolean } = {}) {
   const mixerVisible = useStore((s) => s.mixerVisible);
   const toggleMixer = useStore((s) => s.toggleMixer);
   const magicRoutingActive = useStore((s) => s.magicRoutingActive);
@@ -897,10 +920,13 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
   // O mixer do Modo Show nasce na última escala medida: sem isso ele montava sem escala e o
   // setFitBox do efeito abaixo pedia um segundo render e outro layout no quadro de abrir.
   const [fitBox, setFitBox] = useState<{ scale: number; w: number } | null>(() => (fit && mixerVisible ? lastFitBox : null));
+  // O mesmo mixer serve a timeline e o Modo Show (não é mais desmontado na troca): ao entrar no
+  // Modo Show ele já desenha na última escala medida, sem esperar o efeito pedir outro desenho.
+  const box = fit && mixerVisible ? fitBox ?? lastFitBox : null;
 
   // Só os ids dos canais de topo (subgrupos e tracks soltas; as filhas tocam pelo canal do pai).
   // Mexer no fader cria outro array de faixas, mas a lista de canais é a mesma: o mixer não redesenha.
-  const allChannels = useStore(useShallow((s) => routableTrackIds(s.tracks).filter((id) => s.tracks.some((t) => t.id === id && !t.parentId))));
+  const allChannels = useStore(useShallow((s) => topChannelIds(s.tracks)));
 
   useLayoutEffect(() => {
     if (!fit || !mixerVisible) { setFitBox(null); return; }
@@ -928,10 +954,29 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
     return () => ro.disconnect();
   }, [fit, mixerVisible, skin, allChannels.length]);
 
+  // Rolagem dos canais na troca do Modo Show: o mixer não remonta mais, e a rolagem de um modo
+  // (em outra escala) passava para o outro, com canais cortados no começo. Cada troca volta ao
+  // começo, como quando ele remontava. Escondido (pads por cima, sem largura) a rolagem não muda:
+  // fica marcado e zera quando ele aparece, antes da pintura.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const scrollFit = useRef(fit);
+  const scrollReset = useRef(false);
+  useLayoutEffect(() => {
+    if (scrollFit.current !== fit) {
+      scrollFit.current = fit;
+      scrollReset.current = true;
+    }
+    if (!scrollReset.current) return;
+    const el = scrollRef.current;
+    if (!el || el.clientWidth === 0) return;
+    scrollReset.current = false;
+    if (el.scrollLeft !== 0) el.scrollLeft = 0;
+  }, [fit, concealed, mixerVisible]);
+
   if (!mixerVisible) {
     return (
       <div
-        className="flex items-center justify-center h-7 bg-logic-bg-deep border-t border-logic-border-dark cursor-pointer hover:bg-logic-bg-panel transition-colors"
+        className={`${concealed ? 'hidden' : 'flex'} items-center justify-center h-7 bg-logic-bg-deep border-t border-logic-border-dark cursor-pointer hover:bg-logic-bg-panel transition-colors`}
         onClick={toggleMixer}
       >
         <div className="flex items-center gap-2 text-2xs text-logic-text-muted uppercase tracking-wider">
@@ -944,10 +989,14 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
   }
 
   return (
+    // concealed: pads no lugar do mixer (Modo Show). Ele fica montado, só escondido, e a escala do
+    // Modo Show continua medindo a coluna de fora (o pai direto, por isso a classe vai aqui).
+    // 60vh: fora do Modo Show o mixer era filho da tela inteira (h-screen); agora fica dentro da
+    // coluna da playlist e da timeline, e o limite continua o mesmo de antes.
     <div
       ref={faceRef}
-      className="console-face console-screws flex flex-col shrink-0 border-t border-black overflow-hidden"
-      style={fitBox ? { height: `${RAIL_H + 1 + MIXER_SCROLL_H + Math.ceil(BED_H * fitBox.scale)}px` } : { height: '300px', maxHeight: '60%' }}
+      className={`console-face console-screws ${concealed ? 'hidden' : 'flex'} flex-col shrink-0 border-t border-black overflow-hidden`}
+      style={box ? { height: `${RAIL_H + 1 + MIXER_SCROLL_H + Math.ceil(BED_H * box.scale)}px` } : { height: '300px', maxHeight: '60vh' }}
     >
       {/* Trilho de cima */}
       <div
@@ -969,16 +1018,18 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
       {/* data-selectable: clicar no mixer não apaga a seleção da timeline (são separadas) */}
       <div className="console-bed flex-1 flex overflow-hidden min-h-0" data-selectable="mixer" onClick={onBedClick}>
         {/* sobra à esquerda: painel do aparelho, a lateral de metal colada nos canais e a placa da marca */}
+        {/* No Modo Show (fit) as laterais ficam escondidas: a placa e os VUs nem montam (os VUs
+            rodavam quadro a quadro e o loudness redesenhava 10 vezes por segundo sem aparecer) */}
         <div ref={leftSideRef} className={`vs-bed-side is-left ${fit ? 'hidden' : `flex-1 ${skin === 'analogica' ? 'min-w-[168px]' : 'min-w-0'} flex`} items-center justify-center`}>
-          {skin === 'analogica' && <BrandPlate />}
+          {!fit && skin === 'analogica' && <BrandPlate />}
         </div>
-        <div className="vs-mixer-scroll flex min-w-0 shrink overflow-x-auto overflow-y-hidden">
+        <div ref={scrollRef} className="vs-mixer-scroll flex min-w-0 shrink overflow-x-auto overflow-y-hidden">
         {/* no Modo Show os canais ficam no tamanho natural e são escalados (até 80%) para caber */}
-        <div className="shrink-0" style={fitBox ? { width: fitBox.w * fitBox.scale, height: BED_H * fitBox.scale } : { display: 'contents' }}>
+        <div className="shrink-0" style={box ? { width: box.w * box.scale, height: BED_H * box.scale } : { display: 'contents' }}>
         <div
           ref={channelsRef}
           className={`vs-plate flex min-w-fit border-l border-r border-logic-border-dark ${fit ? 'w-max origin-top-left' : ''}`}
-          style={fit ? { height: BED_H, transform: fitBox ? `scale(${fitBox.scale})` : undefined } : undefined}
+          style={fit ? { height: BED_H, transform: box ? `scale(${box.scale})` : undefined } : undefined}
         >
           {skin === 'estudio' && <EsRowLabels />}
           <TimecodeMixerChannel />
@@ -1246,7 +1297,7 @@ function MixerPanel({ fit = false }: { fit?: boolean } = {}) {
         </div>
         {/* sobra à direita: na skin padrão, os VUs de ponteiro do master e o relógio (só com espaço) */}
         <div ref={rightSideRef} className={`vs-bed-side is-right ${fit ? 'hidden' : `flex-1 ${skin === 'analogica' ? 'min-w-[180px]' : 'min-w-0'} flex`} items-center justify-center`}>
-          {skin === 'analogica' && <MasterVuPanel />}
+          {!fit && skin === 'analogica' && <MasterVuPanel />}
         </div>
       </div>
       {trackMenu && (

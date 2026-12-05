@@ -63,6 +63,10 @@ VS_MKFS_HFSPLUS=/caminho/mkfs.hfsplus VS_HFSFILL=/caminho/hfsFill VS_DMG=$L/buil
 
 `npm run background` desenha o fundo da janela (logo, VS STAGE, LIVE PERFORMANCE ENGINE e a versão do `package.json`) em tamanho normal e `@2x`; o `makeDmg.py` junta os dois num `.tiff` para telas Retina (precisa do ImageMagick) e usa o ícone do app como ícone do disco. As posições dos ícones ficam em `build/dmg-layout.json` (repita os números no bloco `dmg` do `package.json`).
 
+### Ícone do programa
+
+O ícone sai de `build/icon.png` (1024 px). `npm run app-icon` gera, a partir dele, o `build/icon.icns` (Mac Apple Silicon, Intel e Catalina: app, Dock e volume do `.dmg`, com os 10 tamanhos de 16 a 1024) e o `build/icon.ico` (Windows: programa, barra de tarefas, atalho e instalador, de 16 a 256), além do `build/project-file.ico`. Rode de novo e envie os três arquivos sempre que o `icon.png` mudar: o teste `tests/icone-programa.test.mjs` falha se eles ficarem velhos. Antes de publicar, o CI confere o ícone dentro de cada instalador com `scripts/checkAppIcon.cjs` e para se sair o ícone do Electron.
+
 A versão mostrada na abertura do app e do site e no instalador vem só do campo `version` deste `package.json`: basta subir esse número a cada atualização.
 
 O script confere os links de todo o app antes de gerar o arquivo e para com erro se algo não bater.

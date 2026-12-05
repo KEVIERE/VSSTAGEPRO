@@ -2,7 +2,6 @@ import { memo, useState, useRef, useEffect, useSyncExternalStore } from 'react';
 import { useStore } from '@/store';
 import { useHoverDismiss } from '@/lib/useHoverDismiss';
 import ImportVSDialog from '@/components/ImportVSDialog';
-import ProjectDialogs from '@/components/ProjectDialogs';
 import ProjectBackupsDialog from '@/components/ProjectBackupsDialog';
 import ShowsMenu from '@/components/ShowsMenu';
 import { DEFAULT_SHOW_NAME } from '@/lib/shows';
@@ -22,6 +21,8 @@ import { SKINS, chooseSkin, currentSkin, subscribeSkin, type SkinId } from '@/li
 import { openUserGroupDialog } from '@/lib/userGroupDialog';
 import { openVolumeControl } from '@/lib/volumeControlDialog';
 import { getBindings, openKeyCommands, shortcutLabel, subscribeBindings, useCommand } from '@/lib/shortcuts/runtime';
+import { useCloseWhenHidden } from '@/lib/panelScope';
+import { openShowPdf } from '@/lib/showPdfExport';
 
 interface MenuItem {
   label?: string;
@@ -61,8 +62,6 @@ function MenuBar({ onOpenShowManager, onOpenPrompter, onOpenLocal, broadcast, lo
   const removeSong = useStore((s) => s.removeSong);
   const duplicatePlaylistEntry = useStore((s) => s.duplicatePlaylistEntry);
   const selectedSongId = useStore((s) => s.selectedSongId);
-  const saveDialogOpen = useStore((s) => s.saveDialogOpen);
-  const openDialogOpen = useStore((s) => s.openDialogOpen);
   const setSaveDialogOpen = useStore((s) => s.setSaveDialogOpen);
   const setOpenDialogOpen = useStore((s) => s.setOpenDialogOpen);
   const setAudioDeviceDialogOpen = useStore((s) => s.setAudioDeviceDialogOpen);
@@ -97,6 +96,13 @@ function MenuBar({ onOpenShowManager, onOpenPrompter, onOpenLocal, broadcast, lo
   useCommand('file.autoOpenLast', () => { const v = !autoOpenEnabled(); setAutoOpenEnabled(v); setAutoOpen(v); });
   useCommand('tools.localNetwork', () => { modeSwitch.choose('local'); });
   useCommand('tools.showOnline', () => { if (local.mode === 'online') onOpenShowManager(); else modeSwitch.choose('online'); });
+  // Modo Show aberto com um menu ou janela da barra aberta: fecha. Escondido, o menu seguia
+  // tomando o Esc do Modo Show (o Esc daria só "fechar menu", sem Stop) e tudo voltava aberto.
+  useCloseWhenHidden(() => {
+    setOpenMenu(null);
+    setImportOpen(false);
+    setBackupsOpen(false);
+  }, openMenu !== null || importOpen || backupsOpen);
   const hover = useHoverDismiss(openMenu !== null, () => setOpenMenu(null));
   const hoverProps = (label: string) => ({
     onMouseEnter: () => {
@@ -157,6 +163,9 @@ function MenuBar({ onOpenShowManager, onOpenPrompter, onOpenLocal, broadcast, lo
           label: 'Abrir o Último Projeto ao Iniciar', checked: autoOpen, shortcut: sc('file.autoOpenLast'),
           action: () => { setAutoOpenEnabled(!autoOpen); setAutoOpen(!autoOpen); setOpenMenu(null); },
         },
+        { separator: true },
+        // a playlist do show ativo em PDF (outro show: pela linha dele no menu de shows)
+        { label: 'Exportar PDF do Show...', shortcut: sc('file.exportShowPdf'), action: () => { setOpenMenu(null); openShowPdf(null); } },
         { separator: true },
         { label: 'Dispositivo de Áudio...', shortcut: sc('settings.audioDevice'), action: openAudio },
         { separator: true },
@@ -458,10 +467,8 @@ function MenuBar({ onOpenShowManager, onOpenPrompter, onOpenLocal, broadcast, lo
 
       <ImportVSDialog open={importOpen} onClose={() => setImportOpen(false)} onOpenAiSeparator={onOpenAiSeparator} />
 
-      <ProjectDialogs
-        mode={saveDialogOpen ? 'save' : openDialogOpen ? 'open' : null}
-        onClose={() => { setSaveDialogOpen(false); setOpenDialogOpen(false); }}
-      />
+      {/* Salvar como e Abrir ficam no App (ProjectDialogsHost): a barra de menu fica escondida no
+          Modo Show, e a janela precisa abrir lá também (⌘⇧S, ⌘O, aviso de projeto não salvo). */}
 
       <ProjectBackupsDialog open={backupsOpen} onClose={() => setBackupsOpen(false)} />
     </div>

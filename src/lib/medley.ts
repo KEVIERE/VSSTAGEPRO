@@ -67,6 +67,17 @@ export function entryPoint(song: Song | undefined): number {
   return medleySlices(song).find(isSliceEnabled)?.start ?? 0;
 }
 
+/**
+ * Ponto da música que o Modo Show mostra pela store (nome da parte, próxima parte, tom e BPM):
+ * tocando ou pausada, o cursor; sem cursor (parada, ou cursor no 0), onde o Play entra, a primeira
+ * parte marcada do medley (a mesma regra do startPlayback). Antes o nome da parte vinha do 0 com a
+ * música pausada e o tom vinha do cursor: pausada na parte 3, o cartão misturava parte 1 e parte 3.
+ */
+export function showPointOf(song: Song | undefined, t: { isPlaying: boolean; isPaused: boolean; currentTime: number }): number {
+  const at = t.isPlaying || t.isPaused ? t.currentTime : 0;
+  return at > 0 ? at : entryPoint(song);
+}
+
 /** Fim do que vai tocar: fim da última fatia marcada. */
 export function playableEnd(song: Song): number {
   const slices = medleySlices(song);

@@ -3,6 +3,7 @@
 // medidor liso (verde, amarelo, vermelho), teclas M / S arredondadas e o nome do canal embaixo na
 // cor da faixa. Só aparecem com a Estúdio vestida.
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { usePanelScope, whileVisible } from '@/lib/panelScope';
 import { meterLevel, subscribeMeters } from '@/lib/meterBus';
 import { volumeToDb } from '@/lib/audioEngine';
 
@@ -257,13 +258,17 @@ export function EsMeter({ id, height, off, clipping, onClick }: {
   const ref = useRef<HTMLDivElement>(null);
   const hold = useRef<MeterHold>({ v: 0, at: 0 });
   const isOff = !!off;
+  // escondido (timeline no Modo Show, mixer embaixo dos pads): sai do meterBus e volta lendo o nível de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const fills = el.querySelectorAll<HTMLElement>('.es-meter-fill');
     const peaks = el.querySelectorAll<HTMLElement>('.es-meter-peak');
-    return bindMeter(id, esMeterPaint(fills, peaks, isOff, hold.current));
-  }, [id, isOff]);
+    return whileVisible(scope, () => {
+      return bindMeter(id, esMeterPaint(fills, peaks, isOff, hold.current));
+    });
+  }, [id, isOff, scope]);
   const bar = (
     <div className="es-meter-bar">
       <div className="es-meter-fill" />
@@ -320,11 +325,15 @@ export function EsDbBoxes({ volume, meterId, title }: { volume: number; meterId:
   const fader = fdb === -Infinity ? '-∞' : fdb.toFixed(1);
   const ref = useRef<HTMLSpanElement>(null);
   const hold = useRef<MeterHold>({ v: -Infinity, at: 0 });
+  // escondido (timeline no Modo Show, mixer embaixo dos pads): sai do meterBus e volta lendo o nível de agora
+  const scope = usePanelScope();
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    return bindMeter(meterId, meterTextPaint(el, hold.current, esPeakBoxView));
-  }, [meterId]);
+    return whileVisible(scope, () => {
+      return bindMeter(meterId, meterTextPaint(el, hold.current, esPeakBoxView));
+    });
+  }, [meterId, scope]);
   return (
     <div className="flex gap-[2px] w-full" title={title}>
       <span className="es-dbbox">{fader}</span>
